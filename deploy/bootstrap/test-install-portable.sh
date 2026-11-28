@@ -1058,7 +1058,7 @@ case_uninstall_macos() {
     fail "$name" "the token was deleted without --purge"
     return
   fi
-  grep -qF 'token     kept' "$out" \
+  grep -qE 'token +kept \(' "$out" \
     || { fail "$name" "the token is not reported kept: $(tail -12 "$out")"; return; }
   pass "$name" "under Bash 3.2 the uninstall boots the LaunchAgent out, removes plist and binary, keeps the state directory (space-safe paths)"
 }
