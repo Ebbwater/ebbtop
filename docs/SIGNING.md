@@ -148,6 +148,26 @@ the report it produced is the evidence for this submission:
   uploaded to Partner Center**, and the release API reports it as
   `assets[].digest`.
 
+What the Microsoft signature means: the bytes match the package we submitted
+and Microsoft vouches they have not been altered since. It is not an audit of
+the source.
+
+### Certification result for 0.3.2
+
+The `wack-gate` job ran on the release tag `v0.3.2`
+(`34be4fedbbf00bf95097f10683f3c28db08a0893`) in hosted run `46130006213`, and
+the report it produced is the evidence for this submission:
+
+- `OVERALL_RESULT="PASS"`, 24 tests, 23 PASS, 1 FAIL.
+- The single FAIL is again `Blocked executables` (`OPTIONAL="TRUE"`), with the
+  same message class as 0.3.0 and 0.3.1 (`CreateProcessW`, `cmd.exe`, and the
+  substring matches). The analysis above applies unchanged.
+- The published package is `EbbTop-0.3.2-x64.msix`, sha256
+  `3b5277639738c48c0c3fb41bcde0e861d64ed5d5e3409189f0651fc350f0396c`, version
+  `0.3.2.0`, unsigned. **That digest is the one to compare against the file
+  uploaded to Partner Center**, and the release API reports it as
+  `assets[].digest`.
+
 ## Build provenance
 
 Every package comes from the project's public GitHub Actions workflow at the
