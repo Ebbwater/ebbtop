@@ -1038,6 +1038,9 @@ case_uninstall_macos() {
     > "$CASE_HOME/Library/Application Support/ebbtop-agent/bin/ebbtop-agent"
   printf 'token' \
     > "$CASE_HOME/Library/Application Support/ebbtop-agent/ebbtop.token"
+  # The job is registered with the stub launchd (print succeeds), so the
+  # uninstall's loaded-check is true and the bootout path actually runs.
+  : > "$STUB_STATE/loaded"
 
   run_script "$BASH32" "$out" --uninstall --yes || rc=$?
   [[ $rc -eq 0 ]] || { fail "$name" "uninstall exited $rc: $(tail -12 "$out")"; return; }
@@ -1077,6 +1080,7 @@ case_uninstall_macos_purge() {
     > "$CASE_HOME/Library/Application Support/ebbtop-agent/ebbtop.token"
   printf '{}' \
     > "$CASE_HOME/Library/Application Support/ebbtop-agent/pairing.json"
+  : > "$STUB_STATE/loaded"
 
   run_script "$BASH32" "$out" --uninstall --purge --yes || rc=$?
   [[ $rc -eq 0 ]] || { fail "$name" "purge exited $rc: $(tail -12 "$out")"; return; }
