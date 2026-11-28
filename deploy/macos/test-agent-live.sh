@@ -199,33 +199,50 @@ case_disk_no_double_count() {
   reported="$(python3 - "$out" <<'PY'
 import json, sys
 rows = json.load(open(sys.argv[1]))
-# The sum the client would display, and the capacity the platform tool reports
-# for the same filesystem. The root row is NOT matched by name: on macOS the
-# row is named for the VOLUME (metrics.rs darwin_disks sets name from
-# v.name when the mount point is "/"), and the boot volume name is whatever
-# the owner chose -- "Macintosh HD" is only the factory default. Identify the
-# row by the one property checkable from the frame: its capacity.
+# The capacity rows the client would display. The root row is NOT matched by
+# name: on macOS the row is named for the VOLUME (metrics.rs darwin_disks sets
+# name from v.name when the mount point is "/"), and the boot volume name is
+# whatever the owner chose -- "Macintosh HD" is only the factory default.
+# Both the capacity and the free space are reported: the capacity identifies
+# the boot row and the free space is kept so a diagnosis can show what the
+# agent actually said.
 print(json.dumps({"rows": len(rows), "sum_total": sum(r["total"] for r in rows),
-                  "totals": [r["total"] for r in rows]}))
+                  "totals": [r["total"] for r in rows],
+                  "avails": [r["available"] for r in rows]}))
 PY
 )" || { fail "$name" "could not parse the disk frame"; return; }
   df_root="$(df -k / | awk 'NR==2 { print $2 * 1024 }')"
   note "agent disks: $reported ; df / total: $df_root"
-  python3 - "$reported" "$df_root" <<'PY' || { fail "$name" "an APFS container was double counted, or no row matches df: $reported"; return; }
+  python3 - "$reported" "$df_root" <<'PY' || { fail "$name" "the root filesystem is missing, or one APFS container was counted twice: $reported"; return; }
 import json, sys
 r = json.loads(sys.argv[1]); df_root = int(sys.argv[2])
 if df_root <= 0:
     sys.exit(1)
-# Summing the container once must not be materially larger than the root
-# volume's capacity; summing it once per volume would be several times that.
-if r["sum_total"] > df_root * 1.15:
+# The filesystem df measured must be represented: some row within 5% of it.
+# This replaces a name match, so a renamed boot volume does not fail a healthy
+# install.
+totals = r["totals"]
+if not totals:
     sys.exit(1)
-# Some row must be the filesystem df measured, within 5%. This replaces a name
-# match, so a renamed boot volume does not fail a healthy install.
-if not any(abs(t - df_root) <= df_root * 0.05 for t in r["totals"]):
+boot = min(totals, key=lambda t: abs(t - df_root))
+if abs(boot - df_root) > df_root * 0.05:
+    sys.exit(1)
+# The double-count defect is ONE APFS container reported more than once. A
+# whole-machine sum cannot express that: a healthy Mac with an external volume
+# mounted legitimately sums far above the boot volume capacity, so comparing
+# sum_total to df_root falsely fails it.
+#
+# The invariant is scoped to the BOOT capacity, not to any repeated pair.
+# keep_macos_volume only deduplicates APFS; a non-APFS volume is never
+# collapsed, so two same-model exFAT drives are two real disks and may share a
+# total, or even a whole (total, available) pair. Refusing those would fail a
+# healthy Mac for owning two identical drives. A second row at the boot
+# capacity, by contrast, is the boot container counted per volume -- whether or
+# not its free space agrees.
+if totals.count(boot) != 1:
     sys.exit(1)
 PY
-  pass "$name" "the reported capacity sums each APFS container once (no volume-count multiplication)"
+  pass "$name" "the boot container is reported exactly once (externals included)"
 }
 
 case_process_cpu_workload() {
