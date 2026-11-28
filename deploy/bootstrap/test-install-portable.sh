@@ -1021,6 +1021,74 @@ case_bash32_install() {
   pass "$name" "the full macOS install path (extract, verify, render, load, probe, report) completes under Bash 3.2"
 }
 
+case_uninstall_macos() {
+  local name=uninstall-macos out="$WORK/unin.out" rc=0
+  if [[ -z "$BASH32" ]]; then
+    skip "$name" "no Bash 3.2 binary (set EBBTOP_BASH32)"
+    return
+  fi
+  new_case "$name"
+  # An installed state, planted where the uninstall looks for it — including
+  # the space in "Application Support", which must survive every quote.
+  mkdir -p "$CASE_HOME/Library/LaunchAgents" \
+           "$CASE_HOME/Library/Application Support/ebbtop-agent/bin"
+  printf 'fixture plist' \
+    > "$CASE_HOME/Library/LaunchAgents/com.ebbwater.ebbtop-agent.plist"
+  printf 'fake binary' \
+    > "$CASE_HOME/Library/Application Support/ebbtop-agent/bin/ebbtop-agent"
+  printf 'token' \
+    > "$CASE_HOME/Library/Application Support/ebbtop-agent/ebbtop.token"
+
+  run_script "$BASH32" "$out" --uninstall --yes || rc=$?
+  [[ $rc -eq 0 ]] || { fail "$name" "uninstall exited $rc: $(tail -12 "$out")"; return; }
+  grep -qF 'bootout' "$STUB_STATE/launchctl.log" \
+    || { fail "$name" "launchctl bootout was not called: $(cat "$STUB_STATE/launchctl.log")"; return; }
+  if [[ -f "$CASE_HOME/Library/LaunchAgents/com.ebbwater.ebbtop-agent.plist" ]]; then
+    fail "$name" "the plist survived"
+    return
+  fi
+  if [[ -e "$CASE_HOME/Library/Application Support/ebbtop-agent/bin/ebbtop-agent" ]]; then
+    fail "$name" "the binary survived"
+    return
+  fi
+  if [[ ! -f "$CASE_HOME/Library/Application Support/ebbtop-agent/ebbtop.token" ]]; then
+    fail "$name" "the token was deleted without --purge"
+    return
+  fi
+  grep -qF 'token     kept' "$out" \
+    || { fail "$name" "the token is not reported kept: $(tail -12 "$out")"; return; }
+  pass "$name" "under Bash 3.2 the uninstall boots the LaunchAgent out, removes plist and binary, keeps the state directory (space-safe paths)"
+}
+
+case_uninstall_macos_purge() {
+  local name=uninstall-macos-purge out="$WORK/unin-purge.out" rc=0
+  if [[ -z "$BASH32" ]]; then
+    skip "$name" "no Bash 3.2 binary (set EBBTOP_BASH32)"
+    return
+  fi
+  new_case "$name"
+  mkdir -p "$CASE_HOME/Library/LaunchAgents" \
+           "$CASE_HOME/Library/Application Support/ebbtop-agent/bin"
+  printf 'fixture plist' \
+    > "$CASE_HOME/Library/LaunchAgents/com.ebbwater.ebbtop-agent.plist"
+  printf 'fake binary' \
+    > "$CASE_HOME/Library/Application Support/ebbtop-agent/bin/ebbtop-agent"
+  printf 'token' \
+    > "$CASE_HOME/Library/Application Support/ebbtop-agent/ebbtop.token"
+  printf '{}' \
+    > "$CASE_HOME/Library/Application Support/ebbtop-agent/pairing.json"
+
+  run_script "$BASH32" "$out" --uninstall --purge --yes || rc=$?
+  [[ $rc -eq 0 ]] || { fail "$name" "purge exited $rc: $(tail -12 "$out")"; return; }
+  if [[ -e "$CASE_HOME/Library/Application Support/ebbtop-agent" ]]; then
+    fail "$name" "the state directory survived --purge"
+    return
+  fi
+  grep -qF "$CASE_HOME/Library/Application Support/ebbtop-agent removed" "$out" \
+    || { fail "$name" "no purge report: $(tail -12 "$out")"; return; }
+  pass "$name" "--purge deletes the state directory with the token and pairing state, under Bash 3.2"
+}
+
 case_bash32_member_refusal() {
   local name=bash32-members out="$WORK/b32m.out" rc=0
   if [[ -z "$BASH32" ]]; then
@@ -1062,6 +1130,8 @@ case_bash32_syntax
 case_bash32_dry_run
 case_bash32_install
 case_bash32_member_refusal
+case_uninstall_macos
+case_uninstall_macos_purge
 
 printf '\nSUMMARY: %d passed, %d failed, %d skipped\n' "$PASSES" "$FAILS" "$SKIPS"
 (( FAILS == 0 )) || exit 1

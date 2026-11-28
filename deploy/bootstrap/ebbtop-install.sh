@@ -173,6 +173,11 @@ The package is selected from uname -s and uname -m before any download:
 
   --version <tag>   pin a published release tag, exactly as tagged (v0.3.1)
   --archive <path>  install from a local tarball: no API, no download
+  --uninstall       stop and remove the agent this script installed; keeps the
+                    state directory (token, settings, pairing state). Needs no
+                    network: nothing is downloaded.
+  --purge           with --uninstall: also delete the state directory — the
+                    token and enrolled clients go with it
   --yes, -y         take the default answer, no prompt (scripted installs)
   --dry-run, -n     print the plan, change nothing
   --help, -h        this text
@@ -958,6 +963,193 @@ verify_and_report() {
   esac
 }
 
+# --- uninstall --------------------------------------------------------------
+# Offline removal for a piped install: everything --uninstall needs is already
+# on the host, so this path never resolves a release, never downloads, and
+# never touches the network. The semantics mirror the packaged installers'
+# own --uninstall (deploy/install-agent.sh, deploy/macos/install-agent.sh)
+# exactly: stop the service, remove the unit (or LaunchAgent) and the binary,
+# keep the state directory — with --purge, delete it and the enrolled-client
+# files with it. Bash 3.2 compatible: this runs on macOS's stock bash, so no
+# mapfile/readarray/associative arrays, and `local` with plain indexed arrays
+# only.
+
+ebb_uninstall_loaded() { # <launchd label>  (macOS only)
+  command -v launchctl >/dev/null 2>&1 || return 1
+  launchctl print "gui/$(id -u)/$1" >/dev/null 2>&1
+}
+
+ebb_pairing_files() { # <state dir> — the enrolled-client files, EBBTOP_STATE_DIR moves them
+  local dir="$1" f
+  [[ -n "${EBBTOP_STATE_DIR:-}" ]] && dir="$EBBTOP_STATE_DIR"
+  for f in pairing.json clients.json; do
+    [[ -f "$dir/$f" ]] && printf '%s\n' "$dir/$f"
+  done
+  return 0
+}
+
+ebb_collect_pairs() { # <state dir> <array-name>
+  local f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && eval "$2"'+=("$f")'
+  done < <(ebb_pairing_files "$1")
+  return 0
+}
+
+uninstall_linux() {
+  local purge="$1" unit old_unit bin st en listen
+  unit="$HOME/.config/systemd/user/ebbtop-agent.service"
+  old_unit="$HOME/.config/systemd/user/kmon-agent.service"
+  bin="$SVC/bin/ebbtop-agent"
+  local -a pairs=()
+  ebb_collect_pairs "$SVC" pairs
+
+  if [[ ! -e "$unit" && ! -e "$old_unit" && ! -e "$bin" && ! -f "$TOKENFILE" \
+        && ! -f "$SVC/kmon.token" && ${#pairs[@]} -eq 0 ]]; then
+    wz_info "nothing to remove on this host (no unit file, no $bin, no token or pairing state)"
+    return 0
+  fi
+  wz_kv unit "$unit"
+  wz_kv binary "$bin"
+  if [[ -f "$TOKENFILE" || -f "$SVC/kmon.token" ]]; then wz_kv tokens present; else wz_kv tokens none; fi
+  wz_kv pairing "${#pairs[@]} state file(s) present"
+  if [[ "$purge" == 1 ]]; then
+    wz_note "plan: stop and disable the unit, remove the unit file and the binary, then delete $SVC and the pairing state (the token goes with it; clients lose access)"
+  else
+    wz_note "plan: stop and disable the unit, remove the unit file and the binary; keep $SVC (token, settings and pairing state)"
+  fi
+  if [[ "${WZ_DRY:-0}" == 1 ]]; then
+    wz_note "dry run: nothing changed"
+    return 0
+  fi
+
+  command -v systemctl >/dev/null 2>&1 && { systemctl --user stop ebbtop-agent.service 2>/dev/null || true; } || true
+  command -v systemctl >/dev/null 2>&1 && { systemctl --user disable ebbtop-agent.service 2>/dev/null || true; } || true
+  rm -f -- "$unit" "$old_unit"
+  command -v systemctl >/dev/null 2>&1 && { systemctl --user daemon-reload 2>/dev/null || true; } || true
+  rm -f -- "$bin" "$bin.bak"
+  if [[ "$purge" == 1 ]]; then
+    if (( ${#pairs[@]} )); then rm -f -- "${pairs[@]}"; fi
+    rm -rf -- "$SVC"
+  fi
+
+  st="$(command -v systemctl >/dev/null 2>&1 && systemctl --user is-active ebbtop-agent.service 2>/dev/null || true)"
+  en="$(command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled ebbtop-agent.service 2>/dev/null || true)"
+  wz_kv unit "${st:-unknown} (${en:-not-found})"
+  if [[ -e "$unit" ]]; then wz_kv "unit file" "still present at $unit"; else wz_kv "unit file" removed; fi
+  if [[ -e "$bin" ]]; then wz_kv binary "still present at $bin"; else wz_kv binary removed; fi
+  listen=""
+  command -v ss >/dev/null 2>&1 && listen="$(ss -tlnH "sport = :$DEFAULT_PORT" 2>/dev/null | awk '{print $4}' | paste -sd' ' || true)"
+  wz_kv listen "${listen:-none (nothing listening on port $DEFAULT_PORT)}"
+  if [[ "$purge" == 1 ]]; then
+    wz_kv tokens deleted
+    wz_kv pairing "${#pairs[@]} state file(s) deleted"
+    if [[ -e "$SVC" ]]; then wz_kv state "$SVC still exists"; else wz_kv state "$SVC removed"; fi
+  else
+    wz_kv tokens "kept in $SVC (--purge deletes them)"
+    wz_kv pairing "${#pairs[@]} state file(s) kept (--purge deletes them)"
+  fi
+}
+
+uninstall_macos() {
+  local purge="$1" plist bin label i
+  plist="$HOME/Library/LaunchAgents/com.ebbwater.ebbtop-agent.plist"
+  label="com.ebbwater.ebbtop-agent"
+  bin="$SVC/bin/ebbtop-agent"
+  local -a pairs=()
+  ebb_collect_pairs "$SVC" pairs
+
+  if [[ ! -f "$plist" && ! -e "$bin" && ! -f "$TOKENFILE" && ${#pairs[@]} -eq 0 ]]; then
+    wz_info "nothing to remove on this host (no $plist, no $bin, no token or pairing state)"
+    return 0
+  fi
+  wz_kv plist "$plist"
+  wz_kv binary "$bin"
+  if [[ -f "$TOKENFILE" ]]; then wz_kv token present; else wz_kv token none; fi
+  wz_kv pairing "${#pairs[@]} state file(s) present"
+  if [[ "$purge" == 1 ]]; then
+    wz_note "plan: bootout the LaunchAgent, remove the plist and the binary, then delete $SVC (the token and pairing state go with it; enrolled clients lose access)"
+  else
+    wz_note "plan: bootout the LaunchAgent, remove the plist and the binary; keep $SVC (token, bind address and pairing state)"
+  fi
+  if [[ "${WZ_DRY:-0}" == 1 ]]; then
+    wz_note "dry run: nothing changed"
+    return 0
+  fi
+
+  if ebb_uninstall_loaded "$label"; then
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    # bootout is asynchronous; wait for the job to actually go away (same rule
+    # and same bound as the packaged installer).
+    i=0
+    while ebb_uninstall_loaded "$label" && (( i < 20 )); do sleep 0.25; i=$((i + 1)); done
+  fi
+  rm -f -- "$plist" "$bin" "$bin.bak"
+  if [[ "$purge" == 1 ]]; then
+    if (( ${#pairs[@]} )); then rm -f -- "${pairs[@]}"; fi
+    rm -rf -- "$SVC"
+  fi
+
+  if [[ -f "$plist" ]]; then wz_kv plist "still present at $plist"; else wz_kv plist removed; fi
+  if [[ -e "$bin" ]]; then wz_kv binary "still present at $bin"; else wz_kv binary removed; fi
+  if ebb_uninstall_loaded "$label"; then wz_kv launchd "still loaded"; else wz_kv launchd "not loaded"; fi
+  if [[ "$purge" == 1 ]]; then
+    if [[ -e "$SVC" ]]; then wz_kv state "$SVC still exists"; else wz_kv state "$SVC removed"; fi
+    wz_kv token "deleted with the state directory"
+  else
+    if [[ -f "$TOKENFILE" ]]; then wz_kv token "kept ($TOKENFILE)"; else wz_kv token none; fi
+    wz_kv state "kept at $SVC (--purge deletes it)"
+  fi
+}
+
+run_uninstall() {
+  local purge="$1" rc=0
+  case "${PLATFORM_FORCE:-}" in
+    linux|macos) PLATFORM="$PLATFORM_FORCE" ;;
+    '') : ;;
+    *) echo "$PROG: --platform '$PLATFORM_FORCE' is not a platform: use linux or macos" >&2; exit 2 ;;
+  esac
+  if [[ -z "$PLATFORM" ]]; then
+    local os
+    os="$(uname -s 2>/dev/null || echo unknown)"
+    case "$os" in
+      Linux)  PLATFORM=linux ;;
+      Darwin) PLATFORM=macos ;;
+      *) echo "$PROG: unsupported operating system '$os'" >&2; exit 2 ;;
+    esac
+  fi
+  case "$PLATFORM" in
+    linux) SVC="$HOME/services/ebbtop-agent" ;;
+    macos) SVC="${EBBTOP_STATE_DIR:-$HOME/Library/Application Support/ebbtop-agent}" ;;
+  esac
+  TOKENFILE="$SVC/ebbtop.token"
+
+  wz_banner "EbbTop agent uninstaller" "removes the agent; no network needed"
+  wz_kv state "$SVC"
+  if [[ "$purge" == 1 ]]; then
+    wz_note "--purge: the token and enrolled-client state are deleted; enrolled clients lose access"
+  fi
+  # Prompt only on a real interactive terminal and outside dry-run: a piped
+  # `curl | bash -s -- --uninstall` has no tty, and the packaged installers'
+  # uninstall never prompts either — the flag IS the intent. WZ_NO_TTY (the
+  # test harness's stdin-driven mode) counts as scripted, not interactive.
+  if [[ "${WZ_YES:-0}" != 1 && "${WZ_DRY:-0}" != 1 && "${WZ_NO_TTY:-0}" != 1 ]] && wz__can_prompt; then
+    if [[ "$purge" == 1 ]]; then
+      wz_confirm "uninstall the agent and delete its credentials?" y || rc=$?
+    else
+      wz_confirm "uninstall the agent and remove its service definition? (credentials are kept)" y || rc=$?
+    fi
+    if [[ "$rc" != 0 ]]; then
+      wz_note "aborted; nothing changed"
+      exit 0
+    fi
+  fi
+  case "$PLATFORM" in
+    linux) uninstall_linux "$purge" ;;
+    macos) uninstall_macos "$purge" ;;
+  esac
+}
+
 # --- main -------------------------------------------------------------------
 ARCHIVE_PATH=''
 PIN=''
@@ -970,6 +1162,8 @@ ASSET_SIZE=0
 ARCHIVE=''
 SOURCE_KIND=''
 PORT="$DEFAULT_PORT"
+ACTION='install'
+PURGE=0
 
 while (( $# )); do
   case "$1" in
@@ -988,6 +1182,10 @@ while (( $# )); do
       PLATFORM_FORCE="$2"; shift 2 ;;
     --platform=*)
       PLATFORM_FORCE="${1#*=}"; shift ;;
+    --uninstall) ACTION=uninstall; shift ;;
+    --purge)
+      [[ "$ACTION" == uninstall ]] || { echo "$PROG: --purge only makes sense with --uninstall" >&2; exit 2; }
+      PURGE=1; shift ;;
     --yes|-y) WZ_YES=1; shift ;;
     --dry-run|-n) WZ_DRY=1; shift ;;
     --help|-h) usage; exit 0 ;;
@@ -999,6 +1197,16 @@ done
   || { echo "$PROG: --version '$PIN' is not a plain release tag" >&2; exit 2; }
 [[ -z "$ARCHIVE_PATH" || -z "$PIN" ]] \
   || { echo "$PROG: --archive installs a local tarball and --version pins a release on the network; use one" >&2; exit 2; }
+if [[ "$ACTION" == uninstall && ( -n "$ARCHIVE_PATH" || -n "$PIN" ) ]]; then
+  echo "$PROG: --uninstall removes an installed agent and needs no download; drop --archive/--version" >&2
+  exit 2
+fi
+
+if [[ "$ACTION" == uninstall ]]; then
+  run_uninstall "$PURGE"
+  exit 0
+fi
+
 
 detect_platform
 
