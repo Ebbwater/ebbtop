@@ -162,6 +162,8 @@ exits non-zero with `no .bak to roll back to` instead of pretending to succeed.
 
 ```sh
 bash ./install-agent.sh --uninstall            # stop, disable, remove unit and binary
+#   (no checkout needed: ebbtop-install.sh --uninstall does the same offline,
+#    see deploy/bootstrap/README.md)
 bash ./install-agent.sh --uninstall --purge    # also delete the token and the pairing state
 ```
 

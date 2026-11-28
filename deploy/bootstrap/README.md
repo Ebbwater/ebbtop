@@ -36,6 +36,27 @@ proves that the bytes it hands over are the bytes the release published.
 6. **Install**, then **verify** what landed and print the pairing facts
    (`ws://<bind>:<port>/ws` and the token path — never the token).
 
+## Uninstall
+
+The same published file removes the agent, with no network at all — the
+piped one-liner has no terminal, so nothing is prompted and nothing is
+downloaded:
+
+```sh
+curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --uninstall
+```
+
+It does not delegate: the packaged installer is not retained on the host
+after a prebuilt install, so the wrapper performs the removal itself, with
+the same semantics as the packaged installers' own `--uninstall` — stop and
+disable the service, remove the unit (or LaunchAgent) and the binary, and
+**keep** the state directory (`agent.env`, the token, pairing state), so a
+reinstall picks up where it left off. `--uninstall --purge` deletes the
+state directory too: the token goes with it and enrolled clients lose
+access. `--dry-run` prints the plan and changes nothing; on an interactive
+terminal it asks before acting, everywhere else the flag is the intent.
+An old `kmon-agent.service` unit is removed with the current one.
+
 ## Why one file
 
 Two per-platform copies of these checks drift, and the drift is invisible until

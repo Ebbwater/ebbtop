@@ -503,7 +503,7 @@ case_happy_latest() {
 
   grep -qF "sha256 matches the release digest ($GOOD_SHA)" "$out" \
     || fail "$name" "no digest verification line: $(cat "$out")"
-  grep -q 'sha256sum --strict -c SHA256SUMS: 3 files verified' "$out" \
+  grep -q 'sha256sum --strict -c SHA256SUMS: 4 files verified' "$out" \
     || fail "$name" "no inner manifest verification line: $(cat "$out")"
   grep -qF 'installed binary is the verified package member' "$out" \
     || fail "$name" "the installed binary was not compared with the verified member"
@@ -682,7 +682,7 @@ case_offline_archive() {
   [[ "$(curl_calls)" == 0 ]] || fail "$name" "curl was called $(curl_calls) time(s) with --archive: $(curl_urls)"
   grep -qF 'no publisher digest is available offline' "$out" \
     || fail "$name" "the offline plan does not say what it cannot verify: $(cat "$out")"
-  grep -qF 'sha256sum --strict -c SHA256SUMS: 3 files verified' "$out" \
+  grep -qF 'sha256sum --strict -c SHA256SUMS: 4 files verified' "$out" \
     || fail "$name" "the offline path did not verify the inner manifest"
   grep -qF 'address    ws://100.64.0.5:45976/ws' "$out" || fail "$name" "no pairing address: $(cat "$out")"
   [[ -f "$FIXHOME/services/ebbtop-agent/bin/ebbtop-agent" ]] || fail "$name" "nothing was installed"
@@ -1028,6 +1028,126 @@ case_usage() {
   pass "$name" "unknown flag, --version without a value and --archive plus --version are usage errors (exit 2); --help lists the flags"
 }
 
+# ===========================================================================
+# uninstall: offline removal for a piped install, mirroring the packaged
+# installer's --uninstall semantics (stop + disable + remove unit and binary;
+# keep the state directory unless --purge). No download may happen.
+# ===========================================================================
+plant_installed_linux() { # <home>
+  mkdir -p "$1/.config/systemd/user" "$1/services/ebbtop-agent/bin"
+  printf 'fixture unit' > "$1/.config/systemd/user/ebbtop-agent.service"
+  printf 'fake binary' > "$1/services/ebbtop-agent/bin/ebbtop-agent"
+  printf 'token' > "$1/services/ebbtop-agent/ebbtop.token"
+  printf 'EBBTOP_BIND=100.64.0.5' > "$1/services/ebbtop-agent/agent.env"
+}
+
+plant_pairing() { # <dir>
+  mkdir -p "$1"
+  printf '{}' > "$1/pairing.json"
+  printf '{"clients":[]}' > "$1/clients.json"
+}
+
+case_uninstall_keep() {
+  local name=uninstall-keep out="$WORK/unin-keep.out" rc=0
+  new_home "$name"
+  plant_installed_linux "$FIXHOME"
+  plant_pairing "$FIXHOME/services/ebbtop-agent"
+
+  run_wrapper "$out" --uninstall --yes || rc=$?
+  (( rc == 0 )) || fail "$name" "uninstall exited $rc: $(cat "$out")"
+  grep -qF 'unit file  removed' "$out" || fail "$name" "no removal report for the unit: $(cat "$out")"
+  grep -qF 'binary     removed' "$out" || fail "$name" "no removal report for the binary: $(cat "$out")"
+  grep -qF 'tokens     kept' "$out" || fail "$name" "the token is not reported kept: $(cat "$out")"
+  if [[ -e "$FIXHOME/.config/systemd/user/ebbtop-agent.service" ]]; then
+    fail "$name" "the unit file survived"
+  fi
+  if [[ -e "$FIXHOME/services/ebbtop-agent/bin/ebbtop-agent" ]]; then
+    fail "$name" "the binary survived"
+  fi
+  [[ -f "$FIXHOME/services/ebbtop-agent/ebbtop.token" ]] \
+    || fail "$name" "the token was deleted without --purge"
+  [[ -f "$FIXHOME/services/ebbtop-agent/agent.env" ]] \
+    || fail "$name" "agent.env was deleted without --purge"
+  [[ -f "$FIXHOME/services/ebbtop-agent/pairing.json" ]] \
+    || fail "$name" "pairing state was deleted without --purge"
+  grep -q 'systemctl --user stop ebbtop-agent.service' "$STATE/calls.log" \
+    || fail "$name" "systemctl stop was not called: $(cat "$STATE/calls.log")"
+  grep -q 'systemctl --user disable ebbtop-agent.service' "$STATE/calls.log" \
+    || fail "$name" "systemctl disable was not called"
+  grep -q 'systemctl --user daemon-reload' "$STATE/calls.log" \
+    || fail "$name" "daemon-reload was not called"
+  if grep -q '/releases/' "$STATE/curl.urls"; then fail "$name" "uninstall touched the network"; fi
+  pass "$name" "stop, disable, daemon-reload ran; unit and binary removed; token, agent.env and pairing state kept; no network"
+}
+
+case_uninstall_purge() {
+  local name=uninstall-purge out="$WORK/unin-purge.out" rc=0
+  new_home "$name"
+  plant_installed_linux "$FIXHOME"
+  plant_pairing "$FIXHOME/services/ebbtop-agent"
+  mkdir -p "$WORK/pairing-elsewhere"
+  plant_pairing "$WORK/pairing-elsewhere"
+  RUN_ENV=("EBBTOP_STATE_DIR=$WORK/pairing-elsewhere")
+
+  run_wrapper "$out" --uninstall --purge --yes || rc=$?
+  (( rc == 0 )) || fail "$name" "uninstall exited $rc: $(cat "$out")"
+  if [[ -e "$FIXHOME/services/ebbtop-agent" ]]; then
+    fail "$name" "the state directory survived --purge"
+  fi
+  if [[ -f "$WORK/pairing-elsewhere/pairing.json" ]]; then
+    fail "$name" "pairing state under EBBTOP_STATE_DIR survived --purge"
+  fi
+  grep -qF "$FIXHOME/services/ebbtop-agent removed" "$out" || fail "$name" "no purge report: $(cat "$out")"
+  pass "$name" "--purge deletes the state directory, the token with it, and the pairing state under EBBTOP_STATE_DIR"
+  RUN_ENV=()
+}
+
+case_uninstall_nothing() {
+  local name=uninstall-nothing out="$WORK/unin-none.out" rc=0 before
+  new_home "$name"
+  before="$(snapshot "$FIXHOME")"
+
+  run_wrapper "$out" --uninstall --yes || rc=$?
+  (( rc == 0 )) || fail "$name" "uninstall exited $rc: $(cat "$out")"
+  grep -qF 'nothing to remove on this host' "$out" \
+    || fail "$name" "no nothing-to-remove report: $(cat "$out")"
+  [[ "$(snapshot "$FIXHOME")" == "$before" ]] || fail "$name" "the fixture home changed"
+  [[ "$(calls)" == 0 ]] || fail "$name" "systemctl was called with nothing installed"
+  if grep -q '/releases/' "$STATE/curl.urls"; then fail "$name" "uninstall touched the network"; fi
+  pass "$name" "an empty host reports nothing to remove, exits 0, calls nothing, downloads nothing"
+}
+
+case_uninstall_dry_run() {
+  local name=uninstall-dry out="$WORK/unin-dry.out" rc=0 before
+  new_home "$name"
+  plant_installed_linux "$FIXHOME"
+  before="$(snapshot "$FIXHOME")"
+
+  run_wrapper "$out" --uninstall --purge --dry-run --yes || rc=$?
+  (( rc == 0 )) || fail "$name" "dry uninstall exited $rc: $(cat "$out")"
+  grep -qF 'dry run: nothing changed' "$out" || fail "$name" "no dry-run statement: $(cat "$out")"
+  grep -qF 'plan: stop and disable the unit' "$out" || fail "$name" "no plan printed"
+  [[ "$(snapshot "$FIXHOME")" == "$before" ]] || fail "$name" "the fixture home changed"
+  [[ "$(calls)" == 0 ]] || fail "$name" "systemctl was called in a dry run"
+  pass "$name" "dry uninstall prints the purge plan and changes nothing, calls nothing"
+}
+
+case_uninstall_piped() {
+  local name=uninstall-piped out="$WORK/unin-piped.out" rc=0
+  new_home "$name"
+  plant_installed_linux "$FIXHOME"
+
+  RUN_STDIN=/dev/null
+  run_wrapper_piped "$out" --uninstall || rc=$?
+  (( rc == 0 )) || fail "$name" "piped uninstall exited $rc: $(cat "$out")"
+  if [[ -e "$FIXHOME/.config/systemd/user/ebbtop-agent.service" ]]; then
+    fail "$name" "the unit file survived a piped uninstall"
+  fi
+  [[ -f "$FIXHOME/services/ebbtop-agent/ebbtop.token" ]] \
+    || fail "$name" "the token was deleted by a non-purge uninstall"
+  pass "$name" "curl | bash -s -- --uninstall proceeds without a prompt (stdin is the pipe) and removes the agent"
+}
+
 case_happy_latest
 case_digest_mismatch
 case_wrong_arch
@@ -1049,6 +1169,11 @@ case_piped_stdin
 case_pin_mismatch
 case_verify_not_trusted
 case_usage
+case_uninstall_keep
+case_uninstall_purge
+case_uninstall_nothing
+case_uninstall_dry_run
+case_uninstall_piped
 
 # The caller's real installation, if any, was never touched: compare what this
 # harness could have written outside the fixture, measured rather than assumed.
