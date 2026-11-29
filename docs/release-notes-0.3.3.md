@@ -16,8 +16,10 @@ fixes a Mac qualification check that refused healthy machines.
   confirmation. It needs no network at all: removal must not depend on
   reachability.
 
-- **Agent, `--uninstall` matches the packaged installers.** Linux and macOS both
-  follow `deploy/install-agent.sh` and `deploy/macos/install-agent.sh`, including
+- **Agent, `--uninstall` matches the packaged installers.** Both packaged
+  installers accept `--uninstall [--purge]`, and both take exactly the same
+  path: `deploy/install-agent.sh` on Linux and `deploy/macos/install-agent.sh`
+  on macOS, including
   removing a legacy `kmon-agent` unit and honouring `EBBTOP_STATE_DIR`. Bash 3.2
   compatible, so the macOS path runs under stock `/bin/bash`.
 
