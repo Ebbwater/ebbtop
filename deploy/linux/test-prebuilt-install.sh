@@ -394,7 +394,10 @@ repack_v2() { # $1 = source package dir, $2 = destination archive
   printf '\nfixture-v2\n' >> "$stage/ebbtop-agent"
   cp "$NOTICES_SRC" "$stage/THIRD-PARTY-NOTICES"
   ( cd "$stage" && sha256sum BUILD ebbtop-agent ebbtop-agent.service THIRD-PARTY-NOTICES > SHA256SUMS )
-  tar --format=gnu -czf "$dest" -C "$stage" BUILD SHA256SUMS ebbtop-agent ebbtop-agent.service install-agent.sh
+  # THIRD-PARTY-NOTICES must travel in the archive: the installer refuses an
+  # archive whose member set differs from the six it expects, so a repack that
+  # omitted it failed the upgrade before it started.
+  tar --format=gnu -czf "$dest" -C "$stage" BUILD SHA256SUMS ebbtop-agent ebbtop-agent.service install-agent.sh THIRD-PARTY-NOTICES
 }
 
 case_retention() {
