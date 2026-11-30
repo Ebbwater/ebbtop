@@ -64,13 +64,14 @@ pub fn heat(frac: f32) -> Color32 {
 /// through), the value polyline is the bright top edge btop draws.
 /// Hover paints a crosshair + value readout (allocation only while
 /// hovered, plus one point Vec per graph — measured in `frame_cost`).
-pub fn graph(
+pub fn graph_with_gaps(
     ui: &mut Ui,
     vals: &[f64],
     slots: usize,
     max: f64,
     height: f32,
     color: Option<Color32>,
+    gaps: &[(usize, usize)],
 ) -> Rect {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let p = ui.painter_at(rect);
@@ -85,6 +86,31 @@ pub fn graph(
     }
     let slots = slots.max(2);
     let w = rect.width() / slots as f32;
+    // Gap bands are drawn over the grid and under the data, so an outage is
+    // a hatched interval rather than a straight line joining two samples.
+    for &(start, end) in gaps {
+        let a = start.min(slots);
+        let b = end.min(slots).max(a);
+        if a == b {
+            continue;
+        }
+        let band = Rect::from_min_max(
+            pos2(rect.left() + a as f32 * w, rect.top()),
+            pos2(rect.left() + b as f32 * w, rect.bottom()),
+        );
+        let shade = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 26);
+        let hatch = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 70);
+        p.rect_filled(band, 0.0, shade);
+        let mut x = band.left();
+        while x < band.right() {
+            let x1 = (x + band.height() * 0.25).min(band.right());
+            p.line_segment(
+                [pos2(x, band.bottom()), pos2(x1, band.top())],
+                Stroke::new(1.0, hatch),
+            );
+            x += 7.0;
+        }
+    }
     let n = vals.len().min(slots);
     let max = if max > 0.0 { max } else { 1.0 };
     for (k, v) in vals[vals.len() - n..].iter().enumerate() {
@@ -166,6 +192,19 @@ pub fn graph(
         }
     }
     rect
+}
+
+/// Plain graph with no gap bands. Callers with sample timestamps should use
+/// [`graph_with_gaps`] so outages are visible.
+pub fn graph(
+    ui: &mut Ui,
+    vals: &[f64],
+    slots: usize,
+    max: f64,
+    height: f32,
+    color: Option<Color32>,
+) -> Rect {
+    graph_with_gaps(ui, vals, slots, max, height, color, &[])
 }
 
 /// Horizontal meter with left label and right text, e.g. "Used [#####   ] 12.3 GiB".
@@ -366,6 +405,50 @@ mod tests {
         assert_eq!(heat(0.5), WARN);
         assert_eq!(heat(1.0), BAD);
         assert_eq!(heat(7.0), BAD);
+    }
+
+    /// A gap band is painted as a shaded interval plus diagonal hatching,
+    /// while the plain graph paints no hatch at all.
+    #[test]
+    fn gap_bands_paint_hatching() {
+        let hatch = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 70);
+        let count = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+            fn walk(s: &egui::Shape, hatch: Color32, n: &mut usize) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, hatch, n)),
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == hatch => *n += 1,
+                    _ => {}
+                }
+            }
+            let mut n = 0;
+            shapes.iter().for_each(|c| walk(&c.shape, hatch, &mut n));
+            n
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(320.0, 100.0),
+            )),
+            ..Default::default()
+        };
+        let mut gapped = egui::Context::default().run_ui(input.clone(), |ui| {
+            graph_with_gaps(
+                ui,
+                &[10.0, 20.0, 30.0, 40.0],
+                4,
+                100.0,
+                40.0,
+                Some(CPU),
+                &[(1, 3)],
+            );
+        });
+        gapped.textures_delta.clear();
+        let mut plain = egui::Context::default().run_ui(input, |ui| {
+            graph(ui, &[10.0, 20.0, 30.0, 40.0], 4, 100.0, 40.0, Some(CPU));
+        });
+        plain.textures_delta.clear();
+        assert!(count(&gapped.shapes) > 0, "gap band must hatch");
+        assert_eq!(count(&plain.shapes), 0, "plain graph must stay clean");
     }
 
     /// The bar's colours are derived from the existing palette, not new hues:

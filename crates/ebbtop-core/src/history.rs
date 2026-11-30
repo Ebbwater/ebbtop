@@ -11,6 +11,11 @@ use crate::wire::{DiskInfo, KillResult, Metrics, ProcessMetricsResponse, Process
 /// 5 minutes at 1 s.
 pub const HISTORY_LEN: usize = 300;
 
+/// Distinct sample gaps kept for gap bands. A host can have a few outages in
+/// a 5 minute window, not hundreds; the cap bounds memory from a hostile or
+/// malfunctioning sample stream.
+pub const MAX_GAPS: usize = 8;
+
 /// Distinct names tracked per name-keyed history map (`net`, `disk_io`,
 /// `gpu_pct`, `gpu_mem_pct`). The time dimension of every ring is capped at
 /// [`HISTORY_LEN`]; this caps the *name* dimension. A real host has a
@@ -173,6 +178,10 @@ pub struct State {
     /// Per-disk I/O rates, bytes/s (rx = read, tx = written).
     pub disk_io: HashMap<String, Ring<NetRate>>,
     pub stats: TickStats,
+    /// Sample-time intervals longer than [`GAP_MS`], newest last. Used to
+    /// hatch the gap band on graphs instead of drawing a straight line
+    /// across an outage.
+    pub gaps: Ring<(u64, u64)>,
     /// Latest `get_process_metrics` reply (for the selected pid at poll time).
     /// `proc_detail_cpu` holds its CPU history; both are stale across
     /// disconnects like `metrics`/`procs` and are reset by a fresh State on
@@ -214,6 +223,7 @@ impl Default for State {
             net: HashMap::new(),
             disk_io: HashMap::new(),
             stats: TickStats::default(),
+            gaps: Ring::new(MAX_GAPS),
             proc_detail: None,
             proc_detail_recv_ms: 0,
             proc_detail_cpu: Ring::new(HISTORY_LEN),
@@ -313,6 +323,7 @@ impl State {
                 self.stats.interval_ms.push(iv);
                 if iv > GAP_MS {
                     self.stats.gaps += 1;
+                    self.gaps.push((prev, t));
                 }
             }
             _ => {}
@@ -573,6 +584,22 @@ mod tests {
     }
 
     #[test]
+    fn gaps_are_bounded() {
+        let mut s = State::default();
+        for i in 1..20u64 {
+            let t = i * 5_000;
+            s.apply(
+                Event::Metrics {
+                    m: metrics(t, 0),
+                    recv_ms: t,
+                },
+                0,
+            );
+        }
+        assert!(s.gaps.len() <= MAX_GAPS, "got {}", s.gaps.len());
+    }
+
+    #[test]
     fn percentile_nearest_rank() {
         let v: Vec<i64> = (1..=100).collect();
         assert_eq!(percentile(&v, 50.0), Some(50));
@@ -686,6 +713,10 @@ mod tests {
             vec![1_000, 2_500]
         );
         assert_eq!(s.stats.gaps, 1);
+        assert_eq!(
+            s.gaps.iter().copied().collect::<Vec<_>>(),
+            vec![(2_000, 4_500)]
+        );
         assert_eq!(s.stats.repeats, 1);
         assert_eq!(s.cpu.len(), 3);
         assert_eq!(s.stats.age_p(100.0), Some(500));

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use ebbtop_core::client::{self, ClientConfig};
-use ebbtop_core::history::{Conn, NetRate, Ring, State};
+use ebbtop_core::history::{Conn, NetRate, Point, Ring, State};
 #[cfg(not(feature = "store"))]
 use ebbtop_core::update as core_update;
 use ebbtop_core::view::{self, SortKey};
@@ -25,6 +25,38 @@ use crate::version;
 use crate::widgets as w;
 
 const STALE_MS: i64 = 2000;
+
+/// Map sample-time gap intervals to slot ranges in the currently drawn
+/// window. A gap longer than the window has no points in view and is left out
+/// rather than drawn across the whole graph.
+fn gap_bands(times: &[u64], gaps: &[(u64, u64)], slots: usize) -> Vec<(usize, usize)> {
+    let n = times.len().min(slots);
+    if n == 0 {
+        return Vec::new();
+    }
+    let shown = &times[times.len() - n..];
+    let mut out = Vec::new();
+    for &(from, to) in gaps {
+        let Some(start) = shown.iter().position(|t| *t >= from) else {
+            continue;
+        };
+        let Some(end) = shown.iter().rposition(|t| *t <= to) else {
+            continue;
+        };
+        if end >= start {
+            out.push((slots - n + start, slots - n + end + 1));
+        }
+    }
+    out
+}
+
+fn gaps_of(st: &State) -> Vec<(u64, u64)> {
+    st.gaps.iter().copied().collect()
+}
+
+fn point_times(points: &[Point]) -> Vec<u64> {
+    points.iter().map(|p| p.0).collect()
+}
 
 /// The GPU box is omitted entirely on hosts without a usable GPU.
 fn has_gpu(st: &State) -> bool {
@@ -1260,8 +1292,10 @@ impl App {
                         );
                     }
                 });
-                let vals: Vec<f64> = st.cpu.iter().map(|p| p.1).collect();
-                w::graph(ui, &vals, slots, 100.0, graph_h, Some(w::CPU));
+                let pts: Vec<Point> = st.cpu.iter().copied().collect();
+                let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+                w::graph_with_gaps(ui, &vals, slots, 100.0, graph_h, Some(w::CPU), &bands);
                 ui.add_space(4.0);
                 let cols = ((ui.available_width() / 150.0).floor() as usize).clamp(1, 8);
                 for (row_i, chunk) in m.cpu_per_core.chunks(cols).enumerate() {
@@ -1351,14 +1385,18 @@ impl App {
                         Some(w::GPU),
                     );
                     if let Some(ring) = st.gpu_pct.get(&g.name) {
-                        let vals: Vec<f64> = ring.iter().map(|p| p.1).collect();
-                        w::graph(ui, &vals, slots, 100.0, 24.0, Some(w::GPU));
+                        let pts: Vec<Point> = ring.iter().copied().collect();
+                        let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                        let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::GPU), &bands);
                     }
                     // VRAM history (ring added in history.rs, same clock).
                     // No label line: 24+18 keeps the box compact for half-screen.
                     if let Some(ring) = st.gpu_mem_pct.get(&g.name) {
-                        let vals: Vec<f64> = ring.iter().map(|p| p.1).collect();
-                        w::graph(ui, &vals, slots, 100.0, 18.0, Some(w::GPU));
+                        let pts: Vec<Point> = ring.iter().copied().collect();
+                        let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                        let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 18.0, Some(w::GPU), &bands);
                     }
                     if i + 1 < gpus.len() {
                         ui.add_space(4.0);
@@ -1397,14 +1435,18 @@ impl App {
                 ),
                 Some(w::MEM),
             );
-            let vals: Vec<f64> = st.mem_pct.iter().map(|p| p.1).collect();
-            w::graph(ui, &vals, slots, 100.0, 24.0, Some(w::MEM));
+            let pts: Vec<Point> = st.mem_pct.iter().copied().collect();
+            let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+            let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+            w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::MEM), &bands);
             // Swap history was already tracked in State, just not drawn.
             // Only drawn when swap exists, to save vertical room.
             if m.swap_total > 0 {
-                let svals: Vec<f64> = st.swap_pct.iter().map(|p| p.1).collect();
+                let spts: Vec<Point> = st.swap_pct.iter().copied().collect();
+                let svals: Vec<f64> = spts.iter().map(|p| p.1).collect();
+                let sbands = gap_bands(&point_times(&spts), &gaps_of(st), slots);
                 // Amber (DISK) reads as swap/disk-backed, distinct from RAM green.
-                w::graph(ui, &svals, slots, 100.0, 18.0, Some(w::DISK));
+                w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::DISK), &sbands);
             }
         });
         let collapsed = !open;
@@ -1452,6 +1494,8 @@ impl App {
             };
             let take = slots.min(ring.len());
             let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
+            let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
+            let bands = gap_bands(&times, &gaps_of(st), slots);
             for (arrow, color, sel) in [("rx", w::RX, true), ("tx", w::TX, false)] {
                 let linear: Vec<f64> = recent
                     .iter()
@@ -1479,7 +1523,7 @@ impl App {
                             .color(w::DIM),
                     );
                 });
-                w::graph(ui, &vals, slots, peak, 30.0, Some(color));
+                w::graph_with_gaps(ui, &vals, slots, peak, 30.0, Some(color), &bands);
             }
         });
         let collapsed = !open;
@@ -1552,6 +1596,8 @@ impl App {
                     // No choice, no picker: mirrors the host picker rule.
                     let show_pick = names.len() > 1;
                     let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
+                    let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
+                    let bands = gap_bands(&times, &gaps_of(st), slots);
                     for (arrow, color, sel) in [("r", w::RX, true), ("w", w::TX, false)] {
                         let linear: Vec<f64> = recent
                             .iter()
@@ -1608,7 +1654,7 @@ impl App {
                                 .color(w::DIM),
                             );
                         });
-                        w::graph(ui, &vals, slots, peak, 18.0, Some(color));
+                        w::graph_with_gaps(ui, &vals, slots, peak, 18.0, Some(color), &bands);
                     }
                 }
             }
@@ -1885,7 +1931,9 @@ impl App {
                             }
                         }
                         // CPU + RSS graphs side by side: no added height.
-                        let cpu_vals: Vec<f64> = st.proc_detail_cpu.iter().map(|pt| pt.1).collect();
+                        let cpu_pts: Vec<Point> = st.proc_detail_cpu.iter().copied().collect();
+                        let cpu_vals: Vec<f64> = cpu_pts.iter().map(|pt| pt.1).collect();
+                        let cpu_bands = gap_bands(&point_times(&cpu_pts), &gaps_of(st), slots);
                         if cpu_vals.is_empty() {
                             ui.label(
                                 RichText::new(l10n::text(loc, Key::NoDetail))
@@ -1893,12 +1941,29 @@ impl App {
                                     .color(w::DIM),
                             );
                         } else {
-                            let mem_vals: Vec<f64> =
-                                st.proc_detail_mem.iter().map(|pt| pt.1).collect();
+                            let mem_pts: Vec<Point> = st.proc_detail_mem.iter().copied().collect();
+                            let mem_vals: Vec<f64> = mem_pts.iter().map(|pt| pt.1).collect();
+                            let mem_bands = gap_bands(&point_times(&mem_pts), &gaps_of(st), slots);
                             let mem_peak = mem_vals.iter().copied().fold(0.0, f64::max);
                             ui.columns(2, |c| {
-                                w::graph(&mut c[0], &cpu_vals, slots, 100.0, 40.0, Some(w::CPU));
-                                w::graph(&mut c[1], &mem_vals, slots, mem_peak, 40.0, Some(w::MEM));
+                                w::graph_with_gaps(
+                                    &mut c[0],
+                                    &cpu_vals,
+                                    slots,
+                                    100.0,
+                                    40.0,
+                                    Some(w::CPU),
+                                    &cpu_bands,
+                                );
+                                w::graph_with_gaps(
+                                    &mut c[1],
+                                    &mem_vals,
+                                    slots,
+                                    mem_peak,
+                                    40.0,
+                                    Some(w::MEM),
+                                    &mem_bands,
+                                );
                             });
                         }
                     }
@@ -5286,6 +5351,15 @@ mod tests {
         let idx2 = vec![1, 2];
         assert_eq!(move_selection(&rows, &idx2, Some(20), false), Some(30));
         assert_eq!(move_selection(&rows, &idx2, Some(10), false), Some(20));
+    }
+
+    #[test]
+    fn gap_bands_map_sample_time_to_slots() {
+        let times = vec![1_000, 2_000, 5_000, 6_000];
+        assert_eq!(gap_bands(&times, &[(2_000, 5_000)], 4), vec![(1, 3)]);
+        // A gap entirely outside the window is not drawn across the graph.
+        assert!(gap_bands(&times, &[(100, 500)], 4).is_empty());
+        assert!(gap_bands(&[], &[(2_000, 5_000)], 4).is_empty());
     }
 
     #[test]
