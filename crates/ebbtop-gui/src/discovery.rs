@@ -992,8 +992,10 @@ mod tests {
 
         for size in [(960.0, 1040.0), (640.0, 520.0)] {
             for loc in Locale::ALL {
-                let mut d = Discovery::default();
-                d.finished = true;
+                let mut d = Discovery {
+                    finished: true,
+                    ..Default::default()
+                };
                 let mut harness = egui_kittest::Harness::builder()
                     .with_size(egui::vec2(size.0, size.1))
                     .build_ui(move |ui| {
