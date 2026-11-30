@@ -128,6 +128,17 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                 let d = collect_disks(&state).await;
                 let _ = send_json(&mut socket, &d).await;
             }
+            Message::Text(ref text) if text == "get_container_labels" => {
+                // Additive JSON control plane, like disks. Read-only tokens
+                // get it: it contains names and images, no process detail.
+                let mut cache = state.cache_container_labels.lock().await;
+                if !cache.is_fresh(std::time::Duration::from_secs(30)) {
+                    cache.set(crate::containers::collect());
+                }
+                if let Some(v) = cache.get() {
+                    let _ = send_json(&mut socket, v).await;
+                }
+            }
             Message::Text(ref text) if text == "get_processes" => {
                 let payload = collect_processes_all(&state).await;
 

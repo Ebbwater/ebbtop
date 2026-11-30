@@ -4,6 +4,7 @@
 //! an ephemeral loopback port, so these tests cover the same route table the
 //! agent runs.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -428,4 +429,33 @@ async fn an_oversized_label_is_refused_before_any_exchange() {
     )
     .await;
     assert_eq!(ok, 200, "body: {body}");
+}
+
+/// Detail replies over 768 bytes are gzipped by the production frame path.
+fn frame_text(m: Message) -> String {
+    match m {
+        Message::Text(t) => t,
+        Message::Binary(b) => {
+            let mut dec = flate2::read::GzDecoder::new(&b[..]);
+            let mut s = String::new();
+            dec.read_to_string(&mut s).expect("gunzip reply");
+            s
+        }
+        other => panic!("reply must be text or gzipped binary: {other:?}"),
+    }
+}
+
+/// Container labels are additive read-only control-plane data, like disks.
+#[tokio::test]
+async fn an_issued_token_can_read_container_labels() {
+    let h = start().await;
+    let rec = h.state.pairing.issue(Some("laptop")).unwrap();
+    let mut ws = ws_connect(h.addr, Some(&rec.token)).await;
+    ws.send(Message::Text("get_container_labels".into()))
+        .await
+        .unwrap();
+    let t = frame_text(next_frame(&mut ws).await.expect("no labels reply"));
+    let v = json(&t);
+    assert!(v.get("labels").is_some(), "{t}");
+    assert!(v.get("cached_at").is_some(), "{t}");
 }
