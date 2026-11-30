@@ -39,8 +39,8 @@ missing locale is a compile error rather than a silent English fallback.
 - `config.json` keys and values, keyring service/account names, `EBBTOP_TOKEN`
   and other environment-variable names;
 - raw painted data: hostnames, process names, users, commands, arguments,
-  cwd/exe paths, interface and disk names, GPU models, thread names, PIDs and
-  every numeric field;
+  cwd/exe paths, interface and disk names, GPU models, thread names, PIDs,
+  container names and container image references, and every numeric field;
 - the support summary (`support_summary_text` / `ebbtop-support.txt`), the log
   lines (`probe <tag>: <detail>`, `pair <tag>: <detail>`, update notes) and
   `Diagnosis.detail` / `PairError.detail` — the scrubbed raw error chains — so

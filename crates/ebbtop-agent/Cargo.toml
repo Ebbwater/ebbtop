@@ -15,7 +15,7 @@ name = "ebbtop_agent"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "process", "time"] }
 axum = { version = "0.7", features = ["ws", "macros"] }
 axum-server = { version = "0.7" }
 sysinfo = { version = "0.37", features = ["network", "disk", "component"] }

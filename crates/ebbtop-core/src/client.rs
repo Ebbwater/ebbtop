@@ -35,7 +35,8 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 }
 
 use crate::wire::{
-    self, DetailReply, DiskInfo, Frame, KillJob, KillResult, Metrics, ProcessMetricsResponse,
+    self, ContainerLabels, DetailReply, DiskInfo, Frame, KillJob, KillResult, Metrics,
+    ProcessMetricsResponse,
     Processes,
 };
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,11 @@ pub enum Event {
     },
     Disks {
         d: Vec<DiskInfo>,
+        recv_ms: u64,
+    },
+    /// Read-only container labels, refreshed every 30 ticks.
+    ContainerLabels {
+        labels: ContainerLabels,
         recv_ms: u64,
     },
     ProcessDetail {
@@ -763,6 +769,20 @@ async fn session<F: FnMut(Event)>(
             .await?;
             emit(Event::Disks {
                 d,
+                recv_ms: now_ms(),
+            });
+        }
+        if n.is_multiple_of(30) {
+            let labels = request(
+                &mut ws,
+                wire::encode_container_labels_request(),
+                "get_container_labels",
+                cfg.reply_timeout,
+                wire::decode_container_labels,
+            )
+            .await?;
+            emit(Event::ContainerLabels {
+                labels,
                 recv_ms: now_ms(),
             });
         }

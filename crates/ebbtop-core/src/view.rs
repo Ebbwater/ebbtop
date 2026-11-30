@@ -210,6 +210,30 @@ pub fn workload_label(key: &str) -> String {
     key.strip_suffix(".service").unwrap_or(key).to_string()
 }
 
+/// `YYYY-MM-DD` for a unix timestamp, in UTC, without a date crate: one hover
+/// string does not justify a dependency. `None` for 0, which is what an absent
+/// timestamp and an older agent both decode to. The result is a canonical
+/// timestamp, not prose, so it is never localized.
+pub fn created_date(created: u64) -> Option<String> {
+    if created == 0 {
+        return None;
+    }
+    // Civil date from days since the epoch (Howard Hinnant's `civil_from_days`,
+    // the algorithm `time` and `chrono` use internally).
+    let days = (created / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let y = if m <= 2 { y + 1 } else { y };
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
 /// One workload roll-up: a container, a systemd unit, or the host.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkloadGroup {
@@ -386,6 +410,16 @@ mod tests {
         );
         let label = workload_label(&key);
         assert!(label.starts_with("libpod-"), "{label}");
+    }
+
+    #[test]
+    fn created_date_renders_utc_civil_dates() {
+        assert_eq!(created_date(0), None, "0 means the agent did not report one");
+        assert_eq!(created_date(1_700_000_000).as_deref(), Some("2023-11-14"));
+        assert_eq!(created_date(1_790_535_986).as_deref(), Some("2026-09-25"));
+        // A leap day, and the second day of the epoch.
+        assert_eq!(created_date(1_709_164_800).as_deref(), Some("2024-02-29"));
+        assert_eq!(created_date(86_400).as_deref(), Some("1970-01-02"));
     }
 
     #[test]
