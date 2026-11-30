@@ -96,6 +96,9 @@ pub struct AppState {
     pub cache_process_metrics:
         Arc<Mutex<HashMap<u32, CacheEntry<crate::types::ProcessMetricsResponse>>>>,
     pub cache_journal_entries: Arc<Mutex<HashMap<u32, CacheEntry<crate::types::JournalResponse>>>>,
+
+    // Read-only container labels, refreshed at most every 30 s.
+    pub cache_container_labels: Arc<Mutex<CacheEntry<crate::containers::ContainerLabels>>>,
 }
 
 /// TTL-gated value behind a std Mutex, for `static` caches on hot paths.
@@ -224,6 +227,7 @@ impl AppState {
             cache_processes: Arc::new(Mutex::new(CacheEntry::new())),
             cache_process_metrics: Arc::new(Mutex::new(HashMap::new())),
             cache_journal_entries: Arc::new(Mutex::new(HashMap::new())),
+            cache_container_labels: Arc::new(Mutex::new(CacheEntry::new())),
         }
     }
 

@@ -16,6 +16,7 @@
 //! `#[serde(default)]` / proto3 defaults so a legacy agent still decodes
 //! (with empty user/state, `sampled_at_ms == 0` and `start_time_ms == 0`).
 
+use std::collections::HashMap;
 use std::io::Read;
 
 use serde::Deserialize;
@@ -29,6 +30,34 @@ pub struct DiskInfo {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub is_partition: bool,
+}
+
+/// Read-only labels for one `libpod-<id>` workload. Host data, never
+/// localized; both fields default so an older agent decodes with no labels.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ContainerLabel {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub image: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ContainerLabels {
+    /// Full container id, without the `libpod-` prefix.
+    #[serde(default)]
+    pub labels: HashMap<String, ContainerLabel>,
+    #[serde(default)]
+    pub cached_at: u64,
+}
+
+/// Additive control-plane request, served from the agent's read-only metadata.
+pub fn encode_container_labels_request() -> &'static str {
+    "get_container_labels"
+}
+
+pub fn decode_container_labels(f: Frame<'_>) -> anyhow::Result<ContainerLabels> {
+    json(f)
 }
 
 /// Cumulative byte counters since boot, per interface.
@@ -717,6 +746,18 @@ mod tests {
     #[test]
     fn process_detail_unexpected_shape_is_an_error() {
         assert!(decode_process_detail(Frame::Text("{}")).is_err());
+    }
+
+    #[test]
+    fn container_labels_decode_and_default() {
+        let s = r#"{"labels":{"abc123":{"name":"web","image":"nginx"}},"cached_at":9}"#;
+        let v = decode_container_labels(Frame::Text(s)).unwrap();
+        assert_eq!(v.labels["abc123"].name, "web");
+        assert_eq!(v.labels["abc123"].image, "nginx");
+        // An older agent or an empty reply yields no labels, not an error.
+        let old = decode_container_labels(Frame::Text("{}")).unwrap();
+        assert!(old.labels.is_empty());
+        assert_eq!(old.cached_at, 0);
     }
 
     #[test]

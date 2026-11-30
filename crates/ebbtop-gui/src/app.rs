@@ -26,6 +26,26 @@ use crate::widgets as w;
 
 const STALE_MS: i64 = 2000;
 
+/// Prefer a resolved container name over `libpod-<id>`. The id stays in the
+/// hover text alongside the image, and an unresolved id keeps today's label.
+fn workload_display(key: &str, st: &State) -> (String, String) {
+    let Some(id) = key.strip_prefix("libpod-") else {
+        return (view::workload_label(key), String::new());
+    };
+    if let Some(label) = st.container_labels.get(id)
+        && !label.name.is_empty()
+    {
+        let hover = if label.image.is_empty() {
+            id.to_string()
+        } else {
+            format!("{id} ({})", label.image)
+        };
+        return (label.name.clone(), hover);
+    }
+    (view::workload_label(key), String::new())
+}
+
+
 /// The GPU box is omitted entirely on hosts without a usable GPU.
 fn has_gpu(st: &State) -> bool {
     st.metrics
@@ -1961,10 +1981,12 @@ impl App {
                                 |s: String, c: Color32| RichText::new(s).monospace().color(c);
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
-                                ui.label(mono(
-                                    view::workload_label(&g.key),
+                                let (label, hover) = workload_display(&g.key, st);
+                                ui.add(egui::Label::new(mono(
+                                    label,
                                     if active { w::ACCENT } else { w::TEXT },
-                                ));
+                                )))
+                                .on_hover_text(hover);
                             });
                             row.col(|ui| {
                                 ui.label(mono(g.pids.to_string(), w::DIM));
@@ -2224,7 +2246,9 @@ impl App {
                                 ui.label(mono(view::bytes(r.mem_bytes), w::DIM));
                             });
                             row.col(|ui| {
-                                ui.label(mono(view::workload_label(row_wk.unwrap_or("")), w::DIM));
+                                let (label, hover) = workload_display(row_wk.unwrap_or(""), st);
+                                ui.add(egui::Label::new(mono(label, w::DIM)))
+                                    .on_hover_text(hover);
                             });
                         }
                         if row.response().clicked() {
@@ -5176,6 +5200,33 @@ mod tests {
         let idx2 = vec![1, 2];
         assert_eq!(move_selection(&rows, &idx2, Some(20), false), Some(30));
         assert_eq!(move_selection(&rows, &idx2, Some(10), false), Some(20));
+    }
+
+    #[test]
+    fn workload_display_prefers_resolved_container_names() {
+        use ebbtop_core::wire::{ContainerLabel, ContainerLabels};
+        let mut st = State::default();
+        let mut labels = ContainerLabels::default();
+        labels.labels.insert(
+            "abcdef123456".into(),
+            ContainerLabel {
+                name: "web".into(),
+                image: "nginx:latest".into(),
+            },
+        );
+        st.apply(
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
+            0,
+        );
+        assert_eq!(
+            workload_display("libpod-abcdef123456", &st),
+            ("web".to_string(), "abcdef123456 (nginx:latest)".to_string())
+        );
+        assert_eq!(
+            workload_display("libpod-deadbeefdead", &st).0,
+            "libpod-deadbeefdead"
+        );
+        assert_eq!(workload_display("", &st).0, "(host)");
     }
 
     #[test]
