@@ -504,3 +504,19 @@ async fn the_operator_token_gets_detail_with_secrets_redacted() {
 
     child.kill().await.ok();
 }
+
+/// Container labels are additive read-only control-plane data, like disks.
+/// A paired read-only token gets names and images, no process detail.
+#[tokio::test]
+async fn an_issued_token_can_read_container_labels() {
+    let h = start().await;
+    let rec = h.state.pairing.issue(Some("laptop")).unwrap();
+    let mut ws = ws_connect(h.addr, Some(&rec.token)).await;
+    ws.send(Message::Text("get_container_labels".into()))
+        .await
+        .unwrap();
+    let t = frame_text(next_frame(&mut ws).await.expect("no labels reply"));
+    let v = json(&t);
+    assert!(v.get("labels").is_some(), "{t}");
+    assert!(v.get("cached_at").is_some(), "{t}");
+}
