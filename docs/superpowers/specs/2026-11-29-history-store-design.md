@@ -94,9 +94,11 @@ without changing callers.
 
 ## 6. File layout
 
-Root: `dirs::data_dir()/ebbtop/history/`. On Windows this is
-`%LOCALAPPDATA%\ebbtop\history`; on macOS `~/Library/Application
-Support/ebbtop/history`. Config stays in `config_dir`, history does not.
+Root: `dirs::data_local_dir()/ebbtop/history/`, the base the client already
+uses for its log and support summary, so history never lands in the config
+tree. On Windows this is `%LOCALAPPDATA%\ebbtop\history`; on macOS
+`~/Library/Application Support/ebbtop/history`; on Linux
+`~/.local/share/ebbtop/history`. Config stays in `config_dir`, history does not.
 
 ```
 history/
