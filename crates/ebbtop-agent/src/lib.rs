@@ -11,6 +11,7 @@ pub mod platform;
 pub mod probe;
 pub mod proc_util;
 pub mod proto;
+pub mod redact;
 pub mod secret;
 pub mod server;
 pub mod state;
