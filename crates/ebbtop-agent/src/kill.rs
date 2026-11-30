@@ -620,8 +620,16 @@ mod tests {
                 .as_deref(),
             Some(ERR_SELF)
         );
+        // A fixed "absent" pid is not portable: some containers run with a
+        // high pid_max and 999999 is a live process. Pick one that is really
+        // absent on this host instead of assuming a number.
+        let absent_pid = (100_000..1_000_000)
+            .find(|p| !std::path::Path::new(&format!("/proc/{p}")).exists())
+            .expect("an absent pid must exist");
         assert_eq!(
-            handle_kill_request("kill:999999:1:TERM").error.as_deref(),
+            handle_kill_request(&format!("kill:{absent_pid}:1:TERM"))
+                .error
+                .as_deref(),
             Some(ERR_NO_PROC)
         );
         assert_eq!(
