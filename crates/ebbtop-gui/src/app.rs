@@ -74,6 +74,33 @@ fn move_selection(
     Some(rows[idx[next]].pid)
 }
 
+/// Move the pinned row to the front of the already filtered and sorted index.
+/// The pin is anchored on start time: a recycled pid with a different start
+/// must not inherit it.
+fn pinned_first(
+    rows: &[ebbtop_core::wire::Process],
+    idx: Vec<usize>,
+    pin: Option<(u32, u64)>,
+) -> Vec<usize> {
+    let Some((pid, start)) = pin else {
+        return idx;
+    };
+    let Some(pos) = idx
+        .iter()
+        .position(|&ri| rows[ri].pid == pid && rows[ri].start_time_ms == start)
+    else {
+        return idx;
+    };
+    let mut out = Vec::with_capacity(idx.len());
+    out.push(idx[pos]);
+    out.extend(
+        idx.into_iter()
+            .enumerate()
+            .filter_map(|(i, ri)| (i != pos).then_some(ri)),
+    );
+    out
+}
+
 /// Phase 2 kill: snapshot of the confirmed target (name for the dialog,
 /// pid + start time for the agent request).
 #[derive(Debug, Clone)]
@@ -194,6 +221,9 @@ pub struct App {
     sort: SortKey,
     desc: bool,
     selected: Option<u32>,
+    /// Pinned process row, anchored on `(pid, start_time_ms)` so PID reuse
+    /// cannot inherit the pin. Session only, not persisted in config.
+    pinned: Option<(u32, u64)>,
     /// Shared with the client task (`ClientConfig::detail_pid`): the GUI
     /// still owns `selected`; this mirrors it so the 1 s session loop can
     /// poll `get_process_metrics:<pid>` without a lock or a second loop.
@@ -423,6 +453,7 @@ impl App {
             sort: SortKey::Cpu,
             desc: true,
             selected: None,
+            pinned: None,
             detail_pid: Arc::new(AtomicU32::new(client::NO_DETAIL_PID)),
             settings_open: false,
             settings_tab: SettingsTab::Connection,
@@ -2022,7 +2053,7 @@ impl App {
                 if let Some(w) = &self.workload_filter {
                     v.retain(|&i| st.row_workload.get(i).is_some_and(|k| k == w));
                 }
-                v
+                pinned_first(&p.rows, v, self.pinned)
             };
             let want_focus = !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Slash));
             let mut clear_workload = false;
@@ -2070,6 +2101,65 @@ impl App {
                         clear_workload = true;
                     }
                 }
+                // One named control for pinning, not a tab stop per row. Arrow
+                // keys select, P toggles the pin, and this button does the same
+                // for pointer users.
+                if let Some(pid) = self.selected
+                    && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
+                {
+                    let next = (pid, r.start_time_ms);
+                    let is_pinned = self.pinned == Some(next);
+                    if ui
+                        .button(l10n::text(
+                            loc,
+                            if is_pinned {
+                                Key::BtnUnpinProcess
+                            } else {
+                                Key::BtnPinProcess
+                            },
+                        ))
+                        .on_hover_text(l10n::text(
+                            loc,
+                            if is_pinned {
+                                Key::HoverUnpinProcess
+                            } else {
+                                Key::HoverPinProcess
+                            },
+                        ))
+                        .clicked()
+                    {
+                        self.pinned = if is_pinned { None } else { Some(next) };
+                    }
+                }
+                if let Some((pid, start)) = self.pinned {
+                    let gone = !p
+                        .rows
+                        .iter()
+                        .any(|r| r.pid == pid && r.start_time_ms == start);
+                    let chip = l10n::fmt(
+                        loc,
+                        if gone {
+                            Key::PinnedGone
+                        } else {
+                            Key::PinnedChip
+                        },
+                        &[&pid.to_string()],
+                    );
+                    let resp = ui
+                        .add(
+                            egui::Label::new(RichText::new(chip).monospace().color(if gone {
+                                w::WARN
+                            } else {
+                                w::ACCENT
+                            }))
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(l10n::text(loc, Key::HoverUnpinProcess))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.pinned = None;
+                    }
+                }
                 if p.sampled_at_ms > 0 {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::AtTime, &[&local_time(p.sampled_at_ms)]))
@@ -2097,6 +2187,20 @@ impl App {
                 if up || down {
                     selected = move_selection(&p.rows, &idx, selected, up);
                 }
+            }
+            // P pins or unpins the selected row. The pin identity includes
+            // start time, so a reused pid cannot inherit it.
+            if !self.settings_open
+                && ui.input(|i| i.key_pressed(egui::Key::P))
+                && let Some(pid) = selected
+                && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
+            {
+                let next = (pid, r.start_time_ms);
+                self.pinned = if self.pinned == Some(next) {
+                    None
+                } else {
+                    Some(next)
+                };
             }
             let narrow = ui.available_width() < 640.0;
             let mut tb = TableBuilder::new(ui)
@@ -2193,7 +2297,13 @@ impl App {
                         let mono = |s: String, c: Color32| RichText::new(s).monospace().color(c);
                         let memf = r.mem_bytes as f32 * 100.0 / mem_total as f32;
                         row.col(|ui| {
-                            ui.label(mono(r.pid.to_string(), w::DIM));
+                            let pinned_here = self.pinned.is_some_and(|(pid, start)| {
+                                pid == r.pid && start == r.start_time_ms
+                            });
+                            ui.label(mono(
+                                r.pid.to_string(),
+                                if pinned_here { w::ACCENT } else { w::DIM },
+                            ));
                         });
                         row.col(|ui| {
                             ui.label(mono(r.name.clone(), w::TEXT));
@@ -5176,6 +5286,53 @@ mod tests {
         let idx2 = vec![1, 2];
         assert_eq!(move_selection(&rows, &idx2, Some(20), false), Some(30));
         assert_eq!(move_selection(&rows, &idx2, Some(10), false), Some(20));
+    }
+
+    #[test]
+    fn pinned_row_moves_to_front_and_survives_reused_pid() {
+        fn proc(pid: u32, start: u64) -> Process {
+            Process {
+                pid,
+                name: format!("p{pid}"),
+                cpu_usage: 0.0,
+                mem_bytes: 0,
+                user: "kyler".into(),
+                state: "Sleeping".into(),
+                start_time_ms: start,
+                cgroup: String::new(),
+            }
+        }
+        let rows = vec![proc(10, 100), proc(20, 200), proc(30, 300)];
+        let idx = vec![0, 1, 2];
+        assert_eq!(
+            pinned_first(&rows, idx.clone(), Some((20, 200))),
+            vec![1, 0, 2]
+        );
+        // Same pid, different start: that is a different process, so the pin
+        // must not attach to it.
+        assert_eq!(
+            pinned_first(&rows, idx.clone(), Some((20, 999))),
+            vec![0, 1, 2]
+        );
+        assert_eq!(pinned_first(&rows, idx.clone(), None), vec![0, 1, 2]);
+        // A filtered subset keeps its other rows in their existing order.
+        assert_eq!(pinned_first(&rows, vec![2, 0], Some((30, 300))), vec![2, 0]);
+    }
+
+    #[test]
+    fn pinned_row_renders_first_while_sort_stays_unchanged() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        let now = client::now_ms();
+        fake_state(&app, now);
+        // Default sort is CPU desc, so 4242 would be first without the pin.
+        app.pinned = Some((7, 1_700_000_000_000 + 7));
+        let shapes = frame(&ctx, &mut app, 960.0, 1040.0, vec![]);
+        let rows = table_rows(&shapes, true);
+        assert_eq!(rows.first().map(|r| r.0.as_str()), Some("7"), "{rows:?}");
+        assert!(rows.iter().any(|r| r.0 == "4242"));
     }
 
     #[test]

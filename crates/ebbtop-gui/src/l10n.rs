@@ -515,6 +515,22 @@ strings! {
     ),
     AccessClearWorkload => ("Clear workload filter", "清除工作负载筛选", "清除工作負載篩選"),
 
+    // ---- Pinned process row ----------------------------------------------
+    HoverPinProcess => (
+        "pin this process to the top of the table",
+        "将此进程固定在表格顶部",
+        "將此處理程序固定在表格頂端"
+    ),
+    HoverUnpinProcess => (
+        "unpin this process",
+        "取消固定此进程",
+        "取消固定此處理程序"
+    ),
+    BtnPinProcess => ("Pin", "固定", "固定"),
+    BtnUnpinProcess => ("Unpin", "取消固定", "取消固定"),
+    PinnedChip => ("pinned {}", "已固定 {}", "已固定 {}"),
+    PinnedGone => ("pinned {} (gone)", "已固定 {}（已退出）", "已固定 {}（已結束）"),
+
     // ---- Update dialog (updater builds only) -----------------------------
     UpdateAvailTitle => ("Update available", "有可用更新", "有可用更新"),
     UpdateDownloadingTitle => ("Downloading update", "正在下载更新", "正在下載更新"),

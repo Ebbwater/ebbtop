@@ -661,15 +661,16 @@ fn a11y_keyboard_selects_a_row_and_reaches_kill() {
 
     // Tab into the dialog, choose TERM, and confirm. Finding A-3: egui does
     // not move focus into the window, and the dialog's widgets come last in
-    // the frame, so the confirm sits behind every visible table row — 78
-    // presses from Kill. The fixing slice focuses the dialog on open and this
+    // the frame, so the confirm sits behind every visible table row — 79
+    // presses from Kill (the header's Pin button adds one named stop when a
+    // row is selected). The fixing slice focuses the dialog on open and this
     // number drops to 1.
     let (stop, _) = w
         .focus_matching(&mut app, SCREEN, 200, |n| n.name() == Some("Send TERM"))
         .expect("Send TERM must be reachable with Tab");
     assert_eq!(
-        stop, 77,
-        "the confirm dialog moved in the tab order: it used to be press 78"
+        stop, 78,
+        "the confirm dialog moved in the tab order: it used to be press 79"
     );
     w.frame(&mut app, SCREEN, vec![key(egui::Key::Space)]);
     assert!(
