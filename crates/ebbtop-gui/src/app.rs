@@ -72,6 +72,55 @@ fn point_times(points: &[Point]) -> Vec<u64> {
     points.iter().map(|p| p.0).collect()
 }
 
+/// Prefer a resolved container name over `libpod-<id>`. The full id stays in
+/// the hover text alongside the image.
+///
+/// A container the agent could not resolve keeps its short-id label. When the
+/// agent *did* answer (a non-empty label map) and this id is absent from it, the
+/// hover says so explicitly: the container is probably gone from the runtime
+/// since the last 30 s refresh, and a bare label would read as "this is a
+/// container named libpod-…". With no label map at all — an agent that predates
+/// the call, or a host with no container runtime — there is nothing to report
+/// and the hover stays empty, which is today's behaviour.
+fn workload_display(key: &str, st: &State, loc: Locale) -> (String, String) {
+    let Some(id) = key.strip_prefix("libpod-") else {
+        return (view::workload_label(key), String::new());
+    };
+    if let Some(label) = st.container_labels.get(id)
+        && !label.name.is_empty()
+    {
+        let mut hover = id.to_string();
+        if !label.image.is_empty() {
+            hover.push_str(&format!(" ({})", label.image));
+        }
+        if let Some(created) = view::created_date(label.created) {
+            hover.push_str(&format!(" · created {created}"));
+        }
+        return (label.name.clone(), hover);
+    }
+    if st.container_labels.is_empty() {
+        (view::workload_label(key), String::new())
+    } else {
+        (
+            view::workload_label(key),
+            format!("{id} · {}", l10n::text(loc, Key::HoverUnresolvedContainer)),
+        )
+    }
+}
+
+/// The workload a process row belongs to, for the detail inspector. `None` for
+/// the host itself: the pane already shows a hostname, so an extra "(host)"
+/// token is noise. A container resolves to its name, everything else to the
+/// same compact unit/scope label the tables use.
+fn workload_fact(cgroup: &str, st: &State, loc: Locale) -> Option<(String, String)> {
+    let key = view::workload_key(cgroup);
+    if key.is_empty() {
+        return None;
+    }
+    Some(workload_display(&key, st, loc))
+}
+
+
 /// The GPU box is omitted entirely on hosts without a usable GPU.
 fn has_gpu(st: &State) -> bool {
     st.metrics
@@ -2031,12 +2080,19 @@ impl App {
                             (None, None) => {}
                         }
                         ui.label(RichText::new(mem.join(" · ")).monospace().color(w::dim()));
-                        // Facts row 3: origin.
+                        // Facts row 3: origin, plus the workload boundary the
+                        // process belongs to so a container row names itself
+                        // here too, not only in the table.
                         let mut origin = vec![l10n::fmt(
                             loc,
                             Key::FactsStarted,
                             &[&local_datetime(p.start_time)],
                         )];
+                        if let Some(r) = row.as_ref()
+                            && let Some((label, _)) = workload_fact(&r.cgroup, st, loc)
+                        {
+                            origin.push(l10n::fmt(loc, Key::FactsWorkload, &[&label]));
+                        }
                         if let Some(cwd) = p.working_directory.as_ref().filter(|c| !c.is_empty()) {
                             origin.push(l10n::fmt(loc, Key::FactsCwd, &[cwd]));
                         }
@@ -2298,10 +2354,12 @@ impl App {
                             };
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
-                                ui.label(mono(
-                                    view::workload_label(&g.key),
+                                let (label, hover) = workload_display(&g.key, st, loc);
+                                ui.add(egui::Label::new(mono(
+                                    label,
                                     if active { w::accent() } else { w::text() },
-                                ));
+                                )))
+                                .on_hover_text(hover);
                             });
                             row.col(|ui| {
                                 ui.label(mono(g.pids.to_string(), w::dim()));
@@ -2652,10 +2710,10 @@ impl App {
                                 ui.label(mono(view::bytes(r.mem_bytes), w::dim()));
                             });
                             row.col(|ui| {
-                                ui.label(mono(
-                                    view::workload_label(row_wk.unwrap_or("")),
-                                    w::dim(),
-                                ));
+                                let (label, hover) =
+                                    workload_display(row_wk.unwrap_or(""), st, loc);
+                                ui.add(egui::Label::new(mono(label, w::dim())))
+                                    .on_hover_text(hover);
                             });
                         }
                         if row.response().clicked() {
@@ -5966,6 +6024,134 @@ mod tests {
         let rows = table_rows(&shapes, true);
         assert_eq!(rows.first().map(|r| r.0.as_str()), Some("7"), "{rows:?}");
         assert!(rows.iter().any(|r| r.0 == "4242"));
+    }
+
+    #[test]
+    fn workload_display_prefers_resolved_container_names() {
+        use ebbtop_core::wire::{ContainerLabel, ContainerLabels};
+        let en = Locale::English;
+        let mut st = State::default();
+        // No label map at all: an agent that predates the call, or a host with
+        // no container runtime. Today's label, and no hover to explain.
+        assert_eq!(
+            workload_display("libpod-abcdef123456", &st, en),
+            ("libpod-abcdef123456".to_string(), String::new())
+        );
+        assert_eq!(workload_display("", &st, en).0, "(host)");
+        assert_eq!(workload_display("davy-pg.service", &st, en).0, "davy-pg");
+
+        let mut labels = ContainerLabels::default();
+        labels.labels.insert(
+            "abcdef123456".into(),
+            ContainerLabel {
+                name: "web".into(),
+                image: "nginx:latest".into(),
+                created: 1_700_000_000,
+            },
+        );
+        st.apply(
+            ebbtop_core::client::Event::ContainerLabels {
+                labels,
+                recv_ms: 0,
+            },
+            0,
+        );
+        assert_eq!(
+            workload_display("libpod-abcdef123456", &st, en),
+            (
+                "web".to_string(),
+                "abcdef123456 (nginx:latest) · created 2023-11-14".to_string()
+            )
+        );
+        // A unit key is never a container, whatever the label map holds.
+        assert_eq!(
+            workload_display("davy-pg.service", &st, en),
+            ("davy-pg".to_string(), String::new())
+        );
+        assert_eq!(workload_display("", &st, en).0, "(host)");
+    }
+
+    /// A container the agent did answer for, but which is no longer in the
+    /// label map (it exited between samples), keeps its id and says why: it
+    /// must not read as a container literally named `libpod-…`.
+    #[test]
+    fn an_unresolved_container_says_so_instead_of_inventing_a_name() {
+        use ebbtop_core::wire::{ContainerLabel, ContainerLabels};
+        let en = Locale::English;
+        let mut st = State::default();
+        let mut labels = ContainerLabels::default();
+        labels.labels.insert(
+            "111111111111".into(),
+            ContainerLabel {
+                name: "postgres".into(),
+                image: String::new(),
+                created: 0,
+            },
+        );
+        st.apply(
+            ebbtop_core::client::Event::ContainerLabels {
+                labels,
+                recv_ms: 0,
+            },
+            0,
+        );
+        let (label, hover) = workload_display("libpod-deadbeefdead", &st, en);
+        assert_eq!(label, "libpod-deadbeefdead");
+        assert!(
+            hover.contains("deadbeefdead") && hover.contains("not resolved"),
+            "{hover}"
+        );
+        // An image-less label still names the container, with the id alone as
+        // the hover rather than an empty bracket pair.
+        assert_eq!(
+            workload_display("libpod-111111111111", &st, en),
+            ("postgres".to_string(), "111111111111".to_string())
+        );
+    }
+
+    #[test]
+    fn the_detail_fact_omits_the_host_group_and_names_a_container() {
+        use ebbtop_core::wire::{ContainerLabel, ContainerLabels};
+        let en = Locale::English;
+        let mut st = State::default();
+        let mut labels = ContainerLabels::default();
+        labels.labels.insert(
+            "abcdef123456".into(),
+            ContainerLabel {
+                name: "web".into(),
+                image: "nginx:latest".into(),
+                created: 0,
+            },
+        );
+        st.apply(
+            ebbtop_core::client::Event::ContainerLabels {
+                labels,
+                recv_ms: 0,
+            },
+            0,
+        );
+        // A host-only process gets no workload token: the pane already shows
+        // the hostname, so "(host)" there would be noise.
+        assert_eq!(workload_fact("", &st, en), None);
+        assert_eq!(workload_fact("/init.scope", &st, en), None);
+        assert_eq!(
+            workload_fact(
+                "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef123456.scope/container",
+                &st,
+                en
+            )
+            .map(|(l, _)| l),
+            Some("web".to_string())
+        );
+        assert_eq!(
+            workload_fact(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-abcdef123456",
+                &st,
+                en
+            )
+            .map(|(l, _)| l),
+            Some("davy-pg".to_string())
+        );
     }
 
     #[test]

@@ -417,6 +417,7 @@ strings! {
     FactsWritten => ("written {}", "写入 {}", "寫入 {}"),
     FactsStarted => ("started {}", "启动于 {}", "啟動於 {}"),
     FactsCwd => ("cwd {}", "工作目录 {}", "工作目錄 {}"),
+    FactsWorkload => ("workload {}", "工作负载 {}", "工作負載 {}"),
     ChildrenHeader => ("children:", "子进程：", "子處理程序："),
     MoreCount => ("+{} more", "另有 {} 个", "另有 {} 個"),
     ThreadHeader => ("TID Name S CPU", "TID 名称 S CPU", "TID 名稱 S CPU"),
@@ -562,6 +563,11 @@ strings! {
 
     // ---- Workload roll-up -------------------------------------------------
     ColPids => ("PIDs", "进程数", "處理程序數"),
+    HoverUnresolvedContainer => (
+        "name not resolved yet; the runtime did not report this container",
+        "尚未解析名称：容器运行时未报告此容器",
+        "尚未解析名稱：容器執行環境未回報此容器"
+    ),
     HoverClearWorkload => (
         "clear the workload filter",
         "清除工作负载筛选",
