@@ -204,9 +204,14 @@ pub struct Discovery {
     /// diagnostic string from the scan thread), `Some(key)` wraps it in the
     /// localized sentence that names what failed.
     pub msg_key: Option<Key>,
+    /// Set when the pair-command copy button is clicked, for short feedback.
+    copied_at: Option<Instant>,
     rx: Option<Receiver<Result<Vec<DiscoveredAgent>, String>>>,
     cancel: Option<Arc<AtomicBool>>,
 }
+
+/// Canonical command text. It stays verbatim in every locale, like host data.
+const PAIR_COMMAND: &str = "ebbtop-agent --pair";
 
 impl std::fmt::Debug for Discovery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -267,6 +272,7 @@ impl Discovery {
         self.agents.clear();
         self.msg = None;
         self.msg_key = None;
+        self.copied_at = None;
         let targets = default_targets(DISCOVERY_PORT);
         let spawned = std::thread::Builder::new()
             .name("ebbtop-discover".into())
@@ -366,6 +372,57 @@ impl Discovery {
                     RichText::new(l10n::text(locale, Key::NoAgentAnswered))
                         .small()
                         .color(w::WARN),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(l10n::text(locale, Key::CoachRunOnHost))
+                    .small()
+                    .color(w::DIM),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(PAIR_COMMAND).monospace());
+                if ui
+                    .button(l10n::text(locale, Key::BtnCopyPairCommand))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(PAIR_COMMAND.to_owned());
+                    self.copied_at = Some(Instant::now());
+                }
+                if self
+                    .copied_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                {
+                    ui.label(
+                        RichText::new(l10n::text(locale, Key::CoachCopied))
+                            .small()
+                            .color(w::OK),
+                    );
+                }
+            });
+            for key in [
+                Key::CoachCauseSegment,
+                Key::CoachCauseFirewall,
+                Key::CoachCauseInstall,
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("·").color(w::DIM));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(l10n::text(locale, key))
+                                .small()
+                                .color(w::TEXT),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::text(locale, Key::CoachManualOk))
+                        .small()
+                        .color(w::DIM),
                 )
                 .wrap(),
             );
@@ -925,5 +982,35 @@ mod tests {
         assert_eq!(out.token, "tok");
         assert!(!p.busy);
         assert!(p.poll().is_none(), "the outcome must be delivered once");
+    }
+
+    /// A finished scan with no answers is the first screen a new user sees.
+    /// It must teach the manual path in every locale and at both sizes.
+    #[test]
+    fn zero_result_state_coaches_all_three_locales() {
+        use egui_kittest::kittest::Queryable;
+
+        for size in [(960.0, 1040.0), (640.0, 520.0)] {
+            for loc in Locale::ALL {
+                let mut d = Discovery {
+                    finished: true,
+                    ..Default::default()
+                };
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(size.0, size.1))
+                    .build_ui(move |ui| {
+                        l10n::install_fonts(ui.ctx(), loc);
+                        let _ = d.draw(ui, loc);
+                    });
+                harness.step();
+                harness.get_by_label(PAIR_COMMAND);
+                harness.get_by_label(l10n::text(loc, Key::CoachRunOnHost));
+                harness.get_by_label(l10n::text(loc, Key::BtnCopyPairCommand));
+                harness.get_by_label(l10n::text(loc, Key::CoachCauseSegment));
+                harness.get_by_label(l10n::text(loc, Key::CoachCauseFirewall));
+                harness.get_by_label(l10n::text(loc, Key::CoachCauseInstall));
+                harness.get_by_label(l10n::text(loc, Key::CoachManualOk));
+            }
+        }
     }
 }
