@@ -8,6 +8,14 @@ pub const LINE: Color32 = Color32::from_rgb(0x2c, 0x31, 0x3a);
 pub const DIM: Color32 = Color32::from_rgb(0x7d, 0x85, 0x90);
 pub const TEXT: Color32 = Color32::from_rgb(0xd8, 0xdc, 0xe2);
 pub const ACCENT: Color32 = Color32::from_rgb(0x5f, 0xb3, 0xe6);
+/// Selected-row fill. Lightened from egui's dark default (#005c80) so the
+/// selection itself passes the 3:1 non-text minimum against a panel.
+pub const SELECTION: Color32 = Color32::from_rgb(0x2a, 0x6d, 0x8f);
+/// Every cell of a selected row uses this instead of its usual colour. The
+/// semantic hues do not reach AA on the lighter fill, so selection trades
+/// hue for legibility; the fill still marks which row is selected.
+pub const SELECTION_TEXT: Color32 = Color32::WHITE;
+
 pub const OK: Color32 = Color32::from_rgb(0x5c, 0xc8, 0x6e);
 pub const WARN: Color32 = Color32::from_rgb(0xe6, 0xb4, 0x50);
 pub const BAD: Color32 = Color32::from_rgb(0xe6, 0x5c, 0x5c);
@@ -557,10 +565,10 @@ mod tests {
             ("errors on the page", BAD, BG, 4.5, 5.40),
             (
                 "primary text on a selected row",
-                TEXT,
+                SELECTION_TEXT,
                 v.selection.bg_fill,
                 4.5,
-                5.37,
+                5.70,
             ),
             (
                 "button label",
@@ -598,9 +606,10 @@ mod tests {
         }
     }
 
-    /// Findings A-6 (minor) and A-4 (major): the pairs that fail AA today.
-    /// Pinned as failures so the fixing slice inverts them instead of the gate
-    /// quietly going green.
+    /// Finding A-6 (minor) is still open and stays pinned as a failure. A-4
+    /// was fixed by a lighter selection fill and white selected-row text; the
+    /// old palettes are still pinned on that surface so they cannot be reused
+    /// by accident.
     #[test]
     fn wcag_aa_contrast_gaps_are_pinned() {
         let ctx = egui::Context::default();
@@ -624,27 +633,36 @@ mod tests {
             "A-6: PID, state, MEM and workload cells are below AA at 4.43:1"
         );
 
-        // The selected-row surface is where contrast is worst.
+        // The selected-row surface used to be the worst pair. The fill is now
+        // light enough for the 1.4.11 non-text minimum, and every cell on a
+        // selected row paints SELECTION_TEXT instead of its usual hue.
         let dim_on_sel = contrast(DIM, sel);
-        pin("secondary text on a selected row", dim_on_sel, 1.98);
+        pin("dim palette on a selected row", dim_on_sel, 1.53);
         assert!(
             dim_on_sel < 4.5,
-            "A-4: a selected row's secondary cells are unreadable at 1.98:1"
+            "the ordinary dim palette is still too weak on the lighter fill"
         );
 
         let accent_on_sel = contrast(ACCENT, sel);
-        pin("selected workload row label", accent_on_sel, 3.19);
+        pin("accent palette on a selected row", accent_on_sel, 2.46);
         assert!(
             accent_on_sel < 4.5,
-            "A-4: the active workload label is below AA on the selection fill"
+            "the ordinary accent is still too weak on the lighter fill"
+        );
+
+        let white_on_sel = contrast(SELECTION_TEXT, sel);
+        pin("selected-row cell text", white_on_sel, 5.70);
+        assert!(
+            white_on_sel >= 4.5,
+            "A-4: selected-row cells must use SELECTION_TEXT"
         );
 
         // 1.4.11 non-text: the selection fill is the only cue a row is selected.
         let sel_on_box = contrast(sel, BOX);
-        pin("selection fill against a panel", sel_on_box, 2.38);
+        pin("selection fill against a panel", sel_on_box, 3.09);
         assert!(
-            sel_on_box < 3.0,
-            "A-4: the selection fill is below the 3:1 component minimum"
+            sel_on_box >= 3.0,
+            "A-4: the selection fill must meet the 3:1 component minimum"
         );
     }
 

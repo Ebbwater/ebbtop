@@ -2053,8 +2053,13 @@ impl App {
                             let g = &st.workloads[row.index()];
                             let active = self.workload_filter.as_deref() == Some(g.key.as_str());
                             row.set_selected(active);
-                            let mono =
-                                |s: String, c: Color32| RichText::new(s).monospace().color(c);
+                            let mono = |s: String, c: Color32| {
+                                RichText::new(s).monospace().color(if active {
+                                    w::SELECTION_TEXT
+                                } else {
+                                    c
+                                })
+                            };
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
                                 ui.label(mono(
@@ -2358,8 +2363,15 @@ impl App {
                     body.rows(row_h, idx.len(), |mut row| {
                         let r = &p.rows[idx[row.index()]];
                         let row_wk = st.row_workload.get(idx[row.index()]).map(String::as_str);
-                        row.set_selected(selected == Some(r.pid));
-                        let mono = |s: String, c: Color32| RichText::new(s).monospace().color(c);
+                        let sel = selected == Some(r.pid);
+                        row.set_selected(sel);
+                        let mono = |s: String, c: Color32| {
+                            RichText::new(s).monospace().color(if sel {
+                                w::SELECTION_TEXT
+                            } else {
+                                c
+                            })
+                        };
                         let memf = r.mem_bytes as f32 * 100.0 / mem_total as f32;
                         row.col(|ui| {
                             let pinned_here = self.pinned.is_some_and(|(pid, start)| {
@@ -4057,6 +4069,7 @@ pub fn style_with(ctx: &egui::Context, compact: bool) {
     ctx.global_style_mut(|s| {
         s.visuals.panel_fill = w::BG;
         s.visuals.window_fill = w::BOX;
+        s.visuals.selection.bg_fill = w::SELECTION;
         s.visuals.extreme_bg_color = w::BG;
         s.visuals.faint_bg_color = Color32::from_rgb(0x1b, 0x1f, 0x26);
         // Density is a spacing constant only — zero per-frame cost.
