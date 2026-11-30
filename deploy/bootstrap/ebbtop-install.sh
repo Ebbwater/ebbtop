@@ -173,6 +173,11 @@ The package is selected from uname -s and uname -m before any download:
 
   --version <tag>   pin a published release tag, exactly as tagged (v0.3.1)
   --archive <path>  install from a local tarball: no API, no download
+  --update          a named, idempotent upgrade: stage the new binary, check
+                    its version, probe it on loopback and probe the packaged
+                    unit before swapping. A failure restores the previous
+                    binary and unit. Never upgrades on its own; --version pins
+                    the release to upgrade to.
   --uninstall       stop and remove the agent this script installed; keeps the
                     state directory (token, settings, pairing state). Needs no
                     network: nothing is downloaded.
@@ -784,12 +789,15 @@ fetch_and_verify() {
 }
 
 run_packaged_installer() {
-  local rc=0
+  local rc=0 flags="--prebuilt"
   wz_step "install"
+  # Linux has a named, probed upgrade path. macOS keeps its documented
+  # install-as-upgrade behaviour; the Store delivers client updates itself.
+  if [[ "$ACTION" == update && "$PLATFORM" == linux ]]; then flags="--prebuilt --update"; fi
   if [[ "$FRESH" == 1 ]]; then
-    wz_info "EBBTOP_ADDR=$BIND bash install-agent.sh --prebuilt"
+    wz_info "EBBTOP_ADDR=$BIND bash install-agent.sh $flags"
   else
-    wz_info "bash install-agent.sh --prebuilt (existing agent.env kept)"
+    wz_info "bash install-agent.sh $flags (existing agent.env kept)"
   fi
   # EBBTOP_PORT is dropped so the packaged installer's own port checks and its
   # "listen:" line describe the port the service starts, not a stray env value.
@@ -797,12 +805,12 @@ run_packaged_installer() {
   # brands differ only in how the variable reaches the child.
   if [[ "$FRESH" == 1 ]]; then
     ( cd "$PKG" && env -u EBBTOP_PORT -u EBBTOP_ADDR "EBBTOP_ADDR=$BIND" \
-        bash ./install-agent.sh --prebuilt ) 2>&1 | tee "$WORK/install.log" || rc=$?
+        bash ./install-agent.sh $flags ) 2>&1 | tee "$WORK/install.log" || rc=$?
   else
     ( cd "$PKG" && env -u EBBTOP_PORT -u EBBTOP_ADDR \
-        bash ./install-agent.sh --prebuilt ) 2>&1 | tee "$WORK/install.log" || rc=$?
+        bash ./install-agent.sh $flags ) 2>&1 | tee "$WORK/install.log" || rc=$?
   fi
-  (( rc == 0 )) || { wz_err "the packaged installer exited $rc; its output is above (it restores the previous binary when a new one does not start)"; exit "$rc"; }
+  (( rc == 0 )) || { wz_err "the packaged installer exited $rc; its output is above (the update path restores the previous binary and unit when a new one does not start)"; exit "$rc"; }
 }
 
 # --- verify and report ------------------------------------------------------
@@ -820,6 +828,12 @@ verify_and_report_linux() {
   fi
   if [[ -f "$UNITFILE" ]] && cmp -s "$PKG/ebbtop-agent.service" "$UNITFILE"; then
     wz_ok "unit is the packaged unit ($UNITFILE)"
+  elif [[ -f "$SVC/unit-fallback" ]] \
+       && grep -q 'unit: kept previous unit' "$WORK/install.log"; then
+    # A host that refuses the packaged hardening keeps its working unit. The
+    # packaged installer records the reason; the wrapper must not report an
+    # update as failed merely because the units differ by design.
+    wz_ok "unit is the previous working unit ($UNITFILE), kept by the installer's hardening probe"
   else
     wz_err "unit at $UNITFILE does not match the packaged unit"
     problems=$((problems + 1))
@@ -1183,6 +1197,7 @@ while (( $# )); do
     --platform=*)
       PLATFORM_FORCE="${1#*=}"; shift ;;
     --uninstall) ACTION=uninstall; shift ;;
+    --update) ACTION=update; shift ;;
     --purge)
       [[ "$ACTION" == uninstall ]] || { echo "$PROG: --purge only makes sense with --uninstall" >&2; exit 2; }
       PURGE=1; shift ;;

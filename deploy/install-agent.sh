@@ -5,6 +5,9 @@
 #   ~/ebbtop/deploy/install-agent.sh --rollback restore previous binary
 #   ./install-agent.sh --prebuilt               install a packaged release
 #                                               (no git, cargo or rustc needed)
+#   ./install-agent.sh --update                  stage, probe and swap a new
+#                                               binary; keep the old one on any
+#                                               failure (idempotent)
 #   ./install-agent.sh --uninstall [--purge]    stop and remove it again;
 #                                               --purge also deletes the token
 #                                               and the pairing state
@@ -31,15 +34,23 @@ BIN="$REPO/target/release/ebbtop-agent"
 PORT="${EBBTOP_PORT:-45976}"
 # Only needed for a fresh install (bind address for agent.env).
 ADDR="${EBBTOP_ADDR:-}"
+# The unit under test changes while a candidate unit is probed; every helper
+# below reads this instead of hardcoding the service name.
+SERVICE_UNIT="ebbtop-agent.service"
+UPDATE_MODE=0
 
 usage() {
   cat >&2 <<'USAGE'
-usage: install-agent.sh [--prebuilt | --rollback | --uninstall [--purge]]
+usage: install-agent.sh [--prebuilt] [--update | --rollback | --uninstall [--purge]]
 
   (no argument)  build from source in this checkout and install/update it
   --prebuilt     install the package in this script's directory
                  (ebbtop-agent, ebbtop-agent.service, BUILD, SHA256SUMS);
                  needs no git, cargo or rustc
+  --update       a named, idempotent upgrade from that package: stage the
+                 candidate, check its version, probe it on loopback, probe the
+                 unit, then swap. Any failure restores the previous binary and
+                 unit and prints the journal hint. Never upgrades by itself.
   --rollback     restore the previous binary saved as ebbtop-agent.bak
   --uninstall    stop and disable the unit, remove the unit file and the
                  binary; keep ~/services/ebbtop-agent (token and settings)
@@ -278,6 +289,238 @@ prebuilt_bind() {
   printf '%s\n' "$addr"
 }
 
+# --- safe update helpers ----------------------------------------------------
+# These are used by --update only. The ordinary install path keeps its
+# historical single-check behaviour so the existing fixture harnesses still
+# describe it; the named upgrade path is the one that probes before swapping.
+journal_hint() {
+  echo "journal: journalctl --user -u $SERVICE_UNIT -n 40 --no-pager"
+}
+
+# A failed upgrade leaves a line in the journal as well as on the operator's
+# terminal. Never includes a token or a candidate's raw payload.
+journal_note() {
+  if command -v logger >/dev/null 2>&1; then
+    logger -t ebbtop-agent-install "$*" 2>/dev/null || true
+  fi
+}
+
+# A single is-active read is not evidence: during a restart loop systemd
+# reports 'activating' at some instants and 'active' at others. Require an
+# active unit with a numeric, nonzero, unchanged MainPID and zero restarts
+# across several samples. The sample count and gap are overridable only so a
+# fixture harness can run the same code in milliseconds; both are pinned to
+# safe real-world values by default.
+service_stable() {
+  local label="$1" samples="${EBBTOP_STABILITY_SAMPLES:-4}"
+  local gap="${EBBTOP_STABILITY_GAP:-2}" i state pid restarts
+  [[ "$samples" =~ ^[0-9]+$ ]] && (( samples >= 2 )) || samples=4
+  [[ "$gap" =~ ^[0-9]+$ ]] || gap=2
+  STABLE_PID="" STABLE_RESTARTS=""
+  for ((i = 0; i < samples; i++)); do
+    state="$(systemctl --user is-active "$SERVICE_UNIT" 2>/dev/null || true)"
+    pid="$(systemctl --user show -p MainPID --value "$SERVICE_UNIT" 2>/dev/null || true)"
+    restarts="$(systemctl --user show -p NRestarts --value "$SERVICE_UNIT" 2>/dev/null || true)"
+    if [[ "$state" != active ]]; then
+      echo "stability: $label is-active=${state:-unknown}" >&2; return 1
+    fi
+    if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid == 0 )); then
+      echo "stability: $label MainPID=${pid:-unknown}" >&2; return 1
+    fi
+    if [[ ! "$restarts" =~ ^[0-9]+$ ]] || (( restarts != 0 )); then
+      echo "stability: $label NRestarts=${restarts:-unknown}" >&2; return 1
+    fi
+    if [[ -n "$STABLE_PID" ]] && [[ "$pid" != "$STABLE_PID" ]]; then
+      echo "stability: $label MainPID changed $STABLE_PID -> $pid" >&2; return 1
+    fi
+    STABLE_PID="$pid" STABLE_RESTARTS="$restarts"
+    if (( i + 1 < samples )); then sleep "$gap"; fi
+  done
+  printf 'stable: %s MainPID=%s NRestarts=%s across %s samples\n' \
+    "$label" "$STABLE_PID" "$STABLE_RESTARTS" "$samples"
+}
+
+# Stage the package binary and prove it is the version the BUILD claims and
+# that an authenticated loopback probe succeeds. Nothing on the host is
+# swapped until this returns 0.
+probe_candidate_binary() {
+  local cand="$1" pkg="$2" tmp="$3" expected actual port pid rc=1 i tok
+  expected="$(sed -n 's/^version=//p' "$pkg/BUILD" | head -n 1)"
+  [[ -n "$expected" ]] || { echo "candidate: BUILD has no version= line" >&2; return 1; }
+  actual="$("$cand" --version 2>/dev/null || true)"
+  if [[ "$actual" != "ebbtop-agent $expected" ]]; then
+    echo "candidate: --version '$actual' does not match packaged BUILD '$expected'" >&2
+    journal_note "agent update refused: candidate version '$actual' does not match BUILD '$expected'"
+    return 1
+  fi
+  port="${EBBTOP_PROBE_PORT:-45979}"
+  tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  ( umask 077
+    printf 'EBBTOP_BIND=127.0.0.1\nEBBTOP_TOKEN=%s\n' "$tok" > "$tmp/probe.env"
+    printf '%s\n' "$tok" > "$tmp/ebbtop.token" )
+  mkdir -p "$tmp/state"
+  echo "candidate: version $expected, probing 127.0.0.1:$port"
+  EBBTOP_STATE_DIR="$tmp/state" "$cand" --bind 127.0.0.1 --port "$port" \
+    > "$tmp/candidate.log" 2>&1 &
+  pid=$!
+  for ((i = 0; i < 25; i++)); do
+    if "$cand" --probe "127.0.0.1:$port" --token-file "$tmp/ebbtop.token" \
+        --timeout-ms 400 > "$tmp/probe.log" 2>&1; then
+      rc=0; break
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  if (( rc != 0 )); then
+    echo "candidate: loopback probe failed: $(cat "$tmp/probe.log" 2>/dev/null || echo 'no detail')" >&2
+    journal_note "agent update refused: the staged candidate failed its loopback probe"
+    return 1
+  fi
+  echo "probe: candidate binary ok on 127.0.0.1:$port"
+}
+
+# Start the packaged unit under a temporary name, with the staged candidate
+# binary and an isolated loopback environment. If this host refuses any
+# hardening directive, the candidate never reaches a stable MainPID and the
+# live service is never touched.
+probe_candidate_unit() {
+  local pkg="$1" tmp="$2" probe_unit="$HOME/.config/systemd/user/ebbtop-agent-candidate.service"
+  local rc=0
+  sed -e "s|^EnvironmentFile=.*|EnvironmentFile=$tmp/probe.env|" \
+      -e "s|^ExecStart=.*|ExecStart=$SVC/bin/ebbtop-agent.new --bind 127.0.0.1 --port ${EBBTOP_PROBE_PORT:-45979}|" \
+      "$pkg/ebbtop-agent.service" > "$probe_unit"
+  chmod 644 "$probe_unit"
+  SERVICE_UNIT="ebbtop-agent-candidate.service"
+  systemctl --user daemon-reload 2>/dev/null || true
+  if ! systemctl --user start "$SERVICE_UNIT" >/dev/null 2>&1; then rc=1; fi
+  if (( rc == 0 )) && ! service_stable "candidate unit" 3 1; then rc=1; fi
+  systemctl --user stop "$SERVICE_UNIT" >/dev/null 2>&1 || true
+  systemctl --user daemon-reload 2>/dev/null || true
+  rm -f -- "$probe_unit"
+  SERVICE_UNIT="ebbtop-agent.service"
+  systemctl --user daemon-reload 2>/dev/null || true
+  if (( rc != 0 )); then
+    echo "candidate: unit refused or unstable on this host; keeping the working unit" >&2
+    journal_note "agent update: packaged unit refused or unstable on this host; previous unit kept"
+    return 1
+  fi
+  echo "probe: candidate unit started with a stable MainPID"
+}
+
+# A unit that cannot be started even after the capability-related directives
+# are dropped: fall back to the functional core of the unit.
+write_fallback_unit() {
+  local pkg="$1" reason="$2"
+  if [[ -f "$UNIT" ]]; then
+    printf '%s\n' "$(date -u +%FT%TZ) $reason" > "$SVC/unit-fallback"
+    echo "unit: kept previous unit ($reason)"
+    return 0
+  fi
+  grep -vE '^(CapabilityBoundingSet|ProtectClock|ProtectHostname|MemoryDenyWriteExecute|RestrictSUIDSGID|RestrictRealtime)=' \
+    "$pkg/ebbtop-agent.service" > "$UNIT"
+  printf '%s\n' "$(date -u +%FT%TZ) $reason" > "$SVC/unit-fallback"
+  echo "unit: installed minimal fallback unit ($reason)"
+}
+
+# Restore the previous binary and unit, then prove the service is healthy
+# again before reporting the failure.
+restore_previous() {
+  local why="$1" restored="" state=""
+  echo "upgrade failed: $why" >&2
+  journal_note "agent update failed: $why; restored the previous binary and unit"
+  if [[ -f "$SVC/bin/ebbtop-agent.bak" ]]; then
+    mv -f "$SVC/bin/ebbtop-agent.bak" "$SVC/bin/ebbtop-agent"
+    restored="$(sha256sum "$SVC/bin/ebbtop-agent" | cut -d' ' -f1)"
+    echo "restored: previous binary ${restored:0:16}"
+  fi
+  if [[ -f "$UNIT.bak" ]]; then
+    cp -f -- "$UNIT.bak" "$UNIT"
+    echo "restored: previous unit"
+  fi
+  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user reset-failed "$SERVICE_UNIT" >/dev/null 2>&1 || true
+  systemctl --user restart "$SERVICE_UNIT" >/dev/null 2>&1 || true
+  if service_stable "restored service" 2 1; then
+    echo "install failed; the previous version is running again"
+  else
+    state="$(systemctl --user is-active "$SERVICE_UNIT" 2>/dev/null || true)"
+    echo "restore could not be verified (is-active: ${state:-unknown})"
+  fi
+  journal_hint
+  return 1
+}
+
+# A weekly, read-only reminder in the journal. It never installs, restarts or
+# upgrades anything: the operator still has to run the named --update command.
+# The release version can be injected for fixture runs; in production it comes
+# from the same GitHub Releases endpoint the desktop updater uses.
+install_update_reminder() {
+  local script="$SVC/bin/agent-update-reminder.sh"
+  local unit="$HOME/.config/systemd/user/ebbtop-agent-update-reminder.service"
+  local timer="$HOME/.config/systemd/user/ebbtop-agent-update-reminder.timer"
+  cat > "$script" <<'REMINDER'
+#!/usr/bin/env bash
+# Weekly EbbTop agent upgrade reminder. Read-only: never upgrades the agent.
+set -u
+SVC="$HOME/services/ebbtop-agent"
+BIN="$SVC/bin/ebbtop-agent"
+command -v logger >/dev/null 2>&1 || exit 0
+[[ -x "$BIN" ]] || exit 0
+agent="$("$BIN" --version 2>/dev/null | awk '{print $NF}')"
+[[ -n "$agent" ]] || exit 0
+latest="${EBBTOP_RELEASE_VERSION:-}"
+if [[ -z "$latest" ]]; then
+  command -v curl >/dev/null 2>&1 || exit 0
+  latest="$(curl -fsSL --max-time 10 https://api.github.com/repos/Ebbwater/ebbtop/releases/latest 2>/dev/null \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 | sed 's/^v//')"
+fi
+[[ -n "$latest" ]] || exit 0
+older() {
+  local -a a=() b=() i
+  IFS=. read -r -a a <<< "$1"
+  IFS=. read -r -a b <<< "$2"
+  for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+    local x="${a[i]:-0}" y="${b[i]:-0}"
+    x="${x//[!0-9]/}"; y="${y//[!0-9]/}"
+    x="${x:-0}"; y="${y:-0}"
+    (( 10#$x < 10#$y )) && return 0
+    (( 10#$x > 10#$y )) && return 1
+  done
+  return 1
+}
+if older "$agent" "$latest"; then
+  logger -t ebbtop-agent-update "agent $agent is behind release $latest; upgrade this host with: curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --update"
+fi
+exit 0
+REMINDER
+  chmod 755 "$script"
+  cat > "$unit" <<'UNIT'
+[Unit]
+Description=EbbTop agent upgrade reminder (read-only)
+
+[Service]
+Type=oneshot
+ExecStart=%h/services/ebbtop-agent/bin/agent-update-reminder.sh
+UNIT
+  cat > "$timer" <<'TIMER'
+[Unit]
+Description=Weekly EbbTop agent upgrade reminder
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+TIMER
+  chmod 644 "$unit" "$timer"
+  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user enable ebbtop-agent-update-reminder.timer >/dev/null 2>&1 || true
+  echo "reminder: weekly journal reminder installed (read-only, no automatic upgrade)"
+}
+
 # Pairing (P3a) is an opt-in surface of the installed binary. Capability is read
 # from the installed bytes rather than probed by running the agent: a binary
 # from before pairing does not handle --help either, it ignores the unknown flag
@@ -324,6 +567,9 @@ install_prebuilt() {
     chmod 600 "$SVC/agent.env" "$SVC/ebbtop.token"
   fi
 
+  # Keep the previous unit as well as the previous binary: a unit whose
+  # hardening is refused by this host must not survive a failed install.
+  if [[ -f "$UNIT" ]]; then cp -p -- "$UNIT" "$UNIT.bak"; fi
   install -m 644 "$dir/ebbtop-agent.service" "$UNIT"
   systemctl --user daemon-reload
   systemctl --user enable ebbtop-agent.service
@@ -335,6 +581,7 @@ install_prebuilt() {
     echo "ebbtop-agent failed to start after install (is-active: ${state:-unknown})"
     if [[ -n "$prev_sha" ]]; then
       mv -f "$SVC/bin/ebbtop-agent.bak" "$SVC/bin/ebbtop-agent"
+      if [[ -f "$UNIT.bak" ]]; then cp -f -- "$UNIT.bak" "$UNIT"; fi
       systemctl --user restart ebbtop-agent.service
       sleep 2
       restored="$(sha256sum "$SVC/bin/ebbtop-agent" | cut -d' ' -f1)"
@@ -378,6 +625,129 @@ install_prebuilt() {
   if supports_pairing "$SVC/bin/ebbtop-agent"; then
     echo "pair: mint a pairing code on this host with: $SVC/bin/ebbtop-agent --pair"
   fi
+}
+
+# The named, idempotent upgrade path. It stages the package binary, checks its
+# version, probes it on loopback, probes the unit under a temporary name, and
+# only then swaps. Any failure restores the previous binary and unit.
+install_prebuilt_update() {
+  local dir="$SCRIPT_DIR" tmp prev_sha="" cand_sha="" ver state listen linger running
+  local unit_ok=1 addr="" bind=""
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/ebbtop-update.XXXXXXXX")" || die "cannot create a staging directory"
+
+  verify_package "$dir" || { rm -rf -- "$tmp"; return 1; }
+  addr="$(prebuilt_bind)" || { rm -rf -- "$tmp"; return 1; }
+  migrate_from_kmon
+
+  holder="$(ss -tlnpH "sport = :$PORT" 2>/dev/null || true)"
+  if [[ -n "$holder" && "$holder" != *ebbtop-agent* ]]; then
+    echo "port $PORT held by something else: $holder" >&2
+    rm -rf -- "$tmp"; return 1
+  fi
+
+  mkdir -p "$SVC/bin" "$(dirname "$UNIT")"
+  ver="$(sed -n 's/^version=//p' "$dir/BUILD" | head -n 1)"
+  cand_sha="$(sha256sum "$dir/ebbtop-agent" | cut -d' ' -f1)"
+
+  # Idempotence: the verified candidate is already the installed binary and
+  # the unit is either the packaged one or a recorded fallback. Prove the
+  # service is healthy and change nothing.
+  if [[ -f "$SVC/bin/ebbtop-agent" ]]; then
+    prev_sha="$(sha256sum "$SVC/bin/ebbtop-agent" | cut -d' ' -f1)"
+    if [[ "$prev_sha" == "$cand_sha" ]] \
+       && { cmp -s "$dir/ebbtop-agent.service" "$UNIT" || [[ -f "$SVC/unit-fallback" ]]; }; then
+      if service_stable "installed service" 3 1; then
+        echo "already at version ${ver:-unknown}; nothing to update"
+        echo "active: active"
+        echo "listen: $(ss -tlnH "sport = :$PORT" | awk '{print $4}' | paste -sd' ' || true)"
+        echo "binary: ${prev_sha:0:16}"
+        # Name a recorded fallback the same way a fresh probe does, so the
+        # wrapper does not read a kept working unit as a failed verification.
+        if [[ -f "$SVC/unit-fallback" ]]; then
+          echo "unit: kept previous unit (hardening refused on this host)"
+        else
+          echo "unit: unchanged"
+        fi
+        rm -rf -- "$tmp"
+        return 0
+      fi
+      echo "installed binary is at version $ver but the service is not stable; re-staging"
+    fi
+  fi
+
+  # Stage under a separate name. The live binary is untouched until the
+  # candidate has proved both its version and its probe.
+  install -m 755 "$dir/ebbtop-agent" "$SVC/bin/ebbtop-agent.new"
+  if ! probe_candidate_binary "$SVC/bin/ebbtop-agent.new" "$dir" "$tmp"; then
+    rm -f -- "$SVC/bin/ebbtop-agent.new"; rm -rf -- "$tmp"
+    return 1
+  fi
+  probe_candidate_unit "$dir" "$tmp" || unit_ok=0
+
+  if [[ -f "$SVC/bin/ebbtop-agent" ]]; then
+    cp -p "$SVC/bin/ebbtop-agent" "$SVC/bin/ebbtop-agent.bak"
+  fi
+  if [[ -f "$UNIT" ]]; then cp -p -- "$UNIT" "$UNIT.bak"; fi
+  install -m 755 "$SVC/bin/ebbtop-agent.new" "$SVC/bin/ebbtop-agent"
+  rm -f -- "$SVC/bin/ebbtop-agent.new"
+
+  if (( unit_ok )); then
+    rm -f -- "$SVC/unit-fallback"
+    install -m 644 "$dir/ebbtop-agent.service" "$UNIT"
+    echo "unit: packaged unit"
+  else
+    write_fallback_unit "$dir" "hardening refused by this host"
+  fi
+
+  # agent.env is never rewritten: bind address, token and operator settings
+  # survive the update byte-identically.
+  if [[ ! -f "$SVC/agent.env" ]]; then
+    ( umask 077
+      tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_TOKEN=%s\n' "$addr" "$tok" > "$SVC/agent.env"
+      printf '%s\n' "$tok" > "$SVC/ebbtop.token" )
+    chmod 600 "$SVC/agent.env" "$SVC/ebbtop.token"
+  fi
+
+  systemctl --user daemon-reload
+  systemctl --user reset-failed "$SERVICE_UNIT" >/dev/null 2>&1 || true
+  systemctl --user restart "$SERVICE_UNIT"
+  if ! service_stable "installed service" 4 2; then
+    restore_previous "service did not reach a stable MainPID after the swap"
+    rm -rf -- "$tmp"; return 1
+  fi
+
+  # An authenticated probe against the service we just started, using the
+  # existing token file and the configured bind address.
+  if [[ -f "$SVC/ebbtop.token" ]]; then
+    bind="$(prebuilt_bind)" || { rm -rf -- "$tmp"; return 1; }
+    if ! "$SVC/bin/ebbtop-agent" --probe "$bind:$PORT" \
+          --token-file "$SVC/ebbtop.token" --timeout-ms 2000 > "$tmp/live-probe.log" 2>&1; then
+      cat "$tmp/live-probe.log" >&2
+      restore_previous "authenticated probe of the running service failed"
+      rm -rf -- "$tmp"; return 1
+    fi
+    echo "probe: live service ok at $bind:$PORT"
+  fi
+
+  install_update_reminder
+
+  state="$(systemctl --user is-active "$SERVICE_UNIT" 2>/dev/null || true)"
+  listen="$(ss -tlnH "sport = :$PORT" | awk '{print $4}' | paste -sd' ' || true)"
+  linger=""
+  if command -v loginctl >/dev/null 2>&1; then
+    linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
+  fi
+  echo "version: ${ver:-unknown}"
+  echo "active: ${state:-unknown}"
+  echo "listen: ${listen:-none (nothing listening on port $PORT)}"
+  echo "binary: $(sha256sum "$SVC/bin/ebbtop-agent" | cut -c1-16)"
+  echo "loaded: $(systemctl --user show -p ExecStart --value "$SERVICE_UNIT" | grep -o 'path=[^ ;]*' | cut -d= -f2)"
+  if [[ "${linger:-}" == yes ]]; then echo "linger: yes (unit starts at boot)"; fi
+  if supports_pairing "$SVC/bin/ebbtop-agent"; then
+    echo "pair: mint a pairing code on this host with: $SVC/bin/ebbtop-agent --pair"
+  fi
+  rm -rf -- "$tmp"
 }
 
 # --- uninstall -------------------------------------------------------------
@@ -453,23 +823,34 @@ uninstall_agent() {
 # --- dispatch --------------------------------------------------------------
 MODE=""
 PURGE=0
-case "${1:-}" in
-  "")          MODE=source ;;
-  --prebuilt)  MODE=prebuilt ;;
-  --rollback)  MODE=rollback ;;
-  --uninstall) MODE=uninstall ;;
-  --purge)     echo "--purge only makes sense with --uninstall" >&2; usage; exit 2 ;;
-  *)           echo "unknown option: $1" >&2; usage; exit 2 ;;
-esac
-
-if (( $# > 1 )); then
-  if [[ "$MODE" == "uninstall" && "$2" == "--purge" && $# -eq 2 ]]; then
-    PURGE=1
-  else
-    echo "unknown argument: $2" >&2
-    usage
-    exit 2
+set_mode() {
+  local want="$1"
+  if [[ -n "$MODE" && "$MODE" != "$want" ]]; then
+    # --prebuilt --update and --update --prebuilt name the same operation.
+    if [[ "$MODE" == prebuilt && "$want" == update ]] \
+       || [[ "$MODE" == update && "$want" == prebuilt ]]; then
+      return 0
+    fi
+    echo "conflicting modes: $MODE and $want" >&2; usage; exit 2
   fi
+  MODE="$want"
+}
+for arg in "$@"; do
+  case "$arg" in
+    --prebuilt)  set_mode prebuilt ;;
+    --update)    UPDATE_MODE=1; set_mode update ;;
+    --rollback)  set_mode rollback ;;
+    --uninstall) set_mode uninstall ;;
+    --purge)     PURGE=1 ;;
+    *)           echo "unknown option: $arg" >&2; usage; exit 2 ;;
+  esac
+done
+[[ -z "$MODE" ]] && MODE=source
+if (( PURGE )) && [[ "$MODE" != uninstall ]]; then
+  echo "--purge only makes sense with --uninstall" >&2; usage; exit 2
+fi
+if (( UPDATE_MODE )) && [[ "$MODE" != update && "$MODE" != prebuilt ]]; then
+  echo "--update only makes sense with a packaged install" >&2; usage; exit 2
 fi
 
 if [[ "$MODE" == "rollback" ]]; then
@@ -488,8 +869,8 @@ if [[ "$MODE" == "uninstall" ]]; then
   exit 0
 fi
 
-if [[ "$MODE" == "prebuilt" ]]; then
-  install_prebuilt
+if [[ "$MODE" == "prebuilt" || "$MODE" == "update" ]]; then
+  if (( UPDATE_MODE )); then install_prebuilt_update; else install_prebuilt; fi
   exit 0
 fi
 

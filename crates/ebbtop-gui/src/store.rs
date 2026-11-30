@@ -93,6 +93,10 @@ pub struct Config {
     /// a newer one still does. Empty means none skipped.
     #[serde(default)]
     pub update_skipped: String,
+    /// Agent version whose outdated notice the operator dismissed. A newer
+    /// version raises the notice again; nothing here upgrades the agent.
+    #[serde(default)]
+    pub agent_update_dismissed: String,
     /// UI language, as a canonical id: `en` (default), `zh-Hans-CN` or
     /// `zh-Hant-TW`. Missing in old files and unknown values both resolve to
     /// English; the raw string is kept as written so a hand edit or a value
@@ -127,6 +131,7 @@ impl Default for Config {
             collapsed_workloads: false,
             update_last_check_ms: 0,
             update_skipped: String::new(),
+            agent_update_dismissed: String::new(),
             language: default_language(),
         }
     }

@@ -24,6 +24,39 @@ use std::time::Duration;
 
 use flate2::read::GzDecoder;
 
+/// The `--token-file` contract: one line holding the raw token, normally
+/// `~/services/ebbtop-agent/ebbtop.token` (mode 0600).
+///
+/// `agent.env` is a different file. It carries `KEY=VALUE` lines, including
+/// the `EBBTOP_TOKEN=` assignment, and the installer keeps it beside the token
+/// file. Passing it here used to send the whole file as a WebSocket token and
+/// return an opaque `HTTP/1.1 400 Bad Request`. Refuse it before any network
+/// I/O and name the file the operator should have passed. Only the path is
+/// echoed; token contents are never printed.
+pub fn read_token_file(path: &str) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read --token-file {path}: {e}"))?;
+    let meaningful: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let env_like = meaningful.len() > 1
+        || meaningful.iter().any(|line| {
+            let Some((key, _)) = line.split_once('=') else {
+                return false;
+            };
+            let key = key.trim();
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    if env_like {
+        return Err(format!(
+            "--token-file {path} looks like agent.env (KEY=VALUE lines), not a token file; pass ~/services/ebbtop-agent/ebbtop.token (one line containing only the token)"
+        ));
+    }
+    Ok(raw.trim().to_string())
+}
+
 /// A probe result, as the installers and operators see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeOutcome {
@@ -408,6 +441,32 @@ pub fn run(cfg: &ProbeConfig) -> ProbeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_file_accepts_a_single_line_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ebbtop.token");
+        std::fs::write(&p, "0123456789abcdef\n").unwrap();
+        assert_eq!(
+            read_token_file(p.to_str().unwrap()).unwrap(),
+            "0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn token_file_names_ebbtop_token_when_given_agent_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("agent.env");
+        std::fs::write(
+            &p,
+            "EBBTOP_BIND=100.99.193.22\nEBBTOP_TOKEN=secret-token-value\n",
+        )
+        .unwrap();
+        let err = read_token_file(p.to_str().unwrap()).expect_err("must refuse agent.env");
+        assert!(err.contains("agent.env"), "{err}");
+        assert!(err.contains("ebbtop.token"), "{err}");
+        assert!(!err.contains("secret-token-value"), "{err}");
+    }
 
     /// The RFC 6455 §1.3 example, which is the one every implementation is
     /// checked against.

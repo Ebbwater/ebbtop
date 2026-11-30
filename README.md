@@ -163,6 +163,7 @@ less ebbtop-install.sh && bash ebbtop-install.sh
 |---|---|
 | `--version v0.3.0` | pin a release tag: that tag is resolved, not `latest` |
 | `--archive <path>` | install a local tarball for this platform: no API, no download |
+| `--update` | named, idempotent upgrade: stage the new binary, check its version, probe it on loopback and probe the unit before swapping; restore the previous binary and unit on any failure |
 | `--uninstall` | stop and remove the agent this script installed; keeps the state directory. Needs no network |
 | `--uninstall --purge` | also delete the state directory — the token and enrolled clients go with it |
 | `--yes`, `-y` | take the default answer, no prompt |
@@ -175,6 +176,51 @@ curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-in
 ```
 
 It mirrors the packaged installer's `--uninstall` semantics (stop and disable the service, remove the unit file and the binary; `--purge` also deletes the token and the enrolled-client state) and works offline, so removing the agent never requires re-downloading anything.
+
+#### Upgrading the agent
+
+The desktop client updates itself; the agent does not. Re-running
+`ebbtop-install.sh` is the upgrade. Use the named `--update` form so the
+release is staged and proved before anything is swapped:
+
+```sh
+curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --update
+```
+
+`--update` is idempotent: when the installed binary is already the verified
+candidate it reports `already at version` and changes nothing. Add
+`--version v0.3.3` to pin the release to upgrade to; `--archive <path>` works
+offline. The upgrade preserves `~/services/ebbtop-agent/agent.env` and the
+token byte for byte, so the bind address, pairing state and enrolled clients
+survive. Nobody upgrades the agent without an operator running that command:
+the client shows the configured host's agent version in the status bar and
+Settings, and raises a dismissible notice with the exact command when the
+agent is older than the client.
+
+The staged binary must report the version in the package's `BUILD` and answer
+an authenticated loopback probe before the live binary is replaced. The
+packaged unit is started under a temporary name first. If this host's systemd
+user manager refuses a hardening directive, the previous working unit is kept
+instead of restart-looping; a note in `~/services/ebbtop-agent/unit-fallback`
+records why. After the swap the installer requires an active unit with a stable
+`MainPID` and `NRestarts=0` across several samples, plus an authenticated probe
+of the running service. A wrong version, a failed probe or an unstable service
+restores the previous binary and unit and prints the journal line to read:
+
+```sh
+journalctl --user -u ebbtop-agent.service -n 40 --no-pager
+```
+
+A weekly, read-only systemd user timer logs a journal reminder when the
+installed agent is behind the latest release. It never installs or restarts
+anything. On macOS the same one-liner re-runs the packaged LaunchAgent install;
+the Store build of the client has no updater because the Store delivers it.
+
+`CapabilityBoundingSet=` and `ProtectClock=` are deliberately absent from the
+packaged unit: a systemd user manager inside a nested namespace has only
+`cap_wake_alarm` and cannot set a capability bounding set, so those two
+directives make `exec` fail with `status=218/CAPABILITIES` before the agent
+starts.
 
 Before anything on this host changes it refuses: an unsupported OS or architecture, a glibc older than 2.39, no systemd user manager (Linux) or no logged-in launchd domain (macOS), an archive whose sha256 does not match the digest the release reports, an archive whose inner `SHA256SUMS` does not verify, or an archive carrying a member that is not one of the six packaged files. After that it hands the extracted directory to the packaged `install-agent.sh --prebuilt` and installs nothing itself, so the source-build and prebuilt paths cannot drift. `EBBTOP_ADDR` pre-answers the bind prompt with this host's tailnet/LAN IP; `EBBTOP_PORT` is ignored deliberately, because the packaged service definition fixes the port and the script reports the port it actually starts.
 
