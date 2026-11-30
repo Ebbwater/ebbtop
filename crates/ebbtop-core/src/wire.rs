@@ -288,9 +288,20 @@ pub fn decode_processes(f: Frame<'_>) -> anyhow::Result<Processes> {
 /// `{"error": "Process N not found", ...}` shape (pid died between list and
 /// detail poll): callers treat it as "no detail for this pid", not an error,
 /// so it never drops the connection.
+/// Redact again on decode. The agent already redacts its own output, but an
+/// older agent or a hostile one must not be able to put a secret-shaped value
+/// into the detail inspector.
+fn redact_detail(d: &mut DetailedProcessInfo) {
+    d.command = crate::redact::redact_secrets(&d.command);
+    for child in &mut d.child_processes {
+        redact_detail(child);
+    }
+}
+
 pub fn decode_process_detail(f: Frame<'_>) -> anyhow::Result<Option<ProcessMetricsResponse>> {
     let v = raw_value(f)?;
-    if let Ok(resp) = serde_json::from_value::<ProcessMetricsResponse>(v.clone()) {
+    if let Ok(mut resp) = serde_json::from_value::<ProcessMetricsResponse>(v.clone()) {
+        redact_detail(&mut resp.process);
         return Ok(Some(resp));
     }
     if v.get("error").is_some() {
@@ -733,5 +744,20 @@ mod tests {
         assert!(d.process.child_processes.is_empty());
         assert!(d.process.threads.is_empty());
         assert_eq!(d.cached_at, 99);
+    }
+
+    /// An old or hostile agent must not be able to put a secret-shaped value
+    /// into the inspector even if it skipped agent-side redaction.
+    #[test]
+    fn process_detail_redacts_secrets_from_any_agent() {
+        let s = r#"{"process":{"pid":7,"command":"app --password=hunter2 --port=8080","child_processes":[{"pid":8,"command":"child --token=abc"}]},"cached_at":1}"#;
+        let d = decode_process_detail(Frame::Text(s))
+            .unwrap()
+            .expect("detail with secrets");
+        assert_eq!(d.process.command, "app --password=[redacted] --port=8080");
+        assert_eq!(
+            d.process.child_processes[0].command,
+            "child --token=[redacted]"
+        );
     }
 }

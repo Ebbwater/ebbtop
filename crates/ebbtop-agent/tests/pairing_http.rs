@@ -4,6 +4,7 @@
 //! an ephemeral loopback port, so these tests cover the same route table the
 //! agent runs.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -79,6 +80,20 @@ async fn post(addr: SocketAddr, path: &str, body: &str) -> (u16, String, String)
 
 fn json(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON: {e}: {body:?}"))
+}
+
+/// Detail replies over 768 bytes are gzipped by the production frame path.
+fn frame_text(m: Message) -> String {
+    match m {
+        Message::Text(t) => t,
+        Message::Binary(b) => {
+            let mut dec = flate2::read::GzDecoder::new(&b[..]);
+            let mut s = String::new();
+            dec.read_to_string(&mut s).expect("gunzip detail reply");
+            s
+        }
+        other => panic!("reply must be text or gzipped binary: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -428,4 +443,62 @@ async fn an_oversized_label_is_refused_before_any_exchange() {
     )
     .await;
     assert_eq!(ok, 200, "body: {body}");
+}
+
+/// A paired token keeps the monitoring protocol but cannot reach process
+/// detail or journal text. Both are structured refusals, not partial data.
+#[tokio::test]
+async fn an_issued_token_cannot_read_process_detail_or_journal() {
+    let h = start().await;
+    let rec = h.state.pairing.issue(Some("laptop")).unwrap();
+    let mut ws = ws_connect(h.addr, Some(&rec.token)).await;
+    let pid = std::process::id();
+
+    ws.send(Message::Text(format!("get_process_metrics:{pid}")))
+        .await
+        .unwrap();
+    let t = frame_text(next_frame(&mut ws).await.expect("no detail reply"));
+    let v = json(&t);
+    assert_eq!(v["error"], "read-only token scope", "{t}");
+    assert_eq!(v["request"], "detail", "{t}");
+    assert!(v.get("process").is_none(), "no partial detail allowed: {t}");
+
+    ws.send(Message::Text(format!("get_journal_entries:{pid}")))
+        .await
+        .unwrap();
+    let t = frame_text(next_frame(&mut ws).await.expect("no journal reply"));
+    let v = json(&t);
+    assert_eq!(v["error"], "read-only token scope", "{t}");
+    assert_eq!(v["request"], "journal", "{t}");
+    assert!(v.get("entries").is_none(), "no partial journal: {t}");
+}
+
+/// The operator token still gets detail, and a secret-shaped argument never
+/// appears in it. This exercises the real agent collector, not just the
+/// redaction helper.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_operator_token_gets_detail_with_secrets_redacted() {
+    let h = start().await;
+    let mut child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30")
+        .arg("sh")
+        .arg("--password=hunter2")
+        .spawn()
+        .expect("spawn sh");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pid = child.id().unwrap();
+
+    let mut ws = ws_connect(h.addr, Some(MANUAL_TOKEN)).await;
+    ws.send(Message::Text(format!("get_process_metrics:{pid}")))
+        .await
+        .unwrap();
+    let t = frame_text(next_frame(&mut ws).await.expect("no detail reply"));
+    let v = json(&t);
+    let command = v["process"]["command"].as_str().unwrap_or_default();
+    assert!(command.contains("[redacted]"), "command was {command}");
+    assert!(!command.contains("hunter2"), "command was {command}");
+
+    child.kill().await.ok();
 }

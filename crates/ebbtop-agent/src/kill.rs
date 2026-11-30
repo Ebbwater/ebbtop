@@ -204,6 +204,16 @@ pub fn journal_read_only_refusal(text: &str) -> String {
     )
 }
 
+/// One journal line for a read-only token that asked for process detail or
+/// journal entries. The request text is the pid grammar, never a secret.
+pub fn journal_scope_refusal(kind: &str, text: &str) -> String {
+    format!(
+        "ebbtop {kind} request raw={} ok=false err={}",
+        quote(text),
+        quote(ERR_READ_ONLY_SCOPE)
+    )
+}
+
 // ---- Entry point (called from ws.rs) -------------------------------------
 
 /// Parse, journal, check, signal, journal, reply. Synchronous: a few small
@@ -579,6 +589,18 @@ mod tests {
         assert_eq!(quote("a\"b\\c"), r#""a\"b\\c""#);
         assert_eq!(quote("line\nbreak"), r#""line break""#);
         assert_eq!(quote(&"x".repeat(200)).len(), 82); // 80 chars + 2 quotes
+    }
+
+    #[test]
+    fn scope_refusal_line_names_the_request_class() {
+        assert_eq!(
+            journal_scope_refusal("detail", "get_process_metrics:42"),
+            "ebbtop detail request raw=\"get_process_metrics:42\" ok=false err=\"read-only token scope\""
+        );
+        assert_eq!(
+            journal_scope_refusal("journal", "get_journal_entries:42"),
+            "ebbtop journal request raw=\"get_journal_entries:42\" ok=false err=\"read-only token scope\""
+        );
     }
 
     /// End-to-end on Linux: real /proc reads and real pidfd syscalls against

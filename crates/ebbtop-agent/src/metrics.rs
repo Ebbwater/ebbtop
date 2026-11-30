@@ -1511,12 +1511,14 @@ pub async fn collect_process_metrics(
 
     // Extract all needed data from process while we have the lock
     let name = process.name().to_string_lossy().to_string();
-    let command = process
-        .cmd()
-        .iter()
-        .map(|s| s.to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command = crate::redact::redact_secrets(
+        &process
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     let cpu_usage = process.cpu_usage();
     let mem_bytes = process.memory();
     let virtual_mem_bytes = process.virtual_memory();
@@ -1778,7 +1780,7 @@ pub async fn collect_journal_entries(pid: u32) -> Result<JournalResponse, String
             timestamp,
             timestamp_us,
             priority,
-            message,
+            message: crate::redact::redact_secrets(&message),
             unit,
             pid: entry_pid,
             comm,

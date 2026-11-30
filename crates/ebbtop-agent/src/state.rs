@@ -269,6 +269,18 @@ impl AuthScope {
     pub fn allows_kill(self) -> bool {
         matches!(self, AuthScope::Full)
     }
+
+    /// Process detail carries the command line, working directory and
+    /// executable path. `/proc/<pid>/cmdline` is world-readable on a default
+    /// host, so a paired teammate token must not reach it.
+    pub fn allows_process_detail(self) -> bool {
+        matches!(self, AuthScope::Full)
+    }
+
+    /// Journal entries can repeat the same command lines and secrets.
+    pub fn allows_journal(self) -> bool {
+        matches!(self, AuthScope::Full)
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +296,12 @@ mod tests {
         assert_eq!(st.authenticate(Some("wrong")), None);
         assert_eq!(st.authenticate(None), None);
         assert!(st.authenticate(Some("manual")).unwrap().allows_kill());
+        assert!(
+            st.authenticate(Some("manual"))
+                .unwrap()
+                .allows_process_detail()
+        );
+        assert!(st.authenticate(Some("manual")).unwrap().allows_journal());
     }
 
     #[test]
@@ -295,6 +313,8 @@ mod tests {
         let scope = st.authenticate(Some(&rec.token)).unwrap();
         assert_eq!(scope, AuthScope::ReadOnly);
         assert!(!scope.allows_kill());
+        assert!(!scope.allows_process_detail());
+        assert!(!scope.allows_journal());
     }
 
     #[test]

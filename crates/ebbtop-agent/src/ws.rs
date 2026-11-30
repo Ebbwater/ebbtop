@@ -114,6 +114,15 @@ async fn respond_per_pid_cached<T, Fut>(
     }
 }
 
+async fn refuse_read_only(socket: &mut WebSocket, kind: &str, text: &str) {
+    let body = serde_json::json!({
+        "error": crate::kill::ERR_READ_ONLY_SCOPE,
+        "request": kind,
+    });
+    let _ = send_json(socket, &body).await;
+    crate::kill::journal_line(&crate::kill::journal_scope_refusal(kind, text));
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope) {
     state
         .client_count
@@ -194,6 +203,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                 }
             }
             Message::Text(ref text) if text.starts_with("get_process_metrics:") => {
+                if !scope.allows_process_detail() {
+                    refuse_read_only(&mut socket, "detail", text).await;
+                    continue;
+                }
                 if let Some(pid_str) = text.strip_prefix("get_process_metrics:")
                     && let Ok(pid) = pid_str.parse::<u32>()
                 {
@@ -209,6 +222,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                 }
             }
             Message::Text(ref text) if text.starts_with("get_journal_entries:") => {
+                if !scope.allows_journal() {
+                    refuse_read_only(&mut socket, "journal", text).await;
+                    continue;
+                }
                 if let Some(pid_str) = text.strip_prefix("get_journal_entries:")
                     && let Ok(pid) = pid_str.parse::<u32>()
                 {
