@@ -566,6 +566,29 @@ strings! {
         "没有代理响应。请检查主机是否启用了发现功能来运行代理（EBBTOP_AGENT_DISCOVERY 默认开启）、其防火墙是否允许 UDP 45978，或在下方自己输入地址。",
         "沒有代理程式回應。請確認主機是否啟用探索功能執行代理程式（EBBTOP_AGENT_DISCOVERY 預設開啟）、其防火牆是否允許 UDP 45978，或在下方自行輸入位址。"
     ),
+    CoachRunOnHost => ("On the agent host, run:", "在代理主机上运行：", "在代理程式主機上執行："),
+    BtnCopyPairCommand => ("Copy command", "复制命令", "複製命令"),
+    CoachCopied => ("copied", "已复制", "已複製"),
+    CoachCauseSegment => (
+        "Another segment or tailnet: broadcast cannot reach it. Enter the address below.",
+        "主机在其他网段或 tailnet：广播无法到达。请在下方输入地址。",
+        "主機在其他網段或 tailnet：廣播無法送達。請在下方輸入位址。"
+    ),
+    CoachCauseFirewall => (
+        "UDP 45978 blocked on the agent host: allow it, or use the manual address below.",
+        "代理主机的 UDP 45978 被阻止：请放行，或在下方手动输入地址。",
+        "代理程式主机的 UDP 45978 遭封鎖：請放行，或在下方手動輸入位址。"
+    ),
+    CoachCauseInstall => (
+        "Agent not installed or not running: install it on that host first.",
+        "代理未安装或未运行：请先在该主机上安装。",
+        "代理程式未安裝或未執行：請先於該主機安裝。"
+    ),
+    CoachManualOk => (
+        "Manual address and token work without discovery.",
+        "手动输入地址和令牌无需发现即可工作。",
+        "手動輸入位址與權杖無需探索即可運作。"
+    ),
     ScanStartFailed => ("could not start the scan: {}", "无法开始扫描：{}", "無法開始掃描：{}"),
     PairWith => ("Pair with {}", "与 {} 配对", "與 {} 配對"),
     PairCodeHint => (
