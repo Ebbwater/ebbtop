@@ -158,11 +158,11 @@ fn probe_command() -> anyhow::Result<()> {
         }
     };
     let token = match arg_value("--token-file") {
-        Some(p) => match std::fs::read_to_string(&p) {
-            Ok(t) => Some(t.trim().to_string()),
+        Some(p) => match probe::read_token_file(&p) {
+            Ok(t) => Some(t),
             Err(e) => {
-                // The path is fine to print; the contents are not read.
-                println!("probe: failed: cannot read --token-file {p}: {e}");
+                // The path is fine to print; the contents are not.
+                println!("probe: failed: {e}");
                 std::process::exit(1);
             }
         },

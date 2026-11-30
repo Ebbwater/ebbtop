@@ -303,6 +303,14 @@ strings! {
         "還沒有來源；請在「來源」中新增"
     ),
     LabelAgentUrl => ("Agent URL", "代理 URL", "代理程式 URL"),
+    LabelAgentVersion => ("Agent version", "代理版本", "代理程式版本"),
+    AgentVersionUnknown => ("unknown", "未知", "未知"),
+    AgentOutdated => (
+        "agent {} is behind EbbTop {}; upgrade with {}",
+        "代理 {} 落后于 EbbTop {}；升级命令：{}",
+        "代理程式 {} 落後於 EbbTop {}；升級指令：{}"
+    ),
+    BtnDismiss => ("Dismiss", "忽略", "忽略"),
     HintKeepSavedToken => (
         "leave empty to keep the saved token",
         "留空以保留已保存的令牌",

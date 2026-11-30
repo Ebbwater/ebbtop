@@ -937,7 +937,9 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
     eprintln!("zoom census (visible, clipped): {census:?}");
     assert_eq!(
         census,
-        vec![(1.0, (174, 1)), (1.5, (88, 9)), (2.0, (66, 17))],
+        // Issue 17 adds one visible text run at 100%: the configured host's
+        // agent-version chip in the status bar. Higher zooms still clip it.
+        vec![(1.0, (175, 1)), (1.5, (88, 9)), (2.0, (66, 17))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }

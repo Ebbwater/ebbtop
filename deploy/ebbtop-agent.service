@@ -16,13 +16,18 @@ NoNewPrivileges=yes
 # Hardening for a user service that reads /proc and writes only its own
 # state directory. These cost the agent nothing: it makes no new
 # privileged/suid calls, needs no realtime scheduling, and runs unprivileged
-# already (so an empty capability bounding set changes nothing).
+# already.
 MemoryDenyWriteExecute=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
-CapabilityBoundingSet=
-ProtectClock=yes
 ProtectHostname=yes
+# CapabilityBoundingSet= and ProtectClock=yes are deliberately NOT set here.
+# A systemd user manager inside a nested namespace has CapEff=0000000800000000
+# (cap_wake_alarm only) and cannot alter the capability bounding set. Both
+# directives ask it to, so exec fails with status=218/CAPABILITIES before the
+# agent starts and the unit restart-loops. Measured on k-server, 2026-11-28.
+# The installer also probes the unit and keeps the previous one on hosts that
+# refuse any directive below, so an upgrade cannot leave a stopped agent.
 
 [Install]
 WantedBy=default.target

@@ -286,6 +286,9 @@ pub struct App {
     /// UI forever. Settings/onboarding call use_active_source after the
     /// lock is dropped, so they are unaffected.
     pending_source: Option<usize>,
+    /// Agent version from the latest metrics frame. Mirrored here so Settings
+    /// can render it while draw() holds the shared-state lock for the frame.
+    agent_version_seen: Option<String>,
     /// Background release check (spec section 1) + update dialog state.
     /// Absent from Store builds (see `crates/ebbtop-gui/Cargo.toml`).
     #[cfg(not(feature = "store"))]
@@ -506,6 +509,7 @@ impl App {
             kill_tx: None,
             kill_note: None,
             pending_source: None,
+            agent_version_seen: None,
             #[cfg(not(feature = "store"))]
             update,
             #[cfg(not(feature = "store"))]
@@ -685,6 +689,10 @@ impl App {
         let shared = self.shared.clone();
         let st = shared.lock().unwrap_or_else(|e| e.into_inner());
         ui.ctx().request_repaint_after(Duration::from_millis(250));
+        // Issue 17: the configured host's agent version is already on the
+        // wire. Mirror it for Settings and decide on the dismissible notice.
+        let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.clone());
+        self.agent_version_seen = agent_ver;
 
         // The window's top bar: its own lifted palette fill, a wordmark at
         // the leading edge, and a full-width rule on the bottom edge.
@@ -1002,6 +1010,22 @@ impl App {
         // the update prompt, plus the Settings/Dense/source controls. The raw
         // values (host name, numbers, reason text) stay verbatim.
         let loc = self.loc();
+        // The configured host's build, from the live wire state. Kept small
+        // and hidden on narrow bars so the fixed control cluster never moves.
+        let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.as_deref());
+        let agent_label = version::agent_version_label(agent_ver);
+        let agent_outdated = version::should_show_agent_notice(
+            agent_ver,
+            &self.cfg.agent_update_dismissed,
+            version::current_version(),
+        );
+        // A small WARN-coloured "!" makes the bar chip an indicator, not just
+        // a version readout. The command itself is in Settings > Connection.
+        let (agent_label, chip_color) = if agent_outdated {
+            (format!("{agent_label} !"), w::WARN)
+        } else {
+            (agent_label, w::DIM)
+        };
         ui.horizontal(|ui| {
             // Half-screen (640px) has no room for every status chip.
             // Age + hover summary stay; sample/tick move to the tooltip.
@@ -1066,6 +1090,16 @@ impl App {
                 .unwrap_or_else(|| l10n::text(loc, Key::NoSource).to_string());
             let host = host.as_str();
             ui.label(RichText::new(host).monospace().strong().color(w::TEXT));
+            // Source entry: the configured host's agent build, from the live
+            // wire state, never from a discovery scan.
+            if !narrow {
+                ui.label(
+                    RichText::new(agent_label.clone())
+                        .small()
+                        .monospace()
+                        .color(chip_color),
+                );
+            }
             if let Some(a) = age {
                 let c = if a < STALE_MS { w::DIM } else { w::WARN };
                 // Diagnostics live here, not in the bar: sample time, tick
@@ -3649,6 +3683,38 @@ impl App {
         } else {
             ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddUnder)).color(w::WARN));
         }
+        // Issue 17: a configured host whose agent is older than this client
+        // raises a dismissible notice naming the exact upgrade command. No
+        // automatic action: the operator copies and runs it deliberately.
+        let outdated = version::should_show_agent_notice(
+            self.agent_version_seen.as_deref(),
+            &self.cfg.agent_update_dismissed,
+            version::current_version(),
+        );
+        if outdated {
+            let text = l10n::fmt(
+                loc,
+                Key::AgentOutdated,
+                &[
+                    &self.agent_version_seen.clone().unwrap_or_default(),
+                    version::current_version(),
+                    version::AGENT_UPGRADE_COMMAND,
+                ],
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(text).small().color(w::WARN));
+                if ui.small_button(l10n::text(loc, Key::BtnDismiss)).clicked() {
+                    self.cfg.agent_update_dismissed =
+                        self.agent_version_seen.clone().unwrap_or_default();
+                    let _ = store::save_config(&self.cfg);
+                    store::append_log(&format!(
+                        "agent update notice dismissed version={}",
+                        self.cfg.agent_update_dismissed
+                    ));
+                }
+            });
+            ui.add_space(4.0);
+        }
         egui::Grid::new("conn")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -3677,6 +3743,13 @@ impl App {
                     TokenSource::Missing => l10n::text(loc, Key::StoredMissing).to_string(),
                     TokenSource::Error(e) => l10n::fmt(loc, Key::StoredError, &[e]),
                 });
+                ui.end_row();
+                ui.label(l10n::text(loc, Key::LabelAgentVersion));
+                let v = match &self.agent_version_seen {
+                    Some(v) => version::agent_version_label(Some(v)),
+                    None => l10n::text(loc, Key::AgentVersionUnknown).to_string(),
+                };
+                ui.label(RichText::new(v).monospace().small().color(w::DIM));
                 ui.end_row();
             });
         ui.add_space(6.0);
@@ -5725,6 +5798,81 @@ mod tests {
             !t.iter().any(|x| x.contains("Top height")),
             "display controls leak: {t:?}"
         );
+    }
+
+    #[test]
+    fn settings_shows_the_configured_hosts_agent_version() {
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms()); // fixture reports agent 0.2.8
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            t.iter().any(|x| x.contains("Agent version")),
+            "no agent version row: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x.contains("v0.2.8")),
+            "configured host version missing: {t:?}"
+        );
+    }
+
+    #[test]
+    fn settings_flags_an_outdated_agent_and_names_the_upgrade_command() {
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let t = render(&mut app, 1200.0, 1000.0);
+        let all = joined(&t);
+        assert!(all.contains("v0.2.8"), "agent version missing: {all}");
+        assert!(
+            all.contains("behind EbbTop"),
+            "no outdated indicator: {all}"
+        );
+        assert!(all.contains("--update"), "upgrade command not named: {all}");
+        assert!(all.contains("Dismiss"), "notice is not dismissible: {all}");
+    }
+
+    #[test]
+    fn dismiss_hides_the_outdated_agent_notice() {
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (1200.0f32, 1000.0f32);
+        frame(&ctx, &mut app, w, h, vec![]);
+        let shapes = frame(&ctx, &mut app, w, h, vec![]);
+        let center = text_rects(&shapes)
+            .into_iter()
+            .find(|(s, _)| s == "Dismiss")
+            .unwrap_or_else(|| panic!("no Dismiss control: {:?}", texts(&shapes)))
+            .1
+            .center();
+        let btn = |pressed: bool| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(
+            &ctx,
+            &mut app,
+            w,
+            h,
+            vec![egui::Event::PointerMoved(center)],
+        );
+        frame(&ctx, &mut app, w, h, vec![btn(true)]);
+        frame(&ctx, &mut app, w, h, vec![btn(false)]);
+        // The click lands on release; the notice is hidden on the next frame.
+        let after = joined(&texts(&frame(&ctx, &mut app, w, h, vec![])));
+        assert!(
+            !after.contains("behind EbbTop"),
+            "notice survived dismissal: {after}"
+        );
+        assert_eq!(app.cfg.agent_update_dismissed, "0.2.8");
     }
 
     #[test]
