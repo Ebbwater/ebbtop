@@ -1189,3 +1189,42 @@ fn a11y_status_changes_are_not_announced() {
         "the badge is static text today"
     );
 }
+
+/// A single-letter shortcut must be inert while a text field holds the
+/// keyboard. `p` is a character a user types into the process filter; the pin
+/// shortcut sits on the same key, so without the guard every "p" typed into a
+/// filter toggles the pin on whatever row happens to be selected.
+#[test]
+fn a11y_p_typed_into_the_filter_is_not_the_pin_shortcut() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    w.settle(&mut app, SCREEN);
+
+    // Select a row, so the shortcut has something to pin.
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::ArrowDown)]);
+    let selected = app.selected.expect("ArrowDown must select a row");
+
+    w.focus_matching(&mut app, SCREEN, 60, |n| n.name() == Some("Filter processes"))
+        .expect("the filter must be reachable with Tab");
+
+    // A platform delivers a typed character as the key press plus the text.
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::P), text("p")]);
+    assert_eq!(app.filter, "p", "the character must reach the filter");
+    assert!(
+        app.pinned.is_none(),
+        "typing \"p\" into the filter pinned pid {selected}"
+    );
+
+    // The same key outside a text field still pins: the guard must not
+    // disable the shortcut, only stop it stealing a typed character.
+    app.filter.clear();
+    w.focus_matching(&mut app, SCREEN, 60, |n| n.name() == Some("Pin"))
+        .expect("the Pin button must be reachable with Tab");
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::P)]);
+    assert_eq!(
+        app.pinned.map(|(pid, _)| pid),
+        Some(selected),
+        "P with no text field focused must pin the selected row"
+    );
+}

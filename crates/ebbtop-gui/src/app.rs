@@ -2259,8 +2259,12 @@ impl App {
                 }
             }
             // P pins or unpins the selected row. The pin identity includes
-            // start time, so a reused pid cannot inherit it.
+            // start time, so a reused pid cannot inherit it. It stays inert
+            // while a text field holds the keyboard: "p" is a character a
+            // user types into the filter, and a shortcut on the same key
+            // would pin a row on every "p" in a process name.
             if !self.settings_open
+                && !ui.ctx().wants_keyboard_input()
                 && ui.input(|i| i.key_pressed(egui::Key::P))
                 && let Some(pid) = selected
                 && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
