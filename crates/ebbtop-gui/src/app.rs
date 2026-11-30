@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use ebbtop_core::client::{self, ClientConfig};
-use ebbtop_core::history::{Conn, NetRate, Ring, State};
+use ebbtop_core::history::{Conn, NetRate, Point, Ring, State};
 #[cfg(not(feature = "store"))]
 use ebbtop_core::update as core_update;
 use ebbtop_core::view::{self, SortKey};
@@ -25,6 +25,38 @@ use crate::version;
 use crate::widgets as w;
 
 const STALE_MS: i64 = 2000;
+
+/// Map sample-time gap intervals to slot ranges in the currently drawn
+/// window. A gap longer than the window has no points in view and is left out
+/// rather than drawn across the whole graph.
+fn gap_bands(times: &[u64], gaps: &[(u64, u64)], slots: usize) -> Vec<(usize, usize)> {
+    let n = times.len().min(slots);
+    if n == 0 {
+        return Vec::new();
+    }
+    let shown = &times[times.len() - n..];
+    let mut out = Vec::new();
+    for &(from, to) in gaps {
+        let Some(start) = shown.iter().position(|t| *t >= from) else {
+            continue;
+        };
+        let Some(end) = shown.iter().rposition(|t| *t <= to) else {
+            continue;
+        };
+        if end >= start {
+            out.push((slots - n + start, slots - n + end + 1));
+        }
+    }
+    out
+}
+
+fn gaps_of(st: &State) -> Vec<(u64, u64)> {
+    st.gaps.iter().copied().collect()
+}
+
+fn point_times(points: &[Point]) -> Vec<u64> {
+    points.iter().map(|p| p.0).collect()
+}
 
 /// The GPU box is omitted entirely on hosts without a usable GPU.
 fn has_gpu(st: &State) -> bool {
@@ -72,6 +104,33 @@ fn move_selection(
         (None, false) => 0,
     };
     Some(rows[idx[next]].pid)
+}
+
+/// Move the pinned row to the front of the already filtered and sorted index.
+/// The pin is anchored on start time: a recycled pid with a different start
+/// must not inherit it.
+fn pinned_first(
+    rows: &[ebbtop_core::wire::Process],
+    idx: Vec<usize>,
+    pin: Option<(u32, u64)>,
+) -> Vec<usize> {
+    let Some((pid, start)) = pin else {
+        return idx;
+    };
+    let Some(pos) = idx
+        .iter()
+        .position(|&ri| rows[ri].pid == pid && rows[ri].start_time_ms == start)
+    else {
+        return idx;
+    };
+    let mut out = Vec::with_capacity(idx.len());
+    out.push(idx[pos]);
+    out.extend(
+        idx.into_iter()
+            .enumerate()
+            .filter_map(|(i, ri)| (i != pos).then_some(ri)),
+    );
+    out
 }
 
 /// Phase 2 kill: snapshot of the confirmed target (name for the dialog,
@@ -194,6 +253,9 @@ pub struct App {
     sort: SortKey,
     desc: bool,
     selected: Option<u32>,
+    /// Pinned process row, anchored on `(pid, start_time_ms)` so PID reuse
+    /// cannot inherit the pin. Session only, not persisted in config.
+    pinned: Option<(u32, u64)>,
     /// Shared with the client task (`ClientConfig::detail_pid`): the GUI
     /// still owns `selected`; this mirrors it so the 1 s session loop can
     /// poll `get_process_metrics:<pid>` without a lock or a second loop.
@@ -423,6 +485,7 @@ impl App {
             sort: SortKey::Cpu,
             desc: true,
             selected: None,
+            pinned: None,
             detail_pid: Arc::new(AtomicU32::new(client::NO_DETAIL_PID)),
             settings_open: false,
             settings_tab: SettingsTab::Connection,
@@ -1229,8 +1292,10 @@ impl App {
                         );
                     }
                 });
-                let vals: Vec<f64> = st.cpu.iter().map(|p| p.1).collect();
-                w::graph(ui, &vals, slots, 100.0, graph_h, Some(w::CPU));
+                let pts: Vec<Point> = st.cpu.iter().copied().collect();
+                let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+                w::graph_with_gaps(ui, &vals, slots, 100.0, graph_h, Some(w::CPU), &bands);
                 ui.add_space(4.0);
                 let cols = ((ui.available_width() / 150.0).floor() as usize).clamp(1, 8);
                 for (row_i, chunk) in m.cpu_per_core.chunks(cols).enumerate() {
@@ -1320,14 +1385,18 @@ impl App {
                         Some(w::GPU),
                     );
                     if let Some(ring) = st.gpu_pct.get(&g.name) {
-                        let vals: Vec<f64> = ring.iter().map(|p| p.1).collect();
-                        w::graph(ui, &vals, slots, 100.0, 24.0, Some(w::GPU));
+                        let pts: Vec<Point> = ring.iter().copied().collect();
+                        let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                        let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::GPU), &bands);
                     }
                     // VRAM history (ring added in history.rs, same clock).
                     // No label line: 24+18 keeps the box compact for half-screen.
                     if let Some(ring) = st.gpu_mem_pct.get(&g.name) {
-                        let vals: Vec<f64> = ring.iter().map(|p| p.1).collect();
-                        w::graph(ui, &vals, slots, 100.0, 18.0, Some(w::GPU));
+                        let pts: Vec<Point> = ring.iter().copied().collect();
+                        let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                        let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 18.0, Some(w::GPU), &bands);
                     }
                     if i + 1 < gpus.len() {
                         ui.add_space(4.0);
@@ -1366,14 +1435,18 @@ impl App {
                 ),
                 Some(w::MEM),
             );
-            let vals: Vec<f64> = st.mem_pct.iter().map(|p| p.1).collect();
-            w::graph(ui, &vals, slots, 100.0, 24.0, Some(w::MEM));
+            let pts: Vec<Point> = st.mem_pct.iter().copied().collect();
+            let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+            let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+            w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::MEM), &bands);
             // Swap history was already tracked in State, just not drawn.
             // Only drawn when swap exists, to save vertical room.
             if m.swap_total > 0 {
-                let svals: Vec<f64> = st.swap_pct.iter().map(|p| p.1).collect();
+                let spts: Vec<Point> = st.swap_pct.iter().copied().collect();
+                let svals: Vec<f64> = spts.iter().map(|p| p.1).collect();
+                let sbands = gap_bands(&point_times(&spts), &gaps_of(st), slots);
                 // Amber (DISK) reads as swap/disk-backed, distinct from RAM green.
-                w::graph(ui, &svals, slots, 100.0, 18.0, Some(w::DISK));
+                w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::DISK), &sbands);
             }
         });
         let collapsed = !open;
@@ -1421,6 +1494,8 @@ impl App {
             };
             let take = slots.min(ring.len());
             let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
+            let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
+            let bands = gap_bands(&times, &gaps_of(st), slots);
             for (arrow, color, sel) in [("rx", w::RX, true), ("tx", w::TX, false)] {
                 let linear: Vec<f64> = recent
                     .iter()
@@ -1448,7 +1523,7 @@ impl App {
                             .color(w::DIM),
                     );
                 });
-                w::graph(ui, &vals, slots, peak, 30.0, Some(color));
+                w::graph_with_gaps(ui, &vals, slots, peak, 30.0, Some(color), &bands);
             }
         });
         let collapsed = !open;
@@ -1521,6 +1596,8 @@ impl App {
                     // No choice, no picker: mirrors the host picker rule.
                     let show_pick = names.len() > 1;
                     let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
+                    let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
+                    let bands = gap_bands(&times, &gaps_of(st), slots);
                     for (arrow, color, sel) in [("r", w::RX, true), ("w", w::TX, false)] {
                         let linear: Vec<f64> = recent
                             .iter()
@@ -1577,7 +1654,7 @@ impl App {
                                 .color(w::DIM),
                             );
                         });
-                        w::graph(ui, &vals, slots, peak, 18.0, Some(color));
+                        w::graph_with_gaps(ui, &vals, slots, peak, 18.0, Some(color), &bands);
                     }
                 }
             }
@@ -1854,7 +1931,9 @@ impl App {
                             }
                         }
                         // CPU + RSS graphs side by side: no added height.
-                        let cpu_vals: Vec<f64> = st.proc_detail_cpu.iter().map(|pt| pt.1).collect();
+                        let cpu_pts: Vec<Point> = st.proc_detail_cpu.iter().copied().collect();
+                        let cpu_vals: Vec<f64> = cpu_pts.iter().map(|pt| pt.1).collect();
+                        let cpu_bands = gap_bands(&point_times(&cpu_pts), &gaps_of(st), slots);
                         if cpu_vals.is_empty() {
                             ui.label(
                                 RichText::new(l10n::text(loc, Key::NoDetail))
@@ -1862,12 +1941,29 @@ impl App {
                                     .color(w::DIM),
                             );
                         } else {
-                            let mem_vals: Vec<f64> =
-                                st.proc_detail_mem.iter().map(|pt| pt.1).collect();
+                            let mem_pts: Vec<Point> = st.proc_detail_mem.iter().copied().collect();
+                            let mem_vals: Vec<f64> = mem_pts.iter().map(|pt| pt.1).collect();
+                            let mem_bands = gap_bands(&point_times(&mem_pts), &gaps_of(st), slots);
                             let mem_peak = mem_vals.iter().copied().fold(0.0, f64::max);
                             ui.columns(2, |c| {
-                                w::graph(&mut c[0], &cpu_vals, slots, 100.0, 40.0, Some(w::CPU));
-                                w::graph(&mut c[1], &mem_vals, slots, mem_peak, 40.0, Some(w::MEM));
+                                w::graph_with_gaps(
+                                    &mut c[0],
+                                    &cpu_vals,
+                                    slots,
+                                    100.0,
+                                    40.0,
+                                    Some(w::CPU),
+                                    &cpu_bands,
+                                );
+                                w::graph_with_gaps(
+                                    &mut c[1],
+                                    &mem_vals,
+                                    slots,
+                                    mem_peak,
+                                    40.0,
+                                    Some(w::MEM),
+                                    &mem_bands,
+                                );
                             });
                         }
                     }
@@ -1957,8 +2053,13 @@ impl App {
                             let g = &st.workloads[row.index()];
                             let active = self.workload_filter.as_deref() == Some(g.key.as_str());
                             row.set_selected(active);
-                            let mono =
-                                |s: String, c: Color32| RichText::new(s).monospace().color(c);
+                            let mono = |s: String, c: Color32| {
+                                RichText::new(s).monospace().color(if active {
+                                    w::SELECTION_TEXT
+                                } else {
+                                    c
+                                })
+                            };
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
                                 ui.label(mono(
@@ -2022,10 +2123,13 @@ impl App {
                 if let Some(w) = &self.workload_filter {
                     v.retain(|&i| st.row_workload.get(i).is_some_and(|k| k == w));
                 }
-                v
+                pinned_first(&p.rows, v, self.pinned)
             };
             let want_focus = !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Slash));
             let mut clear_workload = false;
+            // True while the filter holds the keyboard. The only text field on
+            // this screen, and the one place a user types characters.
+            let mut filter_has_focus = false;
             ui.horizontal(|ui| {
                 let r = ui
                     .add(
@@ -2034,6 +2138,7 @@ impl App {
                             .desired_width(220.0),
                     )
                     .accessible_name(l10n::text(loc, Key::AccessFilterProcesses));
+                filter_has_focus = r.has_focus();
                 if want_focus {
                     r.request_focus();
                 }
@@ -2070,6 +2175,65 @@ impl App {
                         clear_workload = true;
                     }
                 }
+                // One named control for pinning, not a tab stop per row. Arrow
+                // keys select, P toggles the pin, and this button does the same
+                // for pointer users.
+                if let Some(pid) = self.selected
+                    && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
+                {
+                    let next = (pid, r.start_time_ms);
+                    let is_pinned = self.pinned == Some(next);
+                    if ui
+                        .button(l10n::text(
+                            loc,
+                            if is_pinned {
+                                Key::BtnUnpinProcess
+                            } else {
+                                Key::BtnPinProcess
+                            },
+                        ))
+                        .on_hover_text(l10n::text(
+                            loc,
+                            if is_pinned {
+                                Key::HoverUnpinProcess
+                            } else {
+                                Key::HoverPinProcess
+                            },
+                        ))
+                        .clicked()
+                    {
+                        self.pinned = if is_pinned { None } else { Some(next) };
+                    }
+                }
+                if let Some((pid, start)) = self.pinned {
+                    let gone = !p
+                        .rows
+                        .iter()
+                        .any(|r| r.pid == pid && r.start_time_ms == start);
+                    let chip = l10n::fmt(
+                        loc,
+                        if gone {
+                            Key::PinnedGone
+                        } else {
+                            Key::PinnedChip
+                        },
+                        &[&pid.to_string()],
+                    );
+                    let resp = ui
+                        .add(
+                            egui::Label::new(RichText::new(chip).monospace().color(if gone {
+                                w::WARN
+                            } else {
+                                w::ACCENT
+                            }))
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(l10n::text(loc, Key::HoverUnpinProcess))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.pinned = None;
+                    }
+                }
                 if p.sampled_at_ms > 0 {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::AtTime, &[&local_time(p.sampled_at_ms)]))
@@ -2097,6 +2261,24 @@ impl App {
                 if up || down {
                     selected = move_selection(&p.rows, &idx, selected, up);
                 }
+            }
+            // P pins or unpins the selected row. The pin identity includes
+            // start time, so a reused pid cannot inherit it. It stays inert
+            // while the filter holds the keyboard: "p" is a character a user
+            // types into the filter, and a shortcut on the same key would pin
+            // a row on every "p" in a process name.
+            if !self.settings_open
+                && !filter_has_focus
+                && ui.input(|i| i.key_pressed(egui::Key::P))
+                && let Some(pid) = selected
+                && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
+            {
+                let next = (pid, r.start_time_ms);
+                self.pinned = if self.pinned == Some(next) {
+                    None
+                } else {
+                    Some(next)
+                };
             }
             let narrow = ui.available_width() < 640.0;
             let mut tb = TableBuilder::new(ui)
@@ -2189,11 +2371,24 @@ impl App {
                     body.rows(row_h, idx.len(), |mut row| {
                         let r = &p.rows[idx[row.index()]];
                         let row_wk = st.row_workload.get(idx[row.index()]).map(String::as_str);
-                        row.set_selected(selected == Some(r.pid));
-                        let mono = |s: String, c: Color32| RichText::new(s).monospace().color(c);
+                        let sel = selected == Some(r.pid);
+                        row.set_selected(sel);
+                        let mono = |s: String, c: Color32| {
+                            RichText::new(s).monospace().color(if sel {
+                                w::SELECTION_TEXT
+                            } else {
+                                c
+                            })
+                        };
                         let memf = r.mem_bytes as f32 * 100.0 / mem_total as f32;
                         row.col(|ui| {
-                            ui.label(mono(r.pid.to_string(), w::DIM));
+                            let pinned_here = self.pinned.is_some_and(|(pid, start)| {
+                                pid == r.pid && start == r.start_time_ms
+                            });
+                            ui.label(mono(
+                                r.pid.to_string(),
+                                if pinned_here { w::ACCENT } else { w::DIM },
+                            ));
                         });
                         row.col(|ui| {
                             ui.label(mono(r.name.clone(), w::TEXT));
@@ -3882,6 +4077,7 @@ pub fn style_with(ctx: &egui::Context, compact: bool) {
     ctx.global_style_mut(|s| {
         s.visuals.panel_fill = w::BG;
         s.visuals.window_fill = w::BOX;
+        s.visuals.selection.bg_fill = w::SELECTION;
         s.visuals.extreme_bg_color = w::BG;
         s.visuals.faint_bg_color = Color32::from_rgb(0x1b, 0x1f, 0x26);
         // Density is a spacing constant only — zero per-frame cost.
@@ -5176,6 +5372,62 @@ mod tests {
         let idx2 = vec![1, 2];
         assert_eq!(move_selection(&rows, &idx2, Some(20), false), Some(30));
         assert_eq!(move_selection(&rows, &idx2, Some(10), false), Some(20));
+    }
+
+    #[test]
+    fn gap_bands_map_sample_time_to_slots() {
+        let times = vec![1_000, 2_000, 5_000, 6_000];
+        assert_eq!(gap_bands(&times, &[(2_000, 5_000)], 4), vec![(1, 3)]);
+        // A gap entirely outside the window is not drawn across the graph.
+        assert!(gap_bands(&times, &[(100, 500)], 4).is_empty());
+        assert!(gap_bands(&[], &[(2_000, 5_000)], 4).is_empty());
+    }
+
+    #[test]
+    fn pinned_row_moves_to_front_and_survives_reused_pid() {
+        fn proc(pid: u32, start: u64) -> Process {
+            Process {
+                pid,
+                name: format!("p{pid}"),
+                cpu_usage: 0.0,
+                mem_bytes: 0,
+                user: "kyler".into(),
+                state: "Sleeping".into(),
+                start_time_ms: start,
+                cgroup: String::new(),
+            }
+        }
+        let rows = vec![proc(10, 100), proc(20, 200), proc(30, 300)];
+        let idx = vec![0, 1, 2];
+        assert_eq!(
+            pinned_first(&rows, idx.clone(), Some((20, 200))),
+            vec![1, 0, 2]
+        );
+        // Same pid, different start: that is a different process, so the pin
+        // must not attach to it.
+        assert_eq!(
+            pinned_first(&rows, idx.clone(), Some((20, 999))),
+            vec![0, 1, 2]
+        );
+        assert_eq!(pinned_first(&rows, idx.clone(), None), vec![0, 1, 2]);
+        // A filtered subset keeps its other rows in their existing order.
+        assert_eq!(pinned_first(&rows, vec![2, 0], Some((30, 300))), vec![2, 0]);
+    }
+
+    #[test]
+    fn pinned_row_renders_first_while_sort_stays_unchanged() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        let now = client::now_ms();
+        fake_state(&app, now);
+        // Default sort is CPU desc, so 4242 would be first without the pin.
+        app.pinned = Some((7, 1_700_000_000_000 + 7));
+        let shapes = frame(&ctx, &mut app, 960.0, 1040.0, vec![]);
+        let rows = table_rows(&shapes, true);
+        assert_eq!(rows.first().map(|r| r.0.as_str()), Some("7"), "{rows:?}");
+        assert!(rows.iter().any(|r| r.0 == "4242"));
     }
 
     #[test]

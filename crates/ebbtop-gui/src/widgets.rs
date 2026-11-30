@@ -8,6 +8,14 @@ pub const LINE: Color32 = Color32::from_rgb(0x2c, 0x31, 0x3a);
 pub const DIM: Color32 = Color32::from_rgb(0x7d, 0x85, 0x90);
 pub const TEXT: Color32 = Color32::from_rgb(0xd8, 0xdc, 0xe2);
 pub const ACCENT: Color32 = Color32::from_rgb(0x5f, 0xb3, 0xe6);
+/// Selected-row fill. Lightened from egui's dark default (#005c80) so the
+/// selection itself passes the 3:1 non-text minimum against a panel.
+pub const SELECTION: Color32 = Color32::from_rgb(0x2a, 0x6d, 0x8f);
+/// Every cell of a selected row uses this instead of its usual colour. The
+/// semantic hues do not reach AA on the lighter fill, so selection trades
+/// hue for legibility; the fill still marks which row is selected.
+pub const SELECTION_TEXT: Color32 = Color32::WHITE;
+
 pub const OK: Color32 = Color32::from_rgb(0x5c, 0xc8, 0x6e);
 pub const WARN: Color32 = Color32::from_rgb(0xe6, 0xb4, 0x50);
 pub const BAD: Color32 = Color32::from_rgb(0xe6, 0x5c, 0x5c);
@@ -64,13 +72,14 @@ pub fn heat(frac: f32) -> Color32 {
 /// through), the value polyline is the bright top edge btop draws.
 /// Hover paints a crosshair + value readout (allocation only while
 /// hovered, plus one point Vec per graph — measured in `frame_cost`).
-pub fn graph(
+pub fn graph_with_gaps(
     ui: &mut Ui,
     vals: &[f64],
     slots: usize,
     max: f64,
     height: f32,
     color: Option<Color32>,
+    gaps: &[(usize, usize)],
 ) -> Rect {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let p = ui.painter_at(rect);
@@ -85,6 +94,31 @@ pub fn graph(
     }
     let slots = slots.max(2);
     let w = rect.width() / slots as f32;
+    // Gap bands are drawn over the grid and under the data, so an outage is
+    // a hatched interval rather than a straight line joining two samples.
+    for &(start, end) in gaps {
+        let a = start.min(slots);
+        let b = end.min(slots).max(a);
+        if a == b {
+            continue;
+        }
+        let band = Rect::from_min_max(
+            pos2(rect.left() + a as f32 * w, rect.top()),
+            pos2(rect.left() + b as f32 * w, rect.bottom()),
+        );
+        let shade = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 26);
+        let hatch = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 70);
+        p.rect_filled(band, 0.0, shade);
+        let mut x = band.left();
+        while x < band.right() {
+            let x1 = (x + band.height() * 0.25).min(band.right());
+            p.line_segment(
+                [pos2(x, band.bottom()), pos2(x1, band.top())],
+                Stroke::new(1.0, hatch),
+            );
+            x += 7.0;
+        }
+    }
     let n = vals.len().min(slots);
     let max = if max > 0.0 { max } else { 1.0 };
     for (k, v) in vals[vals.len() - n..].iter().enumerate() {
@@ -368,6 +402,58 @@ mod tests {
         assert_eq!(heat(7.0), BAD);
     }
 
+    /// A gap band is painted as a shaded interval plus diagonal hatching,
+    /// while the plain graph paints no hatch at all.
+    #[test]
+    fn gap_bands_paint_hatching() {
+        let hatch = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 70);
+        let count = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+            fn walk(s: &egui::Shape, hatch: Color32, n: &mut usize) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, hatch, n)),
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == hatch => *n += 1,
+                    _ => {}
+                }
+            }
+            let mut n = 0;
+            shapes.iter().for_each(|c| walk(&c.shape, hatch, &mut n));
+            n
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(320.0, 100.0),
+            )),
+            ..Default::default()
+        };
+        let mut gapped = egui::Context::default().run_ui(input.clone(), |ui| {
+            graph_with_gaps(
+                ui,
+                &[10.0, 20.0, 30.0, 40.0],
+                4,
+                100.0,
+                40.0,
+                Some(CPU),
+                &[(1, 3)],
+            );
+        });
+        gapped.textures_delta.clear();
+        let mut plain = egui::Context::default().run_ui(input, |ui| {
+            graph_with_gaps(
+                ui,
+                &[10.0, 20.0, 30.0, 40.0],
+                4,
+                100.0,
+                40.0,
+                Some(CPU),
+                &[],
+            );
+        });
+        plain.textures_delta.clear();
+        assert!(count(&gapped.shapes) > 0, "gap band must hatch");
+        assert_eq!(count(&plain.shapes), 0, "plain graph must stay clean");
+    }
+
     /// The bar's colours are derived from the existing palette, not new hues:
     /// the fill is `BOX` lifted toward `LINE`, the rule is `ACCENT` pulled back
     /// toward `LINE`, and neither is the page fill.
@@ -474,10 +560,10 @@ mod tests {
             ("errors on the page", BAD, BG, 4.5, 5.40),
             (
                 "primary text on a selected row",
-                TEXT,
+                SELECTION_TEXT,
                 v.selection.bg_fill,
                 4.5,
-                5.37,
+                5.70,
             ),
             (
                 "button label",
@@ -515,9 +601,10 @@ mod tests {
         }
     }
 
-    /// Findings A-6 (minor) and A-4 (major): the pairs that fail AA today.
-    /// Pinned as failures so the fixing slice inverts them instead of the gate
-    /// quietly going green.
+    /// Finding A-6 (minor) is still open and stays pinned as a failure. A-4
+    /// was fixed by a lighter selection fill and white selected-row text; the
+    /// old palettes are still pinned on that surface so they cannot be reused
+    /// by accident.
     #[test]
     fn wcag_aa_contrast_gaps_are_pinned() {
         let ctx = egui::Context::default();
@@ -541,27 +628,36 @@ mod tests {
             "A-6: PID, state, MEM and workload cells are below AA at 4.43:1"
         );
 
-        // The selected-row surface is where contrast is worst.
+        // The selected-row surface used to be the worst pair. The fill is now
+        // light enough for the 1.4.11 non-text minimum, and every cell on a
+        // selected row paints SELECTION_TEXT instead of its usual hue.
         let dim_on_sel = contrast(DIM, sel);
-        pin("secondary text on a selected row", dim_on_sel, 1.98);
+        pin("dim palette on a selected row", dim_on_sel, 1.53);
         assert!(
             dim_on_sel < 4.5,
-            "A-4: a selected row's secondary cells are unreadable at 1.98:1"
+            "the ordinary dim palette is still too weak on the lighter fill"
         );
 
         let accent_on_sel = contrast(ACCENT, sel);
-        pin("selected workload row label", accent_on_sel, 3.19);
+        pin("accent palette on a selected row", accent_on_sel, 2.46);
         assert!(
             accent_on_sel < 4.5,
-            "A-4: the active workload label is below AA on the selection fill"
+            "the ordinary accent is still too weak on the lighter fill"
+        );
+
+        let white_on_sel = contrast(SELECTION_TEXT, sel);
+        pin("selected-row cell text", white_on_sel, 5.70);
+        assert!(
+            white_on_sel >= 4.5,
+            "A-4: selected-row cells must use SELECTION_TEXT"
         );
 
         // 1.4.11 non-text: the selection fill is the only cue a row is selected.
         let sel_on_box = contrast(sel, BOX);
-        pin("selection fill against a panel", sel_on_box, 2.38);
+        pin("selection fill against a panel", sel_on_box, 3.09);
         assert!(
-            sel_on_box < 3.0,
-            "A-4: the selection fill is below the 3:1 component minimum"
+            sel_on_box >= 3.0,
+            "A-4: the selection fill must meet the 3:1 component minimum"
         );
     }
 

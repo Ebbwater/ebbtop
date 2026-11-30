@@ -117,21 +117,25 @@ selection → Tab → Space → Tab → Space), but the focus order is not the o
 dialog needs (WCAG 2.4.3). Fix: request focus on `Send TERM` (or the dialog's
 first control) when the confirm opens; the test's pinned 78 then becomes 1.
 
-### Major — the selected-row palette fails AA where it matters most (A-4)
+### Resolved — the selected-row palette failed AA where it mattered most (A-4)
 
 Measured with WCAG 2.2 relative luminance (`cargo test -p ebbtop-gui --locked
-wcag_aa_contrast_gaps_are_pinned`):
+wcag_aa_contrast_gaps_are_pinned`). The old failing pairs and the current
+numbers:
 
-| Pair | Ratio | Required |
-|---|---|---|
-| Secondary row text (`DIM` #7d8590) on the selection fill (#005c80) | **1.98:1** | 4.5:1 |
-| Active workload label (`ACCENT` #5fb3e6) on the selection fill | **3.19:1** | 4.5:1 |
-| Selection fill (#005c80) against a panel (#16191f) | **2.38:1** | 3:1 (1.4.11) |
+| Pair | Was | Now | Required |
+|---|---|---|---|
+| Row text on the selection fill | `DIM` #7d8590 at **1.98:1** | `SELECTION_TEXT` #ffffff at **5.70:1** | 4.5:1 |
+| Active workload label on the selection fill | `ACCENT` #5fb3e6 at **3.19:1** | `SELECTION_TEXT` at **5.70:1** | 4.5:1 |
+| Selection fill against a panel (#16191f) | #005c80 at **2.38:1** | #2a6d8f at **3.09:1** | 3:1 (1.4.11) |
 
-That is the row a user just selected: PID, state, MEM and workload cells drop to
-1.98:1, and the selection itself is signalled by a fill that is below the 3:1
-component minimum. Fix: lighten the selection fill and/or switch selected-row
-text to `TEXT`; the test pins the current numbers and flips when they improve.
+The fill was lightened so the selection itself passes the 1.4.11 component
+minimum. The semantic hues (`DIM`, `ACCENT`, `WARN`, `BAD` and `heat`) do not
+reach AA on the lighter fill, so every cell of a selected row now paints
+`SELECTION_TEXT` instead. Selection is still signalled by the fill; hue is
+traded for legibility on that row only. The ordinary `DIM` and `ACCENT` pairs
+(1.53:1 and 2.46:1 on the new fill) stay pinned as failures so the test cannot
+silently regress to using them.
 
 ### Major — at 150 %/200 % zoom the memory/disk panes start clipped, and the keyboard cannot recover them (A-5)
 
@@ -371,7 +375,9 @@ EbbTop is built to work with the keyboard and with Windows assistive technology.
 Keyboard: the dashboard, the process table and the first-run wizard are operable
 without a pointer. Tab reaches the resource panes, the filter and Settings; the
 process table is driven by the arrow keys (Up/Down move the selection through the
-visible, filtered and sorted rows) and the selected process opens a detail pane
+visible, filtered and sorted rows), and with a row selected the Pin control holds
+that row at the top of the table (also bound to the P key, which stays inert
+while a text field has the keyboard). The selected process opens a detail pane
 whose Kill action is reachable with Tab and opened with Space. In the kill
 confirmation, Tab and Space choose the signal and run it. Every step of the
 first-run wizard (host name, address, token, pairing code) can be reached and
@@ -385,9 +391,9 @@ Automation tree (AccessKit). Connection state is shown as a word ("LIVE",
 Display: the interface scales with Ctrl/Cmd + and -, and the chosen scale is
 remembered between launches. Body text, headings, buttons, warnings and the
 connection badges meet WCAG 2.2 AA contrast on the dark theme panels and
-dialogs; two pairs of secondary grey text sit just under the bar (4.3-4.4:1) and
-the selected-row highlight is below it (secondary cells at 1.98:1 on the
-selection fill).
+dialogs; two pairs of secondary grey text sit just under the bar (4.3-4.4:1).
+The selected row uses a lighter fill (#2a6d8f, 3.09:1 against a panel) and
+white cell text (5.70:1), both above the AA minimums.
 
 Known limitations, stated rather than glossed over: the process table's rows are
 not yet announced individually by screen readers (the row data is read cell by
@@ -413,7 +419,9 @@ invisible to a reader, a blanket compliance claim would be false.
    `a11y_painted_metrics_are_not_in_the_tree`.
 3. **Dialog focus** (A-3): focus the confirm's first control on open; the pinned
    78 becomes 1.
-4. **Palette** (A-4, A-6): selection fill and `DIM`; the pinned ratios move up.
+4. **Palette** (A-4 resolved; A-6 open): the selection fill and selected-row
+   text now pass AA. The two secondary grey pairs in the status bar and
+   striped rows remain just under 4.5:1.
 5. **Zoom layout** (A-5): per-pane keyboard scrolling or reflow at scale, and
    arrow-key operation of the splitter (A-8), so the values clipped at 150–200 %
    are reachable without a pointer.
