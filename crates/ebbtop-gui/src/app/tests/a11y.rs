@@ -1205,8 +1205,10 @@ fn a11y_p_typed_into_the_filter_is_not_the_pin_shortcut() {
     w.frame(&mut app, SCREEN, vec![key(egui::Key::ArrowDown)]);
     let selected = app.selected.expect("ArrowDown must select a row");
 
-    w.focus_matching(&mut app, SCREEN, 60, |n| n.name() == Some("Filter processes"))
-        .expect("the filter must be reachable with Tab");
+    w.focus_matching(&mut app, SCREEN, 60, |n| {
+        n.name() == Some("Filter processes")
+    })
+    .expect("the filter must be reachable with Tab");
 
     // A platform delivers a typed character as the key press plus the text.
     w.frame(&mut app, SCREEN, vec![key(egui::Key::P), text("p")]);

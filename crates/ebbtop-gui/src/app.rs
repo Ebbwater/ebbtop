@@ -2127,6 +2127,9 @@ impl App {
             };
             let want_focus = !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Slash));
             let mut clear_workload = false;
+            // True while the filter holds the keyboard. The only text field on
+            // this screen, and the one place a user types characters.
+            let mut filter_has_focus = false;
             ui.horizontal(|ui| {
                 let r = ui
                     .add(
@@ -2135,6 +2138,7 @@ impl App {
                             .desired_width(220.0),
                     )
                     .accessible_name(l10n::text(loc, Key::AccessFilterProcesses));
+                filter_has_focus = r.has_focus();
                 if want_focus {
                     r.request_focus();
                 }
@@ -2260,11 +2264,11 @@ impl App {
             }
             // P pins or unpins the selected row. The pin identity includes
             // start time, so a reused pid cannot inherit it. It stays inert
-            // while a text field holds the keyboard: "p" is a character a
-            // user types into the filter, and a shortcut on the same key
-            // would pin a row on every "p" in a process name.
+            // while the filter holds the keyboard: "p" is a character a user
+            // types into the filter, and a shortcut on the same key would pin
+            // a row on every "p" in a process name.
             if !self.settings_open
-                && !ui.ctx().wants_keyboard_input()
+                && !filter_has_focus
                 && ui.input(|i| i.key_pressed(egui::Key::P))
                 && let Some(pid) = selected
                 && let Some(r) = p.rows.iter().find(|r| r.pid == pid)

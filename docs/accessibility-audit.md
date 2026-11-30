@@ -375,7 +375,9 @@ EbbTop is built to work with the keyboard and with Windows assistive technology.
 Keyboard: the dashboard, the process table and the first-run wizard are operable
 without a pointer. Tab reaches the resource panes, the filter and Settings; the
 process table is driven by the arrow keys (Up/Down move the selection through the
-visible, filtered and sorted rows) and the selected process opens a detail pane
+visible, filtered and sorted rows), and with a row selected the Pin control holds
+that row at the top of the table (also bound to the P key, which stays inert
+while a text field has the keyboard). The selected process opens a detail pane
 whose Kill action is reachable with Tab and opened with Space. In the kill
 confirmation, Tab and Space choose the signal and run it. Every step of the
 first-run wizard (host name, address, token, pairing code) can be reached and
