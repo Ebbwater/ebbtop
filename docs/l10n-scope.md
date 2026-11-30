@@ -89,8 +89,10 @@ files, so every artifact now ships the checked-in notice beside `ebbtop.exe`:
 
 The package manifest declares the three supported UI languages (`en-US`,
 `zh-CN`, `zh-TW`) as BCP-47 resource languages; the UI language itself remains
-the in-app setting, never the OS locale. Reading the notice back from a package
-*installed* on Windows, and the Store listing itself, remain release work.
+the in-app setting, never the OS locale. The listing is now live in all three
+storefront languages (<https://apps.microsoft.com/detail/9PJJXH1SBQ23>, en-US,
+zh-CN and zh-TW), so the open item here is reading the notice back from a
+package *installed* on Windows.
 
 ## Observed coverage limit: the workload chip (resolved here)
 

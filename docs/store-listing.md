@@ -15,6 +15,13 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
+Status: published. Microsoft accepted `EbbTop-0.3.2-x64.msix` and the listing
+is live at <https://apps.microsoft.com/detail/9PJJXH1SBQ23> with package
+`0.3.2.0`. The copy below is the pack for the next submission as well as the
+record of 0.3.2; read the live listing before reusing a block, because what
+Partner Center holds is what the Store serves. Publication record and readback
+commands: [SIGNING.md](SIGNING.md), "Store publication for 0.3.2".
+
 ## Languages
 
 `deploy/windows/msix/AppxManifest.xml` declares three resource languages,

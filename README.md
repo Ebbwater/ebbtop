@@ -401,8 +401,13 @@ exclude it yourself.
 for the Store, and Microsoft re-signs it with a Microsoft certificate during
 publishing, so a Store install carries a trusted signature and no SmartScreen
 reputation problem. The package is built and certified by the `store-package`
-and `wack-gate` jobs; submission through Partner Center is the owner's step.
-See [the Store listing pack](docs/store-listing.md) for the listing copy and
+and `wack-gate` jobs. **The listing is live**:
+[EbbTop in the Microsoft Store](https://apps.microsoft.com/detail/9PJJXH1SBQ23),
+free, carrying `EbbTop-0.3.2-x64.msix` (`0.3.2.0`) for x64 Windows 10 version
+1809 or later and Windows 11, in en-US, zh-CN and zh-TW. Release `v0.3.3` on
+the GitHub Releases page is the newer build without the Store's updates; a
+Store copy of it is a new submission. See
+[the Store listing pack](docs/store-listing.md) for the listing copy and
 [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
 
 Both Windows executables already carry the metadata a package needs
