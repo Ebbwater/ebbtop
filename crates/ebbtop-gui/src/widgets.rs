@@ -202,19 +202,6 @@ pub fn graph_with_gaps(
     rect
 }
 
-/// Plain graph with no gap bands. Callers with sample timestamps should use
-/// [`graph_with_gaps`] so outages are visible.
-pub fn graph(
-    ui: &mut Ui,
-    vals: &[f64],
-    slots: usize,
-    max: f64,
-    height: f32,
-    color: Option<Color32>,
-) -> Rect {
-    graph_with_gaps(ui, vals, slots, max, height, color, &[])
-}
-
 /// Horizontal meter with left label and right text, e.g. "Used [#####   ] 12.3 GiB".
 pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Color32>) {
     let h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
@@ -452,7 +439,15 @@ mod tests {
         });
         gapped.textures_delta.clear();
         let mut plain = egui::Context::default().run_ui(input, |ui| {
-            graph(ui, &[10.0, 20.0, 30.0, 40.0], 4, 100.0, 40.0, Some(CPU));
+            graph_with_gaps(
+                ui,
+                &[10.0, 20.0, 30.0, 40.0],
+                4,
+                100.0,
+                40.0,
+                Some(CPU),
+                &[],
+            );
         });
         plain.textures_delta.clear();
         assert!(count(&gapped.shapes) > 0, "gap band must hatch");
