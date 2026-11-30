@@ -482,7 +482,9 @@ async fn the_operator_token_gets_detail_with_secrets_redacted() {
     let h = start().await;
     let mut child = tokio::process::Command::new("sh")
         .arg("-c")
-        .arg("sleep 30")
+        // The trailing `:` stops shells that exec their last command from
+        // replacing the process and losing the argv we are testing.
+        .arg("sleep 30; :")
         .arg("sh")
         .arg("--password=hunter2")
         .spawn()
