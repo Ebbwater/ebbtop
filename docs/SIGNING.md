@@ -168,6 +168,43 @@ the report it produced is the evidence for this submission:
   uploaded to Partner Center**, and the release API reports it as
   `assets[].digest`.
 
+### Store publication for 0.3.2
+
+Microsoft accepted `EbbTop-0.3.2-x64.msix` and published it. These values come
+from the published product data, not from the submission notes:
+
+- Listing: <https://apps.microsoft.com/detail/9PJJXH1SBQ23>, title `EbbTop -
+  Free download and install on Windows | Microsoft Store`, price Free.
+- Store ID `9PJJXH1SBQ23`, product family `Apps`, allowed platform
+  `Windows.Desktop`, architecture x64, languages `en-us`, `zh-cn`, `zh-tw`,
+  each with its own localized description.
+- Installed identity: `Ebbwater.EbbTop_0.3.2.0_x64__46f4w9xy8kqdr`, package
+  family `Ebbwater.EbbTop_46f4w9xy8kqdr`, minimum OS `10.0.17763.0`
+  (Windows 10 version 1809).
+- Published `2026-11-30T02:56:14Z`, which is 29 November 2026, 18:56 PST.
+- Uploaded bytes: sha256
+  `3b5277639738c48c0c3fb41bcde0e861d64ed5d5e3409189f0651fc350f0396c`,
+  18,515,251 bytes, the same asset as release `v0.3.2`. The Store re-signs at
+  publish, so the installed files carry the Microsoft signature and are not
+  byte-identical to that upload. Compare a Store install with
+  `Get-AppxPackage -Name Ebbwater.EbbTop | Select-Object SignatureKind`, which
+  reads `Store`.
+
+Read the published identity back from the Store's own product data rather than
+trusting this document:
+
+```bash
+curl -s 'https://displaycatalog.mp.microsoft.com/v7.0/products/9PJJXH1SBQ23?market=US&languages=en-us&fieldsTemplate=Details' \
+  | python3 -c "import json,sys; p=json.load(sys.stdin)['Product']; print(p['DisplaySkuAvailabilities'][0]['Sku']['Properties']['Packages'][0]['PackageFullName'])"
+```
+
+That prints `Ebbwater.EbbTop_0.3.2.0_x64__46f4w9xy8kqdr` while 0.3.2 is the
+live package, and a later submission moves it.
+
+Version `0.3.3` is on GitHub Releases and not in the Store: publishing it is a
+new Partner Center submission of that MSIX, and the Store keeps serving 0.3.2
+until then.
+
 ## Build provenance
 
 Every package comes from the project's public GitHub Actions workflow at the
