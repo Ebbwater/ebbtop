@@ -159,6 +159,11 @@ grep -qF '127.0.0.1:45979' "$STATE/probe.targets" \
   || fail fresh "candidate was not probed on loopback: $(cat "$STATE/probe.targets")"
 [[ -f "$HOME_DIR/.config/systemd/user/ebbtop-agent-update-reminder.timer" ]] \
   || fail fresh "weekly reminder timer was not installed"
+# Plain `enable` only links the unit, so on a host whose user manager is already
+# running the timer stays enabled but inactive with no next elapse. The
+# installer must both enable and start it in one step.
+grep -qE 'systemctl --user enable --now ebbtop-agent-update-reminder\.timer' "$STATE/calls.log" \
+  || fail fresh "reminder timer was enabled but not started: $(grep -c reminder "$STATE/calls.log") calls"
 [[ -f "$HOME_DIR/.config/systemd/user/ebbtop-agent-candidate.service" ]] \
   && fail fresh "temporary candidate unit was not removed"
 [[ "$(cat "$STATE/service")" == active ]] || fail fresh "service is not active"
