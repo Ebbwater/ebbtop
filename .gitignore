@@ -4,3 +4,4 @@ target/
 dist/
 dist.pre-*-bak/
 __pycache__/
+.worktrees/
