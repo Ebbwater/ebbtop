@@ -517,8 +517,14 @@ WantedBy=timers.target
 TIMER
   chmod 644 "$unit" "$timer"
   systemctl --user daemon-reload 2>/dev/null || true
-  systemctl --user enable ebbtop-agent-update-reminder.timer >/dev/null 2>&1 || true
-  echo "reminder: weekly journal reminder installed (read-only, no automatic upgrade)"
+  # `enable --now`, not plain `enable`: enabling only links the unit into
+  # timers.target.wants, so on a host whose user manager is already running the
+  # timer stays loaded and enabled but inactive with no next elapse, and the
+  # reminder never fires until the next login. --now starts it and arms the
+  # calendar in the same step. Measured on a host where timers.target was active
+  # with other timers scheduled: ActiveState=inactive, NextElapseUSecRealtime empty.
+  systemctl --user enable --now ebbtop-agent-update-reminder.timer >/dev/null 2>&1 || true
+  echo "reminder: weekly journal reminder installed and armed (read-only, no automatic upgrade)"
 }
 
 # Pairing (P3a) is an opt-in surface of the installed binary. Capability is read
