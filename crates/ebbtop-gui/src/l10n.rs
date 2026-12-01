@@ -143,9 +143,9 @@ strings! {
         "代理程式連接埠 45976；權杖檔案位於代理主機上的 ~/services/ebbtop-agent/ebbtop.token。"
     ),
     OnbFetchHint => (
-        "Fetch it with: ssh user@host cat services/ebbtop-agent/ebbtop.token (| pbcopy / | Set-Clipboard)",
-        "获取方式：ssh user@host cat services/ebbtop-agent/ebbtop.token（| pbcopy / | Set-Clipboard）",
-        "取得方式：ssh user@host cat services/ebbtop-agent/ebbtop.token（| pbcopy / | Set-Clipboard）"
+        "Fetch it with: ssh user@host cat ~/services/ebbtop-agent/ebbtop.token (| pbcopy / | Set-Clipboard)",
+        "获取方式：ssh user@host cat ~/services/ebbtop-agent/ebbtop.token（| pbcopy / | Set-Clipboard）",
+        "取得方式：ssh user@host cat ~/services/ebbtop-agent/ebbtop.token（| pbcopy / | Set-Clipboard）"
     ),
     OnbBareHostTip => (
         "Tip: a bare hostname works — ws://, :45976 and /ws are added.",
