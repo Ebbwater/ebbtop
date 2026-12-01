@@ -224,9 +224,21 @@ Locally built binaries are never signed and are never published.
 
 ## Release approval
 
-Nothing is published automatically. A release is the maintainer's decision: the
-tag is created by hand, the workflow artifacts are inspected, and the Store
-submission is a manual upload in Partner Center.
+A release is the maintainer's decision: the owner approves by creating the `v*`
+tag. The `store-package` and `wack-gate` jobs gate a `store-publish` job that
+commits the unsigned MSIX to Store product `9PJJXH1SBQ23` and polls to
+PUBLISHED. No listing or metadata changes are made.
+
+Publishing needs an owner-provisioned credential: a dedicated Entra application
+with the Partner Center Manager role. Its certificate or secret is held in
+GitHub secrets (`AZURE_AD_APPLICATION_CERT_B64` with
+`AZURE_AD_APPLICATION_CERT_PASSWORD`, or `AZURE_AD_APPLICATION_SECRET`, plus
+`AZURE_AD_TENANT_ID`, `AZURE_AD_APPLICATION_CLIENT_ID` and `SELLER_ID`). The
+k-server Arc identity is not used for Store publishing.
+
+To roll back a published release, delete the pending submission in Partner
+Center or with `msstore submission delete 9PJJXH1SBQ23 --no-confirm`. Removing
+the GitHub secrets stops future publishes.
 
 ## Artifact metadata
 
