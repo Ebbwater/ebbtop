@@ -157,6 +157,12 @@ class PublishTests(unittest.TestCase):
             "AZURE_AD_APPLICATION_CERT_PASSWORD": "cert-password",
         }
 
+    def cert_env(self):
+        """Both credential forms present, with a synthetic cert path."""
+        env = self.env()
+        env["AZURE_AD_APPLICATION_CERT_PATH"] = "cert-path-value"
+        return env
+
     def artifact(self):
         """Write a local artifact that passes the injected fake verifier."""
         msix = self.dir / "EbbTop-0.3.3-x64.msix"
@@ -263,6 +269,58 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(self.cli_log(fake), "")
         self.assertIn("DRY_RUN", self.stdout())
+
+    def test_dry_run_plan_uses_certificate_flags_when_secret_absent(self):
+        fake = self.fake_cli({})
+        env = self.cert_env()
+        del env["AZURE_AD_APPLICATION_SECRET"]
+        status = publish(
+            self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, env, 30, dry_run=True
+        )
+        self.assertEqual(status, "DRY_RUN")
+        plan = self.stdout()
+        self.assertIn("--certificateFilePath <redacted>", plan)
+        self.assertIn("--certificatePassword <redacted>", plan)
+        self.assertNotIn("--clientSecret", plan)
+        self.assertEqual(self.cli_log(fake), "")
+        for value in env.values():
+            self.assertNotIn(value, plan + self.stderr())
+
+    def test_dry_run_plan_prefers_certificate_over_secret(self):
+        fake = self.fake_cli({})
+        env = self.cert_env()
+        status = publish(
+            self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, env, 30, dry_run=True
+        )
+        self.assertEqual(status, "DRY_RUN")
+        plan = self.stdout()
+        self.assertIn("--certificateFilePath <redacted>", plan)
+        self.assertIn("--certificatePassword <redacted>", plan)
+        self.assertNotIn("--clientSecret", plan)
+        self.assertEqual(self.cli_log(fake), "")
+        for value in env.values():
+            self.assertNotIn(value, plan + self.stderr())
+
+    def test_publish_reconfigure_prefers_certificate_over_secret(self):
+        calls = []
+
+        def capture_cli(cmd, label, timeout=None):
+            calls.append(cmd)
+            return "Current submission status: Published\n"
+
+        with mock.patch.object(store_publish, "_run_cli", side_effect=capture_cli):
+            status = publish(
+                self.artifact(), "v0.3.3", "9PJJXH1SBQ23", "msstore-fake",
+                self.cert_env(), 30,
+            )
+        self.assertEqual(status, "PUBLISHED")
+        reconfigure = calls[0]
+        self.assertEqual(reconfigure[1], "reconfigure")
+        self.assertIn("--certificateFilePath", reconfigure)
+        self.assertIn("--certificatePassword", reconfigure)
+        self.assertNotIn("--clientSecret", reconfigure)
+        for value in self.cert_env().values():
+            self.assertNotIn(value, self.stdout() + self.stderr())
 
 
 if __name__ == "__main__":
