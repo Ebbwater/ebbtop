@@ -362,6 +362,7 @@ jobs:
     name: Publish unsigned MSIX to Microsoft Store
     needs: [store-package, wack-gate]
     if: github.event_name == 'push' || inputs.tag != ''
+    environment: store-publish
     runs-on: windows-latest
     timeout-minutes: 45
     concurrency:
