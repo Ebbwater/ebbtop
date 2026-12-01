@@ -7069,7 +7069,47 @@ mod tests {
                 app,
             );
         }
-        // 9-11. The process table in the same three languages.
+        // 9. A pinned process, the 0.3.4 live-view surface: the row the user
+        //    holds at the top of the table while everything re-sorts. No
+        //    selected row, so the detail pane is absent and the table stays on
+        //    screen at 768 px; the pin and its chip are what this shot is for.
+        {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            let now = client::now_ms() + 60_000;
+            fake_state(&app, now);
+            workload_rows(&app, now);
+            // Pin a row that exists in THIS fixture state, taken from the state
+            // itself rather than a literal: workload_rows replaces the row set,
+            // so a hardcoded pid renders as "pinned (gone)". Row index 2 is not
+            // first under CPU sort, which is what makes the pin visible as a
+            // move rather than as the default order.
+            let pin = {
+                let shared = app.shared();
+                let st = shared.lock().unwrap();
+                st.procs.as_ref().and_then(|p| {
+                    p.rows
+                        .get(2)
+                        .or_else(|| p.rows.first())
+                        .map(|r| (r.pid, r.start_time_ms))
+                })
+            };
+            app.pinned = pin;
+            assert!(pin.is_some(), "the pinned scene needs at least one row");
+            shot("ebbtop-store-1366x768-pinned-process.png", app);
+        }
+        // 10. The zero-result discovery state with its coaching panel: the first
+        //     screen a new user meets when nothing answers, which 0.3.4 learned
+        //     to explain.
+        {
+            let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+            {
+                let ob = app.onboard.as_mut().expect("wizard open");
+                ob.discovery.finished = true;
+            }
+            shot("ebbtop-store-1366x768-discovery-empty.png", app);
+        }
+        // 11-13. The process table in the same three languages.
         for (loc, suffix) in [
             (Locale::English, "en"),
             (Locale::ZhHansCn, "zh-cn"),

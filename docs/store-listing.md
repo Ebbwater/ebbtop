@@ -134,8 +134,25 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
+适用于 0.3.4 提交。首个版本的说明保留在下方"往期版本"中，便于查看 0.3.2 Store 版本包含的内容。
+
 ```
-首个 Store 版本。
+代理更新、更清晰的实时视图，以及更严格的只读权限。
+
+- 在状态栏和设置中查看每台主机的代理版本；当代理旧于应用时给出提示和确切的升级命令。
+- 使用 ebbtop-install.sh --update 原地升级代理：先暂存、探测、带备份替换，服务无法稳定启动时自动回滚。设置与令牌保持不变。
+- 可将某个进程固定在表格顶部，其他行重新排序时始终可见。
+- 图表对缺失采样的时间段绘制斜线阴影，不再用一条直线横跨中断。
+- 选中行现在清晰可读：更浅的高亮底色与白色文字，满足 WCAG 2.2 AA 对比度。
+- 发现扫描无结果时，会说明三种真实原因，并显示带复制按钮的配对命令。
+- 只读配对令牌不再能请求进程详情或日志文本；命令行中的机密信息在离开主机前会被替换。
+- 界面继续支持英文、简体中文和繁体中文；应用仍通过 Microsoft Store 更新。
+```
+
+### zh-CN Previous releases
+
+```
+首个 Store 版本（0.3.2）。
 
 - 每台添加的主机都有实时面板：CPU、内存、网络、磁盘和进程表；Linux 主机还提供 GPU 与工作负载汇总。
 - 支持 Apple Silicon Mac（macOS 13+）主机，安装使用同一个一行脚本。
@@ -191,8 +208,25 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
+適用於 0.3.4 提交。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+
 ```
-首個 Store 版本。
+代理程式更新、更清晰的即時檢視，以及更嚴格的唯讀權限。
+
+- 在狀態列和設定中查看每台主機的代理程式版本；當代理程式舊於應用程式時提供提示和確切的升級命令。
+- 使用 ebbtop-install.sh --update 就地升級代理程式：先暫存、探測、帶備份替換，服務無法穩定啟動時自動回復。設定與權杖維持不變。
+- 可將某個處理程序固定在表格頂端，其他列重新排序時始終可見。
+- 圖表對缺少取樣的時間區間繪製斜線陰影，不再以一條直線橫跨中斷。
+- 選取的列現在清晰可讀：較淺的醒目底色與白色文字，符合 WCAG 2.2 AA 對比度。
+- 探索掃描沒有結果時，會說明三種實際原因，並顯示附複製按鈕的配對命令。
+- 唯讀配對權杖不再能要求處理程序詳細資料或日誌文字；命令列中的機密資訊在離開主機前會被替換。
+- 介面繼續支援英文、簡體中文和繁體中文；應用程式仍透過 Microsoft Store 更新。
+```
+
+### zh-TW Previous releases
+
+```
+首個 Store 版本（0.3.2）。
 
 - 為每台新增的主機提供即時面板：CPU、記憶體、網路、磁碟和處理程序表；Linux 主機另提供 GPU 與工作負載彙總。
 - 支援 Apple Silicon Mac（macOS 13+）主機，安裝使用同一個一行指令。
@@ -204,8 +238,26 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ## What's new in this version
 
+Applies to the 0.3.4 submission. The first-release block is kept below it in
+"Previous releases" so a reviewer can see what the 0.3.2 Store build carried.
+
 ```
-First Store release.
+Agent updating, a sharper live view, and a tighter read-only scope.
+
+- See each host's agent version in the status bar and Settings, with a notice and the exact command when that agent is older than the app.
+- Upgrade an agent in place with ebbtop-install.sh --update: staged, probed, swapped with backups, and rolled back automatically if the service does not come up stable. Settings and tokens are preserved.
+- Pin a process to the top of the table so it stays visible while everything else re-sorts.
+- Graphs hatch the exact interval where samples are missing instead of drawing a straight line across an outage.
+- The selected row is now readable: a lighter highlight and white text, meeting WCAG 2.2 AA contrast.
+- A discovery scan that finds nothing explains the three real causes and shows the pair command with a Copy button.
+- A paired (read-only) token can no longer request process detail or journal text, and secret-shaped values are redacted from command lines before they leave the host.
+- The interface remains in English, Simplified Chinese and Traditional Chinese, and the app still updates through the Microsoft Store.
+```
+
+## Previous releases (kept for the record)
+
+```
+First Store release (0.3.2).
 
 - Live dashboard for every host you add: CPU, memory, network, disk and the process table, with GPU and workload roll-up on Linux hosts.
 - Apple Silicon Mac hosts (macOS 13+) alongside Linux x86-64 hosts, installed by the same one-line script.
