@@ -14,12 +14,15 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-STATUS_RE = re.compile(r"Current submission status:\s*([A-Za-z]+)", re.IGNORECASE)
+STATUS_RE = re.compile(
+    r"(?:Current submission status:\s*|Submission Status\s*=\s*)([A-Za-z]+)",
+    re.IGNORECASE,
+)
 DIGEST_RE = re.compile(r"^([0-9a-fA-F]{64})\s+(.+)$")
 
 # Key names only. Values come from the caller's environment and are never
@@ -56,8 +59,10 @@ def expected_version(tag: str) -> str:
 def parse_status(output: str) -> str:
     """Read the final submission status from Store CLI output.
 
-    The last `Current submission status:` line wins. A missing, failed,
-    canceled or otherwise unrecognized status is never reported as success.
+    Both `Current submission status: <status>` and the msstore-cli format
+    `Submission Status = <status>` are accepted; the last matching line wins.
+    A missing, failed, canceled or otherwise unrecognized status is never
+    reported as success.
     """
     matches = STATUS_RE.findall(output)
     if not matches:
@@ -76,12 +81,12 @@ def parse_status(output: str) -> str:
 class CredentialSet:
     """Store credentials absent from any log line or artifact."""
 
-    tenant_id: str
-    seller_id: str
-    client_id: str
-    cert_path: str
-    cert_password: str
-    secret: str
+    tenant_id: str = field(repr=False)
+    seller_id: str = field(repr=False)
+    client_id: str = field(repr=False)
+    cert_path: str = field(repr=False)
+    cert_password: str = field(repr=False)
+    secret: str = field(repr=False)
 
 
 def require_credentials(env: Mapping[str, str]) -> CredentialSet:
@@ -162,7 +167,11 @@ def _redact(text: str, creds: CredentialSet) -> str:
 
 
 def _run_cli(cmd: list[str], label: str, timeout: int | None = None) -> str:
-    """Run one Store CLI call and return its output without echoing it."""
+    """Run one Store CLI call, combining stdout and stderr without echoing either.
+
+    msstore-cli writes human-readable status lines to stderr by default, so
+    callers must receive both streams to parse the submission status.
+    """
     try:
         result = subprocess.run(
             cmd, check=False, capture_output=True, text=True, timeout=timeout
@@ -174,7 +183,7 @@ def _run_cli(cmd: list[str], label: str, timeout: int | None = None) -> str:
         raise PublishError(f"cannot run Store CLI {label}: {e}") from e
     if result.returncode != 0:
         raise PublishError(f"Store CLI {label} exited {result.returncode}")
-    return result.stdout
+    return f"{result.stdout}\n{result.stderr}"
 
 
 def _reconfigure_command(cli: str, creds: CredentialSet) -> list[str]:
