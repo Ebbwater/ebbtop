@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +38,9 @@ class ParsingTests(unittest.TestCase):
 
     def test_parse_status_reads_in_flight(self):
         self.assertEqual(parse_status("Current submission status: CommitStarted"), "IN_FLIGHT")
+
+    def test_parse_status_reads_msstore_cli_format(self):
+        self.assertEqual(parse_status("Submission Status = Published"), "PUBLISHED")
 
     def test_parse_status_unreadable_is_not_success(self):
         self.assertEqual(parse_status("no status line here"), "UNREADABLE")
@@ -115,6 +119,22 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaises(PublishError):
             require_credentials({"AZURE_AD_TENANT_ID": "t"})
 
+    def test_credential_set_repr_hides_all_values(self):
+        creds = require_credentials({
+            "AZURE_AD_TENANT_ID": "tenant-value",
+            "SELLER_ID": "seller-value",
+            "AZURE_AD_APPLICATION_CLIENT_ID": "client-value",
+            "AZURE_AD_APPLICATION_SECRET": "secret-value",
+            "AZURE_AD_APPLICATION_CERT_PATH": "cert-path-value",
+            "AZURE_AD_APPLICATION_CERT_PASSWORD": "cert-password-value",
+        })
+        text = repr(creds)
+        for value in (
+            "tenant-value", "seller-value", "client-value",
+            "secret-value", "cert-path-value", "cert-password-value",
+        ):
+            self.assertNotIn(value, text)
+
 
 class PublishTests(unittest.TestCase):
     def setUp(self):
@@ -188,18 +208,22 @@ class PublishTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import os\n"
             "import sys\n"
+            "import time\n"
             "from pathlib import Path\n"
             f"log = Path({str(self.cli_log_path)!r})\n"
             f"state = Path({str(self.state_path)!r})\n"
             "with log.open('a', encoding='utf-8') as fh:\n"
             "    fh.write(' '.join(sys.argv[1:3]) + chr(10))\n"
             "call = sys.argv[1:3]\n"
-            "if call == ['submission', 'poll'] and os.environ.get('FAKE_POST_POLL_STATUS'):\n"
-            "    state.write_text(os.environ['FAKE_POST_POLL_STATUS'], encoding='utf-8')\n"
+            "if call == ['submission', 'poll']:\n"
+            "    time.sleep(float(os.environ.get('FAKE_POLL_SLEEP', '0')))\n"
+            "    if os.environ.get('FAKE_POST_POLL_STATUS'):\n"
+            "        state.write_text(os.environ['FAKE_POST_POLL_STATUS'], encoding='utf-8')\n"
+            "stream = sys.stderr if os.environ.get('FAKE_STATUS_STREAM') == 'stderr' else sys.stdout\n"
             "if call == ['submission', 'status'] and state.exists():\n"
-            "    print(state.read_text(encoding='utf-8'))\n"
+            "    print(state.read_text(encoding='utf-8'), file=stream)\n"
             "else:\n"
-            "    print(os.environ.get('FAKE_STATUS', 'Current submission status: Published'))\n",
+            "    print(os.environ.get('FAKE_STATUS', 'Current submission status: Published'), file=stream)\n",
             encoding="utf-8",
         )
         script.chmod(0o755)
@@ -223,6 +247,49 @@ class PublishTests(unittest.TestCase):
         })
         with self.assertRaises(PublishError):
             publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 30)
+
+    def test_publish_reads_status_from_stderr(self):
+        fake = self.fake_cli({
+            "FAKE_STATUS": "Submission Status = Published",
+            "FAKE_STATUS_STREAM": "stderr",
+        })
+        status = publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 30)
+        self.assertEqual(status, "PUBLISHED")
+        self.assertNotIn("Submission Status = Published", self.stdout() + self.stderr())
+
+    def test_publish_refuses_when_poll_times_out(self):
+        fake = self.fake_cli({
+            "FAKE_STATUS": "Submission Status = Published",
+            "FAKE_POLL_SLEEP": "2",
+            "FAKE_POST_POLL_STATUS": "Submission Status = Published",
+        })
+        with self.assertRaises(PublishError):
+            publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 1)
+        log = self.cli_log(fake)
+        self.assertIn("poll", log)
+        self.assertEqual(log.count("submission status"), 1)
+        self.assertFalse(self.state_path.exists())
+
+    def test_publish_passes_poll_timeout_to_cli_call(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), kwargs))
+            if cmd[0] == "msstore-fake":
+                return subprocess.CompletedProcess(
+                    cmd, 0, "Submission Status = Published\n", ""
+                )
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(store_publish.subprocess, "run", side_effect=fake_run):
+            status = publish(
+                self.artifact(), "v0.3.3", "9PJJXH1SBQ23", "msstore-fake",
+                self.env(), 7,
+            )
+        self.assertEqual(status, "PUBLISHED")
+        poll_calls = [kwargs for cmd, kwargs in calls if cmd[1:3] == ["submission", "poll"]]
+        self.assertEqual(len(poll_calls), 1)
+        self.assertEqual(poll_calls[0]["timeout"], 7)
 
     def test_publish_success_logs_status_and_redacts_secrets(self):
         fake = self.fake_cli({"FAKE_STATUS": "Current submission status: Published"})
