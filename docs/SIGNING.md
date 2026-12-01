@@ -227,7 +227,9 @@ Locally built binaries are never signed and are never published.
 A release is the maintainer's decision: the owner approves by creating the `v*`
 tag. The `store-package` and `wack-gate` jobs gate a `store-publish` job that
 commits the unsigned MSIX to Store product `9PJJXH1SBQ23` and polls to
-PUBLISHED. No listing or metadata changes are made.
+PUBLISHED. No listing or metadata changes are made. A manual `workflow_dispatch`
+with `tag` set and `dry_run` false also publishes. The job declares the
+`store-publish` GitHub environment with no required reviewers and no wait timer.
 
 Publishing needs an owner-provisioned credential: a dedicated Entra application
 with the Partner Center Manager role. Its certificate or secret is held in
