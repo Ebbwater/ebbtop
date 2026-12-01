@@ -1,15 +1,22 @@
-"""Offline tests for the Store publish wrapper's local preflight."""
+"""Offline tests for the Store publish wrapper's local preflight and CLI flow."""
 
+import contextlib
 import hashlib
+import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import deploy.windows.msix.store_publish as store_publish
 from deploy.windows.msix.store_publish import (
     PublishError,
     expected_version,
+    main,
     parse_status,
     preflight,
+    publish,
     require_credentials,
 )
 
@@ -107,6 +114,155 @@ class PreflightTests(unittest.TestCase):
     def test_require_credentials_refuses_missing(self):
         with self.assertRaises(PublishError):
             require_credentials({"AZURE_AD_TENANT_ID": "t"})
+
+
+class PublishTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.cli_log_path = self.dir / "cli.log"
+        self.state_path = self.dir / "fake-cli-state.txt"
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+        stdout_redirect = contextlib.redirect_stdout(self.out)
+        stderr_redirect = contextlib.redirect_stderr(self.err)
+        stdout_redirect.__enter__()
+        self.addCleanup(stdout_redirect.__exit__, None, None, None)
+        stderr_redirect.__enter__()
+        self.addCleanup(stderr_redirect.__exit__, None, None, None)
+
+        verifier = self.dir / "fake-verifier.py"
+        verifier.write_text(
+            "#!/usr/bin/env python3\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        verifier_patch = mock.patch.object(store_publish, "VERIFIER", str(verifier))
+        verifier_patch.start()
+        self.addCleanup(verifier_patch.stop)
+
+    def stdout(self):
+        return self.out.getvalue()
+
+    def stderr(self):
+        return self.err.getvalue()
+
+    def env(self):
+        return {
+            "AZURE_AD_TENANT_ID": "tenant-value",
+            "SELLER_ID": "seller-value",
+            "AZURE_AD_APPLICATION_CLIENT_ID": "client-value",
+            "AZURE_AD_APPLICATION_SECRET": "secret-value",
+            "AZURE_AD_APPLICATION_CERT_PASSWORD": "cert-password",
+        }
+
+    def artifact(self):
+        """Write a local artifact that passes the injected fake verifier."""
+        msix = self.dir / "EbbTop-0.3.3-x64.msix"
+        payload = b"offline deterministic msix bytes"
+        msix.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        (self.dir / (msix.name + ".sha256")).write_text(
+            f"{digest}  {msix.name}\n", encoding="utf-8"
+        )
+        (self.dir / "BUILD").write_text("offline-test-build\n", encoding="utf-8")
+        return self.dir
+
+    def fake_cli(self, status_env):
+        """A fake msstore that logs only its command and subcommand."""
+        env_patch = mock.patch.dict(
+            os.environ,
+            {"FAKE_STATUS": "Current submission status: Published", **status_env},
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        script = self.dir / "fake-msstore.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"log = Path({str(self.cli_log_path)!r})\n"
+            f"state = Path({str(self.state_path)!r})\n"
+            "with log.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(' '.join(sys.argv[1:3]) + chr(10))\n"
+            "call = sys.argv[1:3]\n"
+            "if call == ['submission', 'poll'] and os.environ.get('FAKE_POST_POLL_STATUS'):\n"
+            "    state.write_text(os.environ['FAKE_POST_POLL_STATUS'], encoding='utf-8')\n"
+            "if call == ['submission', 'status'] and state.exists():\n"
+            "    print(state.read_text(encoding='utf-8'))\n"
+            "else:\n"
+            "    print(os.environ.get('FAKE_STATUS', 'Current submission status: Published'))\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return str(script)
+
+    def cli_log(self, fake):
+        if not self.cli_log_path.exists():
+            return ""
+        return self.cli_log_path.read_text(encoding="utf-8")
+
+    def test_publish_refuses_when_status_in_flight(self):
+        fake = self.fake_cli({"FAKE_STATUS": "Current submission status: CommitStarted"})
+        with self.assertRaises(PublishError):
+            publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 30)
+        self.assertNotIn("publish", self.cli_log(fake))
+
+    def test_publish_requires_published_after_poll(self):
+        fake = self.fake_cli({
+            "FAKE_STATUS": "Current submission status: Published",
+            "FAKE_POST_POLL_STATUS": "Current submission status: Failed",
+        })
+        with self.assertRaises(PublishError):
+            publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 30)
+
+    def test_publish_success_logs_status_and_redacts_secrets(self):
+        fake = self.fake_cli({"FAKE_STATUS": "Current submission status: Published"})
+        status = publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 30)
+        self.assertEqual(status, "PUBLISHED")
+        log = self.cli_log(fake)
+        self.assertIn("reconfigure", log)
+        self.assertIn("submission status", log)
+        self.assertIn("publish", log)
+        self.assertIn("poll", log)
+        self.assertNotIn("secret-value", log + self.stdout() + self.stderr())
+        self.assertNotIn("cert-password", log + self.stdout() + self.stderr())
+
+    def test_publish_dry_run_makes_no_cli_calls(self):
+        fake = self.fake_cli({"FAKE_STATUS": "Current submission status: Published"})
+        publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 30, dry_run=True)
+        self.assertEqual(self.cli_log(fake), "")
+        self.assertNotIn("secret-value", self.stdout() + self.stderr())
+
+    def test_missing_credential_fails_before_cli(self):
+        fake = self.fake_cli({"FAKE_STATUS": "Current submission status: Published"})
+        env = self.env()
+        del env["SELLER_ID"]
+        with self.assertRaises(PublishError):
+            publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, env, 30)
+        self.assertEqual(self.cli_log(fake), "")
+
+    def test_unreadable_status_fails_closed(self):
+        fake = self.fake_cli({"FAKE_STATUS": "unexpected output"})
+        with self.assertRaises(PublishError):
+            publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(), 30)
+
+    def test_main_dry_run_returns_zero_without_cli_calls(self):
+        fake = self.fake_cli({"FAKE_STATUS": "Current submission status: Published"})
+        env_patch = mock.patch.dict(os.environ, self.env())
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        result = main([
+            "--artifact-dir", str(self.artifact()),
+            "--tag", "v0.3.3",
+            "--cli", fake,
+            "--dry-run",
+        ])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.cli_log(fake), "")
+        self.assertIn("DRY_RUN", self.stdout())
 
 
 if __name__ == "__main__":

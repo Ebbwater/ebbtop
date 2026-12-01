@@ -8,7 +8,9 @@ printed or written to disk by this module.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -30,6 +32,13 @@ CREDENTIAL_KEYS = {
     "cert_password": "AZURE_AD_APPLICATION_CERT_PASSWORD",
     "secret": "AZURE_AD_APPLICATION_SECRET",
 }
+
+# The verifier is injected here so offline tests can substitute a fake script.
+VERIFIER = str(Path(__file__).resolve().with_name("verify-msix.py"))
+DEFAULT_PRODUCT_ID = "9PJJXH1SBQ23"
+DEFAULT_CLI = "msstore"
+DEFAULT_POLL_TIMEOUT_S = 1200
+REDACTED = "<redacted>"
 
 
 class PublishError(Exception):
@@ -135,3 +144,164 @@ def preflight(artifact_dir: Path, tag: str, verifier: str) -> Path:
     if result.returncode != 0:
         raise PublishError(f"MSIX verifier failed for {msix.name}")
     return msix
+
+
+def _redact(text: str, creds: CredentialSet) -> str:
+    """Replace every credential value in a line before it can be logged."""
+    for value in (
+        creds.tenant_id,
+        creds.seller_id,
+        creds.client_id,
+        creds.cert_path,
+        creds.cert_password,
+        creds.secret,
+    ):
+        if value:
+            text = text.replace(value, REDACTED)
+    return text
+
+
+def _run_cli(cmd: list[str], label: str, timeout: int | None = None) -> str:
+    """Run one Store CLI call and return its output without echoing it."""
+    try:
+        result = subprocess.run(
+            cmd, check=False, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as e:
+        detail = f" after {timeout}s" if timeout is not None else ""
+        raise PublishError(f"Store CLI {label} timed out{detail}") from e
+    except OSError as e:
+        raise PublishError(f"cannot run Store CLI {label}: {e}") from e
+    if result.returncode != 0:
+        raise PublishError(f"Store CLI {label} exited {result.returncode}")
+    return result.stdout
+
+
+def _reconfigure_command(cli: str, creds: CredentialSet) -> list[str]:
+    """Certificate auth wins when both a certificate pair and a secret exist."""
+    cmd = [
+        cli,
+        "reconfigure",
+        "--tenantId",
+        creds.tenant_id,
+        "--sellerId",
+        creds.seller_id,
+        "--clientId",
+        creds.client_id,
+    ]
+    if creds.cert_path and creds.cert_password:
+        cmd += [
+            "--certificateFilePath",
+            creds.cert_path,
+            "--certificatePassword",
+            creds.cert_password,
+        ]
+    else:
+        cmd += ["--clientSecret", creds.secret]
+    return cmd
+
+
+def _planned_commands(
+    cli: str, creds: CredentialSet, msix: Path, product_id: str
+) -> list[list[str]]:
+    """Build the dry-run plan with credential values replaced by placeholders."""
+    reconfigure = [
+        cli, "reconfigure", "--tenantId", REDACTED,
+        "--sellerId", REDACTED, "--clientId", REDACTED,
+    ]
+    if creds.cert_path and creds.cert_password:
+        reconfigure += [
+            "--certificateFilePath", REDACTED,
+            "--certificatePassword", REDACTED,
+        ]
+    else:
+        reconfigure += ["--clientSecret", REDACTED]
+    return [
+        reconfigure,
+        [cli, "submission", "status", product_id],
+        [cli, "publish", str(msix), "-id", product_id],
+        [cli, "submission", "poll", product_id],
+        [cli, "submission", "status", product_id],
+    ]
+
+
+def publish(
+    artifact_dir: Path,
+    tag: str,
+    product_id: str,
+    cli: str,
+    env: Mapping[str, str],
+    poll_timeout_s: int,
+    dry_run: bool = False,
+) -> str:
+    """Gate a Store submission and poll it to PUBLISHED, or fail closed.
+
+    Local checks run first. No Store CLI call happens when a credential is
+    missing, the artifact is bad, a submission is still in flight, or dry_run
+    is set. Failed, canceled and unreadable statuses are never reported as
+    success. No retry is attempted because a retry can duplicate a submission.
+    """
+    creds = require_credentials(env)
+    msix = preflight(artifact_dir, tag, VERIFIER)
+
+    if dry_run:
+        print(f"DRY_RUN submission {product_id}: no Store CLI calls (credentials redacted)")
+        for cmd in _planned_commands(cli, creds, msix, product_id):
+            print(_redact(" ".join(cmd), creds))
+        return "DRY_RUN"
+
+    _run_cli(_reconfigure_command(cli, creds), "reconfigure")
+
+    status = parse_status(
+        _run_cli([cli, "submission", "status", product_id], "submission status")
+    )
+    if status != "PUBLISHED":
+        raise PublishError(f"submission {product_id} is {status}; refusing to publish")
+    print(f"submission {product_id}: pre-flight status {status}")
+
+    _run_cli([cli, "publish", str(msix), "-id", product_id], "publish")
+    _run_cli(
+        [cli, "submission", "poll", product_id],
+        "submission poll",
+        timeout=poll_timeout_s,
+    )
+
+    status = parse_status(
+        _run_cli([cli, "submission", "status", product_id], "submission status")
+    )
+    if status != "PUBLISHED":
+        raise PublishError(f"submission {product_id} is {status} after poll")
+    print(f"submission {product_id}: final status {status}")
+    return status
+
+
+def main(argv: list[str]) -> int:
+    """CLI entry point: local-only checks, then a guarded Store submission."""
+    parser = argparse.ArgumentParser(description="Publish the EbbTop MSIX to the Store")
+    parser.add_argument("--artifact-dir", required=True, type=Path)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--product-id", default=DEFAULT_PRODUCT_ID)
+    parser.add_argument("--cli", default=DEFAULT_CLI)
+    parser.add_argument("--poll-timeout-s", default=DEFAULT_POLL_TIMEOUT_S, type=int)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        status = publish(
+            args.artifact_dir,
+            args.tag,
+            args.product_id,
+            args.cli,
+            os.environ,
+            args.poll_timeout_s,
+            dry_run=args.dry_run,
+        )
+    except PublishError as e:
+        print(f"PUBLISH FAILED: {e}", file=sys.stderr)
+        return 1
+    print(status)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
