@@ -381,7 +381,7 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: EbbTop-Store-msix-${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          name: EbbTop-Store-msix-${{ github.ref_type == 'tag' && github.ref_name || github.run_number }}
           path: msix
           if-no-files-found: error
       - uses: microsoft/microsoft-store-apppublisher@v1.1
@@ -395,10 +395,13 @@ jobs:
           "AZURE_AD_APPLICATION_CERT_PATH=$(Join-Path $env:RUNNER_TEMP 'ebbtop-store-cert.pfx')" >> $env:GITHUB_ENV
       - name: Publish to Store
         shell: pwsh
+        env:
+          STORE_PUBLISH_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          STORE_PUBLISH_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          $tag = '${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}'
+          $tag = $env:STORE_PUBLISH_TAG
           $extra = @()
-          if ('${{ inputs.dry_run }}' -eq 'true') { $extra += '--dry-run' }
+          if ($env:STORE_PUBLISH_DRY_RUN -eq 'true') { $extra += '--dry-run' }
           python deploy/windows/msix/store_publish.py `
             --artifact-dir msix --tag $tag --product-id 9PJJXH1SBQ23 `
             --cli msstore --poll-timeout-s 1200 @extra
