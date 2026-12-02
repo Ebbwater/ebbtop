@@ -19,6 +19,37 @@ ebbtop-agent.service, NRestarts=0, and an authenticated ebbtop-agent --probe.
 ```
 For agent-readable steps see [agents.md](agents.md).
 
+## Install EbbTop
+
+EbbTop is published by Ebbwater LLC. The product page is
+**https://www.ebbwater.net/ebbtop/**, and it carries the same platform table as
+this section.
+
+The desktop app runs on Windows and macOS. The agent runs on the Linux and macOS
+hosts you want to watch. Install the agent on each host first, then the app.
+
+| Surface | Platform and architecture | Install route | Check it worked |
+|---|---|---|---|
+| Desktop app | Windows 10 (1809 or later) and Windows 11, x64 | Microsoft Store, product ID [`9PJJXH1SBQ23`](https://apps.microsoft.com/detail/9PJJXH1SBQ23), or the `EbbTop-Windows-x64.zip` release asset for an offline install | `Get-AppxPackage -Name Ebbwater.EbbTop` lists the package, and its `SignatureKind` reads `Store` |
+| Desktop app | macOS, Apple Silicon (arm64) | `EbbTop.app.zip` release asset: unzip it, then move `EbbTop.app` to Applications | the app launches and reads `LIVE` once a host connects |
+| Agent | Linux, x86-64, glibc 2.39 or newer, systemd user session | the `ebbtop-install.sh` command below | `systemctl --user is-active ebbtop-agent.service` reads `active`, and `ss -tlnp` shows port 45976 |
+| Agent | macOS, Apple Silicon (arm64) | the same `ebbtop-install.sh` command | `ebbtop-agent --version` prints a version |
+
+The agent install, and the whole of it:
+
+```sh
+curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --yes
+```
+
+Drop `--yes` to be prompted. On an existing host add `--update`, pin a release
+with `--version v0.3.3`, or install with no network at all with
+`--archive ebbtop-agent-linux-x86_64.tar.gz`.
+
+**Not supported:** there is no Linux build of the EbbTop desktop app, no Intel
+Mac build, no native Windows on ARM64 build, no Linux agent for ARM hosts, and
+no 32-bit Windows build. On a Linux machine you install the agent only, and you
+open the desktop app on Windows or macOS to watch it.
+
 ## Start Here
 
 1. **Install the agent** on each Linux host (x86-64, glibc 2.39 or newer, systemd user session):
