@@ -165,6 +165,7 @@ fn l10n_english_default_unchanged() {
     set.cfg.sources.push(store::Source {
         name: "lab".into(),
         url: "ws://h:1/ws".into(),
+        ..Default::default()
     });
     set.cfg.active = 0;
     set.settings_open = true;
@@ -920,6 +921,7 @@ fn dash_in(locale: Locale) -> App {
     app.cfg.sources = vec![store::Source {
         name: "k-server".into(),
         url: "ws://h:45976/ws".into(),
+        ..Default::default()
     }];
     app.cfg.active = 0;
     // A realistic 64-hex credential: the summary scrubber replaces every

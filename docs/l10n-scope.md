@@ -28,7 +28,7 @@ missing locale is a compile error rather than a silent English fallback.
 | Status bar: connection state word, host / no-source label, age and its tooltip (lag, sample time, tick p95, reconnects), down-and-retry and attempt notes, the update prompt, Settings / Dense / source-picker labels | `status_bar()` |
 | Top panels: CPU, GPU, memory, network and disk titles, cores / load / uptime, meter labels (Used, Swap, Load, VRAM), interface and disk pickers, peak lines, "measuring", "waiting for data" | `cpu_box()`, `gpu_box()`, `mem_box()`, `net_box()`, `disk_box()` |
 | Workload roll-up and the workload chip: title, column headers, and the chip's painted close affordance | `workloads_box()`, `proc_box()` |
-| Process table and detail pane: filter, count, chip, sample time, column headers, Kill / Copy and the facts rows, children/thread blocks, empty states | `proc_box()`, `proc_detail_box()` |
+| Process table and detail pane: filter, count, chip, sample time, column headers, Kill / Copy and the facts rows, children/thread blocks, empty states, and the read-only explanation ("detail unavailable for a read-only paired token", the same reason on the disabled Kill action) | `proc_box()`, `proc_detail_box()`, `kill_gate()` |
 | Updater dialogs (updater builds only): available / downloading / ready / failed, their bodies, Download update / Later / Restart / Check again, and the status-bar prompt | `update_dialog()`, `settings_updates()`, `status_bar()` |
 | GUI-facing support and log actions: "Open logs" failures and the support-summary copy note | `store::open_logs()`, `support_summary_action()`, `open_logs_note()` |
 | Bundled font license notice: heading, both faces with their upstream copyright, and the exact checked-in OFL text | `font_notice()` |

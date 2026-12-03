@@ -80,6 +80,26 @@ fn has_gpu(st: &State) -> bool {
         .is_some_and(|g| !g.is_empty())
 }
 
+/// Why the detail pane's Kill action is unavailable for one row, or `Ok(())`
+/// when it is offered. Read-only wins over the row-level reasons: it applies
+/// to every process on the host, and a read-only session never puts `kill:`
+/// on the wire at all, so the control is disabled with that reason instead of
+/// collecting a refusal the user would read as a failure.
+fn kill_gate(user: &str, start_time_ms: u64, read_only: bool) -> Result<(), Key> {
+    if read_only {
+        return Err(Key::KillReadOnly);
+    }
+    if view::is_root_owned(user) {
+        return Err(Key::KillRootOwned);
+    }
+    // 0 = the agent did not report a start time (unpatched build): there is
+    // no PID-reuse guard, so there is no kill.
+    if start_time_ms == 0 {
+        return Err(Key::KillNoStartTimes);
+    }
+    Ok(())
+}
+
 /// Disk shown in the disk I/O graphs: the pinned name while it carries
 /// data, else the busiest disk by last read+write rate (name tiebreak).
 /// None while no disk has data.
@@ -196,6 +216,9 @@ struct Onboard {
     /// Source name the issued token was stored under (so a later rename can
     /// drop the stale entry).
     issued_name: Option<String>,
+    /// Scope the `/pair` reply declared for `issued`. Carried to the saved
+    /// source so a paired read-only host is never asked for detail or a kill.
+    issued_scope: client::Scope,
 }
 
 impl std::fmt::Debug for Onboard {
@@ -582,7 +605,15 @@ impl App {
         if let Some(t) = self.task.take() {
             t.abort();
         }
-        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = State::default();
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        *st = State::default();
+        // Seed the session's scope from the stored one: the pane explains a
+        // read-only source on the very first frame, before any reply.
+        st.scope_read_only = self
+            .cfg
+            .active_source()
+            .is_some_and(|s| s.scope.is_read_only());
+        drop(st);
         self.kill_tx = None;
         if self.cfg.active_source().is_some() {
             self.ensure_rt();
@@ -594,6 +625,14 @@ impl App {
             return;
         };
         let mut cc = ClientConfig::new(url, self.token.clone());
+        // A paired read-only credential is known before the first tick: the
+        // session sends no detail request and no kill, and the pane explains
+        // why instead of looking like a dead selector.
+        cc.scope = self
+            .cfg
+            .active_source()
+            .map(|s| s.scope)
+            .unwrap_or_default();
         // Same atomic the GUI mirrors `selected` into; a reconnect reuses it.
         cc.detail_pid = self.detail_pid.clone();
         let shared = self.shared.clone();
@@ -935,6 +974,19 @@ impl App {
 
     fn queue_kill(&mut self, kc: &KillConfirm, signal: KillSignal) {
         let loc = self.loc();
+        // A read-only session never puts `kill:` on the wire (the client
+        // session refuses to send it), so say why instead of queueing a
+        // request whose refusal the user would read as a failure.
+        let read_only = self
+            .shared
+            .lock()
+            .map(|st| st.scope_read_only)
+            .unwrap_or(false);
+        if read_only {
+            self.kill_note = Some(l10n::text(loc, Key::KillReadOnly).to_string());
+            self.kill_confirm = None;
+            return;
+        }
         // A new attempt supersedes any previous reply (success or refusal).
         if let Ok(mut st) = self.shared.lock() {
             st.clear_kill();
@@ -1750,6 +1802,11 @@ impl App {
                     .and_then(|pp| pp.rows.iter().find(|r| r.pid == pid));
                 let detail = st.proc_detail.as_ref().filter(|d| d.process.pid == pid);
                 let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
+                // A read-only credential is never asked for per-process detail
+                // (the agent would refuse every request), so the pane states
+                // that instead of rendering an empty inspector that reads as a
+                // broken selection, and the Kill action is disabled.
+                let read_only = st.scope_read_only;
                 // Identity prefers the detail reply, falls back to the list row
                 // (which knows the /etc/passwd name too) so the header and the
                 // Kill action render while the first reply is still in flight.
@@ -1800,28 +1857,24 @@ impl App {
                     }
                     // Kill, on demand only: enabled for a non-root row that
                     // carries a start time. Clicking opens the confirm dialog;
-                    // the signal always goes via the dialog.
+                    // the signal always goes via the dialog. A read-only
+                    // credential never reaches the kill path, so the control is
+                    // disabled and its hover text says why.
                     if let Some(r) = row.as_ref() {
-                        let root = view::is_root_owned(&r.user);
-                        // 0 = agent did not report a start time (unpatched): no
-                        // PID-reuse guard, so no kill.
-                        let no_start = r.start_time_ms == 0;
+                        let gate = kill_gate(&r.user, r.start_time_ms, read_only);
                         let host = self
                             .cfg
                             .active_source()
                             .map(|s| s.name.clone())
                             .unwrap_or_else(|| l10n::text(loc, Key::ThisHost).to_string());
-                        let hint = if root {
-                            l10n::text(loc, Key::KillRootOwned).to_string()
-                        } else if no_start {
-                            l10n::text(loc, Key::KillNoStartTimes).to_string()
-                        } else {
-                            l10n::fmt(loc, Key::KillHintOnHost, &[&host])
+                        let hint = match gate {
+                            Err(k) => l10n::text(loc, k).to_string(),
+                            Ok(()) => l10n::fmt(loc, Key::KillHintOnHost, &[&host]),
                         };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(
-                                    !root && !no_start,
+                                    gate.is_ok(),
                                     egui::Button::new(l10n::text(loc, Key::BtnKill)),
                                 )
                                 .on_hover_text(l10n::fmt(
@@ -2028,6 +2081,13 @@ impl App {
                                 );
                             });
                         }
+                    }
+                    None if read_only => {
+                        ui.label(
+                            RichText::new(l10n::text(loc, Key::DetailReadOnly))
+                                .monospace()
+                                .color(w::DIM),
+                        );
                     }
                     None if st.proc_detail.is_none() => {
                         ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
@@ -2524,15 +2584,37 @@ impl App {
     /// The stored URL is the normalized form (bare hosts gain `ws://`,
     /// port 45976 and `/ws`).
     fn add_source(&mut self, name: &str, url: &str) -> Result<(), String> {
+        self.add_source_with_scope(name, url, client::Scope::Full)
+    }
+
+    /// [`Self::add_source`] for a source whose credential already has a known
+    /// scope (a `/pair` exchange issues read-only tokens).
+    fn add_source_with_scope(
+        &mut self,
+        name: &str,
+        url: &str,
+        scope: client::Scope,
+    ) -> Result<(), String> {
         let normalized = self.validate_source(name, url)?;
         self.cfg.sources.push(store::Source {
             name: name.trim().to_string(),
             url: normalized,
+            scope,
         });
         if self.cfg.sources.len() == 1 {
             self.cfg.active = 0;
         }
         Ok(())
+    }
+
+    /// Scope of the credential the wizard will store. The paired scope applies
+    /// only while the issued token is the one that will be saved; a token the
+    /// user typed replaces it and is the operator's manual (full-scope) token.
+    fn onboard_scope(&self) -> client::Scope {
+        match self.onboard.as_ref() {
+            Some(ob) if client::clean_token(&ob.token).is_empty() => ob.issued_scope,
+            _ => client::Scope::Full,
+        }
     }
 
     /// Current wizard triple: (trimmed name, normalized URL or "", effective
@@ -2700,14 +2782,13 @@ impl App {
             }
             return;
         }
-        if let Err(e) = self.add_source(
-            &name,
-            &self
-                .onboard
-                .as_ref()
-                .map(|ob| ob.url.clone())
-                .unwrap_or_default(),
-        ) {
+        let url = self
+            .onboard
+            .as_ref()
+            .map(|ob| ob.url.clone())
+            .unwrap_or_default();
+        let scope = self.onboard_scope();
+        if let Err(e) = self.add_source_with_scope(&name, &url, scope) {
             if let Some(ob) = self.onboard.as_mut() {
                 ob.msg = Some(e);
             }
@@ -2801,6 +2882,7 @@ impl App {
             ob.token.clear();
             ob.issued = Some(out.token);
             ob.issued_name = Some(name.clone());
+            ob.issued_scope = client::Scope::from_wire(&out.scope);
             // A different host cannot inherit an earlier green Test.
             ob.tested = None;
             ob.probe_for = None;
@@ -2852,6 +2934,7 @@ impl App {
         self.cfg.sources.push(store::Source {
             name: name.clone(),
             url: normalized,
+            scope: client::Scope::from_wire(&out.scope),
         });
         if first {
             self.cfg.active = 0;
@@ -3840,10 +3923,22 @@ impl App {
             return;
         }
         match self.cfg.sources.get_mut(self.cfg.active) {
-            Some(s) => s.url = url,
+            Some(s) => {
+                s.url = url;
+                // A token typed here is the operator's manual token: it is
+                // full scope again. A read-only token pasted by mistake is
+                // caught by the first refusal, which downgrades the session.
+                if !self.token_edit.trim().is_empty() {
+                    s.scope = client::Scope::Full;
+                }
+            }
             None => {
                 let name = store::name_from_url(&url);
-                self.cfg.sources.push(store::Source { name, url });
+                self.cfg.sources.push(store::Source {
+                    name,
+                    url,
+                    scope: client::Scope::Full,
+                });
                 self.cfg.active = self.cfg.sources.len() - 1;
             }
         }
@@ -5563,10 +5658,12 @@ mod tests {
                 store::Source {
                     name: "k-server".into(),
                     url: "ws://10.0.0.1:1/ws".into(),
+                    ..Default::default()
                 },
                 store::Source {
                     name: "lab".into(),
                     url: "ws://10.0.0.2:1/ws".into(),
+                    ..Default::default()
                 },
             ],
             active: 1,
@@ -6121,6 +6218,7 @@ mod tests {
             sources: vec![store::Source {
                 name: "solo".into(),
                 url: "ws://s/ws".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -6148,6 +6246,7 @@ mod tests {
             sources: vec![store::Source {
                 name: "solo".into(),
                 url: "ws://s/ws".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -6328,6 +6427,80 @@ mod tests {
             t.iter().any(|x| x.contains("no detail")),
             "stale state missing: {t:?}"
         );
+    }
+
+    /// A read-only paired credential is never asked for detail, so the pane
+    /// says so instead of looking like a dead selection, and the Kill action
+    /// is disabled with the read-only reason (never the row-level ones).
+    #[test]
+    fn read_only_session_explains_the_detail_pane() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        {
+            let shared = app.shared();
+            let mut st = shared.lock().unwrap();
+            // The session never requested it: exactly what a read-only
+            // client's state looks like.
+            st.proc_detail = None;
+            st.scope_read_only = true;
+        }
+        app.selected = Some(4242);
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            t.iter()
+                .any(|x| x == "detail unavailable for a read-only paired token"),
+            "read-only reason missing: {t:?}"
+        );
+        assert!(
+            !t.iter().any(|x| x == "waiting for data"),
+            "a read-only session must not read as a pending reply: {t:?}"
+        );
+        assert!(
+            !t.iter().any(|x| x == "no detail"),
+            "a read-only session must not read as a dead pid: {t:?}"
+        );
+        // The control stays in place (layout does not jump) but is disabled.
+        assert!(t.iter().any(|x| x == "Kill"), "kill button missing: {t:?}");
+    }
+
+    #[test]
+    fn kill_gate_names_read_only_first() {
+        // Read-only applies to every row, so it is the reason shown even for
+        // a row that also fails a row-level rule.
+        assert_eq!(kill_gate("root", 0, true), Err(Key::KillReadOnly));
+        assert_eq!(kill_gate("kyler", 1, true), Err(Key::KillReadOnly));
+        assert_eq!(kill_gate("root", 1, false), Err(Key::KillRootOwned));
+        assert_eq!(kill_gate("kyler", 0, false), Err(Key::KillNoStartTimes));
+        assert_eq!(kill_gate("kyler", 1, false), Ok(()));
+    }
+
+    /// The safety net behind the disabled button: a read-only session queues
+    /// nothing, whatever path opened the confirm dialog.
+    #[test]
+    fn queue_kill_sends_nothing_in_a_read_only_session() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.kill_tx = Some(tx);
+        app.shared().lock().unwrap().scope_read_only = true;
+        app.queue_kill(
+            &KillConfirm {
+                pid: 4242,
+                name: "hottest-proc".into(),
+                start_time_ms: 1,
+            },
+            KillSignal::Term,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a read-only session must not queue a kill job"
+        );
+        let note = app.kill_note.clone().unwrap_or_default();
+        assert!(
+            note.contains("read-only paired token"),
+            "unhelpful note: {note}"
+        );
+        assert!(app.kill_confirm.is_none(), "dialog must close");
     }
 
     #[test]
@@ -8030,6 +8203,7 @@ mod tests {
             sources: vec![store::Source {
                 name: "k-server".into(),
                 url: format!("ws://10.9.9.9:45976/ws?token={SENTINEL}"),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -8520,6 +8694,11 @@ mod tests {
         assert_eq!(app.cfg.sources.len(), 1);
         assert_eq!(app.cfg.sources[0].url, "ws://10.0.0.5:45976/ws");
         assert_eq!(
+            app.cfg.sources[0].scope,
+            client::Scope::ReadOnly,
+            "the wizard carries the /pair scope to the saved source"
+        );
+        assert_eq!(
             store::load_token_for("k-server").0.as_deref(),
             Some(token.as_str())
         );
@@ -8638,6 +8817,11 @@ mod tests {
             .find(|s| s.url == "ws://10.0.0.5:45976/ws");
         let added = added.expect("paired source present");
         assert_eq!(added.name, "k-server-2", "a taken name must not be reused");
+        assert_eq!(
+            added.scope,
+            client::Scope::ReadOnly,
+            "the /pair scope is stored with the source"
+        );
         assert_eq!(
             store::load_token_for("k-server-2").0.as_deref(),
             Some(token.as_str())
