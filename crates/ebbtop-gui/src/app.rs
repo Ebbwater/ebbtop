@@ -6420,9 +6420,6 @@ mod tests {
             std::fs::create_dir_all(&d).expect("temp dir");
             Self(d)
         }
-        fn dir(&self) -> &std::path::Path {
-            &self.0
-        }
         fn themes(&self) -> std::path::PathBuf {
             self.0.join("themes")
         }
