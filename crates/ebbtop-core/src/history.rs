@@ -197,6 +197,11 @@ pub struct State {
     /// Newest Phase 2 kill reply, for the status bar (None until one runs).
     pub kill: Option<KillResult>,
     pub kill_recv_ms: u64,
+    /// True when this session's credential is read-only (stored scope, or the
+    /// agent refused a request). The detail pane explains the gap and the
+    /// kill action is disabled; it clears only with a fresh `State` (a new
+    /// connection for a different source).
+    pub scope_read_only: bool,
     prev_metrics_t: Option<u64>,
     prev_procs_t: Option<u64>,
     prev_detail_t: Option<u64>,
@@ -230,6 +235,7 @@ impl Default for State {
             proc_detail_mem: Ring::new(HISTORY_LEN),
             kill: None,
             kill_recv_ms: 0,
+            scope_read_only: false,
             prev_metrics_t: None,
             prev_procs_t: None,
             prev_detail_t: None,
@@ -306,6 +312,7 @@ impl State {
                 self.kill = Some(r);
                 self.kill_recv_ms = recv_ms;
             }
+            Event::ReadOnlySession => self.scope_read_only = true,
         }
     }
 

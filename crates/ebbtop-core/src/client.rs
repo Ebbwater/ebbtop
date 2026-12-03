@@ -10,7 +10,7 @@
 //! reply, and the reconnect re-establishes frame alignment.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -35,18 +35,81 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 }
 
 use crate::wire::{
-    self, DiskInfo, Frame, KillJob, KillResult, Metrics, ProcessMetricsResponse, Processes,
+    self, DetailReply, DiskInfo, Frame, KillJob, KillResult, Metrics, ProcessMetricsResponse,
+    Processes,
 };
+use serde::{Deserialize, Serialize};
 
 /// `detail_pid` value meaning "no pid selected". PIDs are below 2^22 on
 /// Linux, so u32::MAX can never be a real pid.
 pub const NO_DETAIL_PID: u32 = u32::MAX;
+
+/// Wire value of a read-only credential scope, as the `/pair` reply spells it
+/// (`"scope":"read_only"`).
+pub const SCOPE_READ_ONLY: &str = "read_only";
+
+/// The refusal reason a read-only token gets for `kill:`, per-process detail
+/// and journal entries. Must equal the agent's `kill::ERR_READ_ONLY_SCOPE`;
+/// an agent test pins the two strings together.
+pub const ERR_READ_ONLY_SCOPE: &str = "read-only token scope";
+
+/// What a stored credential may do with the agent.
+///
+/// Persisted beside the source (never in the credential store), because it is
+/// not a secret and the client needs it *before* it opens a connection: a
+/// paired read-only token must not ask for per-process detail or `kill:` at
+/// all, which is what stops the one-refusal-per-second loop at its source.
+///
+/// The default is [`Scope::Full`] so a config written before scopes existed —
+/// every manual-token source — keeps exactly the behaviour it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// The operator's manual token: the whole protocol.
+    #[default]
+    Full,
+    /// A token issued by `/pair`: metrics, processes and disks only.
+    ReadOnly,
+}
+
+impl Scope {
+    /// Resolve the `/pair` reply value. An empty or unknown value (an older
+    /// agent that issues tokens without the field) resolves to `Full`, the
+    /// pre-scope behaviour; a live refusal still downgrades the session.
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim() {
+            SCOPE_READ_ONLY => Scope::ReadOnly,
+            _ => Scope::Full,
+        }
+    }
+
+    /// Canonical wire/config spelling: `full` or `read_only`.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Scope::Full => "full",
+            Scope::ReadOnly => SCOPE_READ_ONLY,
+        }
+    }
+
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Scope::ReadOnly)
+    }
+}
 
 #[derive(Clone)]
 pub struct ClientConfig {
     /// e.g. `ws://agent-host:45976/ws`
     pub url: String,
     pub token: Option<String>,
+    /// What the stored credential is allowed to do. A read-only session never
+    /// sends `get_process_metrics:<pid>` and never sends `kill:`, so a paired
+    /// client makes no request the agent has to refuse.
+    pub scope: Scope,
+    /// Set by the session loop the first time the agent refuses a request as
+    /// read-only (an old config, or a token whose scope was never stored).
+    /// Shared, so the GUI can explain the empty detail pane; the session
+    /// reads it every tick, so the loop stops asking after one refusal.
+    pub session_read_only: Arc<AtomicBool>,
     /// Poll period. 1000 ms is the design target.
     pub tick: Duration,
     /// Request disks every N ticks.
@@ -79,6 +142,8 @@ impl ClientConfig {
         Self {
             url: url.into(),
             token,
+            scope: Scope::Full,
+            session_read_only: Arc::new(AtomicBool::new(false)),
             tick: Duration::from_millis(1000),
             disks_every: 5,
             reply_timeout: Duration::from_millis(3000),
@@ -95,6 +160,19 @@ impl ClientConfig {
     pub fn detail_selected(&self) -> Option<u32> {
         let v = self.detail_pid.load(Ordering::Relaxed);
         (v != NO_DETAIL_PID).then_some(v)
+    }
+
+    /// True when this connection must not ask for per-process detail or send
+    /// `kill:`: the stored scope says read-only, or the agent refused one on
+    /// this session already.
+    pub fn read_only(&self) -> bool {
+        self.scope.is_read_only() || self.session_read_only.load(Ordering::Relaxed)
+    }
+
+    /// Mark this session read-only after a refusal. Returns true the first
+    /// time only, so the caller emits one event per session.
+    pub fn mark_read_only(&self) -> bool {
+        !self.session_read_only.swap(true, Ordering::Relaxed)
     }
 }
 
@@ -130,6 +208,10 @@ pub enum Event {
         r: KillResult,
         recv_ms: u64,
     },
+    /// This session's credential turned out to be read-only (the agent
+    /// refused a request, or the stored scope said so). Emitted once per
+    /// session; the detail pane explains it and the kill action is disabled.
+    ReadOnlySession,
 }
 
 pub fn now_ms() -> u64 {
@@ -538,6 +620,12 @@ async fn session<F: FnMut(Event)>(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut n: u32 = 0;
     let mut kill_rx = kill_rx;
+    // A stored read-only scope is announced up front so the UI can explain the
+    // detail pane before the first tick, and a scope discovered from a refusal
+    // later is announced in the same way.
+    if cfg.read_only() {
+        emit(Event::ReadOnlySession);
+    }
     loop {
         // Between ticks (never mid-reply): serve one queued kill first if
         // one arrived, else wait for the next tick. A job that arrives
@@ -558,12 +646,35 @@ async fn session<F: FnMut(Event)>(
             }
         }
         if let Some(job) = job {
+            // A read-only credential must not put `kill:` on the wire at all:
+            // the answer is known here, so the round trip (and the agent's
+            // refusal line) is skipped and the UI still gets a result.
+            if cfg.read_only() {
+                emit(Event::KillResult {
+                    r: KillResult {
+                        ok: false,
+                        pid: job.pid,
+                        signal: job.signal.as_str().to_string(),
+                        error: Some(ERR_READ_ONLY_SCOPE.to_string()),
+                    },
+                    recv_ms: now_ms(),
+                });
+                continue;
+            }
             let res = kill_roundtrip(&mut ws, &job, cfg.reply_timeout).await;
             match res {
-                Ok(r) => emit(Event::KillResult {
-                    r,
-                    recv_ms: now_ms(),
-                }),
+                Ok(r) => {
+                    // A token whose scope the config never learned: the refusal
+                    // is the discovery, so stop asking for the rest of the
+                    // session instead of repeating it.
+                    if r.error.as_deref() == Some(ERR_READ_ONLY_SCOPE) && cfg.mark_read_only() {
+                        emit(Event::ReadOnlySession);
+                    }
+                    emit(Event::KillResult {
+                        r,
+                        recv_ms: now_ms(),
+                    })
+                }
                 Err(e) => {
                     // Defined error path: report the failure, then drop the
                     // connection so frame alignment is rebuilt on reconnect.
@@ -611,24 +722,33 @@ async fn session<F: FnMut(Event)>(
         });
 
         // Per-process detail: only while a pid is selected, on the same 1 s
-        // tick (no second loop). The pid is read here, after processes, so a
-        // selection change is picked up within one tick. A pid that died
-        // decodes to None and is skipped, not treated as a disconnect.
-        if let Some(pid) = cfg.detail_selected() {
+        // tick (no second loop), and never on a read-only credential — the
+        // agent would refuse every one, which is a journal line and a wasted
+        // round trip per second. A pid that died decodes to NotFound and is
+        // skipped, not treated as a disconnect. The first refusal marks the
+        // session read-only, so a config written before scopes were stored
+        // asks exactly once.
+        if !cfg.read_only()
+            && let Some(pid) = cfg.detail_selected()
+        {
             let req = wire::encode_process_metrics_request(pid);
-            if let Some(d) = request(
+            match request(
                 &mut ws,
                 &req,
                 "get_process_metrics",
                 cfg.reply_timeout,
-                wire::decode_process_detail,
+                wire::decode_detail_reply,
             )
             .await?
             {
-                emit(Event::ProcessDetail {
-                    d,
+                DetailReply::Detail(d) => emit(Event::ProcessDetail {
+                    d: *d,
                     recv_ms: now_ms(),
-                });
+                }),
+                DetailReply::Refused(err) if err == ERR_READ_ONLY_SCOPE && cfg.mark_read_only() => {
+                    emit(Event::ReadOnlySession);
+                }
+                _ => {}
             }
         }
 
@@ -695,6 +815,7 @@ async fn request<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::KillSignal;
 
     #[test]
     fn token_is_query_encoded() {
@@ -787,6 +908,250 @@ mod tests {
         assert_eq!(
             error_text(&e),
             "get_metrics: IO error: Connection refused (os error 111)"
+        );
+    }
+
+    // ---- Scope-aware session: a read-only credential asks for nothing ------
+
+    #[derive(Default)]
+    struct AgentSaw {
+        metrics: u32,
+        detail: Vec<String>,
+        kill: Vec<String>,
+    }
+
+    /// A fake agent on loopback. `refuse_detail` makes it answer every detail
+    /// request with the read-only refusal (the shape the real agent sends).
+    async fn fake_agent(
+        refuse_detail: bool,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<AgentSaw>>,
+    ) {
+        use prost::Message as _;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let saw = std::sync::Arc::new(std::sync::Mutex::new(AgentSaw::default()));
+        let seen = saw.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+            while let Some(Ok(msg)) = ws.next().await {
+                let Some(req) = msg.to_text().ok().map(str::to_string) else {
+                    continue;
+                };
+                let reply = if req == "get_metrics" {
+                    seen.lock().unwrap().metrics += 1;
+                    Some(Message::text(
+                        r#"{"sampled_at_ms":1700000000000,"cpu_total":1.0,"cpu_per_core":[1.0],
+                           "mem_total":8,"mem_used":4,"swap_total":0,"swap_used":0,"hostname":"h"}"#,
+                    ))
+                } else if req == "get_processes" {
+                    let p = Processes {
+                        process_count: 0,
+                        rows: Vec::new(),
+                        sampled_at_ms: 1700000000000,
+                    };
+                    let mut buf = Vec::new();
+                    p.encode(&mut buf).expect("encode");
+                    Some(Message::binary(buf))
+                } else if req.starts_with("get_process_metrics:") {
+                    seen.lock().unwrap().detail.push(req.clone());
+                    Some(if refuse_detail {
+                        Message::text(r#"{"error":"read-only token scope","request":"detail"}"#)
+                    } else {
+                        Message::text(r#"{"error":"Process 4242 not found","request":"detail"}"#)
+                    })
+                } else if req.starts_with("kill:") {
+                    seen.lock().unwrap().kill.push(req.clone());
+                    Some(Message::text(
+                        r#"{"ok":false,"pid":4242,"signal":"TERM","error":"read-only token scope"}"#,
+                    ))
+                } else if req == "get_disks" {
+                    Some(Message::text("[]"))
+                } else {
+                    None
+                };
+                if let Some(r) = reply {
+                    let _ = futures_util::SinkExt::send(&mut ws, r).await;
+                }
+            }
+        });
+        (addr, saw)
+    }
+
+    struct Seen {
+        events: Vec<String>,
+    }
+
+    fn record(seen: &mut Seen, ev: &Event) {
+        seen.events.push(match ev {
+            Event::Metrics { .. } => "metrics".into(),
+            Event::Processes { .. } => "processes".into(),
+            Event::ProcessDetail { .. } => "detail".into(),
+            Event::KillResult { r, .. } => {
+                format!("kill:{}", r.error.as_deref().unwrap_or("ok"))
+            }
+            Event::ReadOnlySession => "readonly".into(),
+            Event::Disconnected { .. } => "down".into(),
+            Event::Connecting { .. } => "connecting".into(),
+            Event::Connected => "connected".into(),
+            Event::Disks { .. } => "disks".into(),
+        });
+    }
+
+    async fn wait_for(pred: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if pred() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("condition never became true");
+    }
+
+    #[tokio::test]
+    async fn a_stored_read_only_scope_never_asks_for_detail_or_kill() {
+        use tokio::sync::mpsc::unbounded_channel;
+        let (addr, saw) = fake_agent(true).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.scope = Scope::ReadOnly;
+        cfg.tick = Duration::from_millis(25);
+        cfg.reply_timeout = Duration::from_millis(500);
+        cfg.detail_pid.store(4242, Ordering::Relaxed);
+        let ro = cfg.session_read_only.clone();
+        let (ktx, krx) = unbounded_channel();
+        ktx.send(KillJob {
+            pid: 4242,
+            start_time_ms: 1,
+            signal: KillSignal::Term,
+        })
+        .unwrap();
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen { events: Vec::new() }));
+        let sink = seen.clone();
+        let task = tokio::spawn(run_with_kill(cfg, Some(krx), move |ev| {
+            let mut s = sink.lock().unwrap();
+            record(&mut s, &ev);
+        }));
+
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 4).await;
+        task.abort();
+
+        let agent = saw.lock().unwrap();
+        assert_eq!(
+            agent.detail.len(),
+            0,
+            "a read-only scope must not ask for detail: {:?}",
+            agent.detail
+        );
+        assert!(
+            agent.kill.is_empty(),
+            "a read-only scope must not send kill: {:?}",
+            agent.kill
+        );
+        let events = &seen.lock().unwrap().events;
+        assert_eq!(
+            events.iter().filter(|e| *e == "readonly").count(),
+            1,
+            "a stored scope is announced once, before the first tick: {events:?}"
+        );
+        assert!(
+            !ro.load(Ordering::Relaxed),
+            "nothing was refused, so no session downgrade was needed"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| *e == format!("kill:{}", ERR_READ_ONLY_SCOPE)),
+            "the queued kill still gets an answer: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_detail_marks_the_session_read_only_after_one_request() {
+        use tokio::sync::mpsc::unbounded_channel;
+        let (addr, saw) = fake_agent(true).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        // An old config: paired before scopes were stored, so it believes it
+        // has the full protocol.
+        cfg.tick = Duration::from_millis(25);
+        cfg.reply_timeout = Duration::from_millis(500);
+        cfg.detail_pid.store(4242, Ordering::Relaxed);
+        let ro = cfg.session_read_only.clone();
+        let (_ktx, krx) = unbounded_channel::<KillJob>();
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen { events: Vec::new() }));
+        let sink = seen.clone();
+        let task = tokio::spawn(run_with_kill(cfg, Some(krx), move |ev| {
+            let mut s = sink.lock().unwrap();
+            record(&mut s, &ev);
+        }));
+
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 6).await;
+        task.abort();
+
+        assert_eq!(
+            saw.lock().unwrap().detail.len(),
+            1,
+            "one refusal is the discovery; the loop then stops"
+        );
+        assert!(ro.load(Ordering::Relaxed));
+        let events = &seen.lock().unwrap().events;
+        assert_eq!(
+            events.iter().filter(|e| *e == "readonly").count(),
+            1,
+            "one event per session: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e == "detail"),
+            "a refusal must not render as detail: {events:?}"
+        );
+    }
+
+    #[test]
+    fn scope_wire_values_round_trip() {
+        assert_eq!(Scope::from_wire("read_only"), Scope::ReadOnly);
+        assert_eq!(Scope::from_wire(""), Scope::Full);
+        assert_eq!(Scope::from_wire("something-new"), Scope::Full);
+        assert_eq!(Scope::ReadOnly.as_wire(), SCOPE_READ_ONLY);
+        assert_eq!(Scope::Full.as_wire(), "full");
+        // A config without the field keeps full scope (existing sources).
+        assert_eq!(
+            serde_json::from_str::<Scope>("\"full\"").unwrap(),
+            Scope::Full
+        );
+        assert_eq!(
+            serde_json::to_string(&Scope::ReadOnly).unwrap(),
+            "\"read_only\""
+        );
+    }
+
+    #[test]
+    fn detail_refusal_is_told_apart_from_a_dead_pid() {
+        let refused = crate::wire::decode_detail_reply(crate::wire::Frame::Text(
+            r#"{"error":"read-only token scope","request":"detail"}"#,
+        ))
+        .unwrap();
+        assert!(
+            matches!(refused, crate::wire::DetailReply::Refused(e) if e == ERR_READ_ONLY_SCOPE)
+        );
+        let dead = crate::wire::decode_detail_reply(crate::wire::Frame::Text(
+            r#"{"error":"Process 9 not found","request":"detail","pid":9}"#,
+        ))
+        .unwrap();
+        assert!(matches!(dead, crate::wire::DetailReply::NotFound));
+        // The legacy decoder keeps its "no detail" contract for both.
+        assert!(
+            crate::wire::decode_process_detail(crate::wire::Frame::Text(
+                r#"{"error":"read-only token scope","request":"detail"}"#
+            ))
+            .unwrap()
+            .is_none()
         );
     }
 
