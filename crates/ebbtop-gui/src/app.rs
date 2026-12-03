@@ -2884,16 +2884,23 @@ impl App {
     }
 
     /// The Connection tab's credential gate, derived and never persisted
-    /// (issue 39 comment): satisfied when the active source already has a
-    /// stored credential, or when some source has had a green `Test` this
-    /// session. A fresh install and an un-credentialed source therefore keep
-    /// the token field locked, while an existing working install unlocks it on
-    /// launch with no Test needed.
+    /// (issue 39 + its comment). Satisfied when
+    ///
+    /// * the active source already resolves a credential — `TokenSource` is not
+    ///   `Missing` (`Env`/`Keyring` hold a value; `Error` means the store is
+    ///   broken, and the field is that user's only way to re-enter one), **or**
+    /// * some source has had a green `Test` this session (recorded per URL, so
+    ///   a later failure elsewhere cannot close it again).
+    ///
+    /// With **no source at all** the gate is closed unconditionally: that is the
+    /// fresh-install state the issue is about, and adding a host is the Sources
+    /// tab's job. An existing working install therefore unlocks on launch with
+    /// no Test, which is the upgrade-safety half of the rule.
     fn connection_token_gate(&self) -> bool {
-        if self.token_src != TokenSource::Missing {
-            return true;
+        if self.cfg.active_source().is_none() {
+            return false;
         }
-        !self.source_test_ok.is_empty()
+        self.token_src != TokenSource::Missing || !self.source_test_ok.is_empty()
     }
 
     /// Wizard connection test: validates the fields, then probes once.
@@ -3891,6 +3898,17 @@ impl App {
                 if let Some(label) = agent_label {
                     ui.label(RichText::new(label).small().monospace().color(w::dim()))
                         .on_hover_text(l10n::text(loc, Key::LabelAgentVersion));
+                }
+                // A green Test this session is a per-source fact, so the row
+                // that passed says so — the same record the Connection gate
+                // reads, and proof the gate is measurable per source (the
+                // shared source_msg could not show this).
+                if self.is_probe_green(&url) {
+                    ui.label(
+                        RichText::new(l10n::text(loc, Key::TestPassed))
+                            .small()
+                            .color(w::OK),
+                    );
                 }
                 if ui
                     .button(l10n::text(loc, Key::BtnTest))
@@ -6896,10 +6914,13 @@ mod tests {
     fn existing_install_unlocks_the_gate_without_a_test() {
         let (creds, dir) = isolated_state("gate-existing");
         store::save_token_for("k-server", &seed_token()).expect("store a credential");
-        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        let mut app = App::with(
+            two_source_cfg(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
         app.onboard = None;
-        // token_src is what App::new reads from the store at launch.
-        app.token_src = TokenSource::Keyring;
         assert!(
             app.source_test_ok.is_empty(),
             "no Test has run this session"
@@ -6964,6 +6985,9 @@ mod tests {
             app.connection_token_gate(),
             "a green Test must satisfy the gate"
         );
+        // The row that passed says so, and the row that failed does not.
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(j.contains("tested"), "no per-source green mark:\n{j}");
 
         // A failed Test on source 1 must not erase source 0's green record
         // (the shared source_msg/source_failure could not express this).
@@ -7158,7 +7182,7 @@ mod tests {
         store::save_token_for("lab", &seed_token()).expect("seed a credential");
         let mut app = App::with(
             two_source_cfg(),
-            Some("t".into()),
+            Some(seed_token()),
             TokenSource::Keyring,
             None,
         );
@@ -7261,6 +7285,44 @@ mod tests {
             .by_name("New source token")
             .expect("the add row's token field is not in the tree at 480x420");
         assert_eq!(tok.role_name(), "PasswordInput");
+    }
+
+    /// A credential-store **error** keeps the field usable: the store holds
+    /// nothing, so re-entering a token is that user's only recovery path. An
+    /// env token counts as a credential the client will read. With zero sources
+    /// nothing opens the gate, whatever the store says.
+    #[test]
+    fn a_store_error_keeps_the_field_usable_and_no_source_never_opens_it() {
+        let (_creds, dir) = isolated_state("gate-src");
+        let mut app = App::with(
+            two_source_cfg(),
+            None,
+            TokenSource::Error("denied".into()),
+            None,
+        );
+        app.onboard = None;
+        assert!(
+            app.connection_token_gate(),
+            "a broken store must leave the field usable to re-enter a token"
+        );
+
+        let mut env = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        env.onboard = None;
+        assert!(
+            env.connection_token_gate(),
+            "an env token is a credential the client reads"
+        );
+
+        // Zero sources never opens the field, even with a green Test record:
+        // the Sources pane is the only way to add the first host.
+        let mut none = App::with(Config::default(), None, TokenSource::Keyring, None);
+        none.onboard = None;
+        none.source_test_ok.insert("ws://h/ws".into());
+        assert!(
+            !none.connection_token_gate(),
+            "zero sources must never open the field"
+        );
+        clear_isolated_state(&dir);
     }
 
     #[test]
