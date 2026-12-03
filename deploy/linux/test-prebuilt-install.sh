@@ -563,10 +563,15 @@ case_source_parity() {
   }
 
   FIXHOME="$WORK/home-parity-base"; rm -rf "$FIXHOME"; mkdir -p "$FIXHOME"
+  : > "$STATE/cargo.log"
   run_source "$base" "$FIXHOME" > "$base_out" 2>&1 || fail "$name" "base script failed: $(cat "$base_out")"
   local snap_base; snap_base="$(masked_snapshot "$FIXHOME")"
+  # The base script's own line, recorded before the candidate runs: the two are
+  # allowed to differ ONLY in the release feature set (see the assertion below).
+  local base_cargo; base_cargo="$(sort -u "$STATE/cargo.log")"
 
   FIXHOME="$WORK/home-parity-cand"; rm -rf "$FIXHOME"; mkdir -p "$FIXHOME"
+  : > "$STATE/cargo.log"
   run_source "$cand" "$FIXHOME" > "$cand_out" 2>&1 || fail "$name" "candidate script failed: $(cat "$cand_out")"
   local snap_cand; snap_cand="$(masked_snapshot "$FIXHOME")"
 
@@ -576,10 +581,19 @@ case_source_parity() {
           <(sed -E 's/[0-9a-f]{64}/<token>/g; s#repo-(base|cand)#<repo>#g; s#home-parity-(base|cand)#<home>#g' "$cand_out") \
     || fail "$name" "installer output differs from base"
   local cargo_args; cargo_args="$(sort -u "$STATE/cargo.log")"
-  [[ "$cargo_args" == "build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db" ]] \
-    || fail "$name" "cargo was not called with the base build line: $cargo_args"
-  [[ "$(wc -l < "$STATE/cargo.log")" == 2 ]] || fail "$name" "expected one cargo build per script, saw $(wc -l < "$STATE/cargo.log")"
-  note "both scripts called: cargo $cargo_args"
+  # The candidate is expected to name the podman db feature explicitly: the
+  # release build lines are `--no-default-features`, so leaving it out of the
+  # named set ships an agent that cannot read db.sql. Everything else in the
+  # line must still match the base script's exactly.
+  local want="build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db"
+  [[ "$cargo_args" == "$want" ]] \
+    || fail "$name" "candidate did not build with the shipped feature set: $cargo_args"
+  local base_want="build --release --locked -p ebbtop-agent --no-default-features --features gpu"
+  [[ "$base_cargo" == "$base_want" ]] \
+    || fail "$name" "base script did not build with its historical line: $base_cargo"
+  [[ "$(wc -l < "$STATE/cargo.log")" == 1 ]] || fail "$name" "expected one cargo build per script, saw $(wc -l < "$STATE/cargo.log")"
+  note "base called: cargo $base_cargo"
+  note "candidate called: cargo $cargo_args (the shipped feature set)"
   note "both scripts produced the same home layout (tokens masked) and the same output"
 
   # --rollback parity: same .bak handling and same output in both scripts.
