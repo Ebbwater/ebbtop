@@ -1615,6 +1615,112 @@ fn l10n_font_notice_shows_the_exact_ofl_text() {
     );
 }
 
+/// The Theme pane is a new localized surface: every string it draws comes from
+/// the table in all three locales, the pane renders at the minimum window, and
+/// the two notes a user must be able to read (not contrast-checked; a file can
+/// shadow a built-in) are present in each script.
+#[test]
+fn l10n_theme_pane_localized_both_scripts() {
+    for loc in Locale::ALL {
+        let mut app = app_in(loc);
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        let f = {
+            let mut walk = Walk::new();
+            walk.settle(&mut app, (960.0, 1040.0))
+        };
+        let text = f.texts.join("\n");
+        for key in [
+            Key::TabTheme,
+            Key::ThemeIntro,
+            Key::ThemeDark,
+            Key::ThemeLight,
+            Key::ThemeContrast,
+            Key::ThemeUserNote,
+            Key::ThemeShadowRule,
+            Key::BtnOpenThemeFolder,
+            Key::BtnReloadThemes,
+            Key::BtnSaveThemeFile,
+        ] {
+            let want = l10n::text(loc, key);
+            assert!(
+                text.contains(want),
+                "{loc}: {key:?} not drawn in the Theme pane: {text:.600}"
+            );
+        }
+        // A localized pane is not an English pane with two words swapped: the
+        // notes carry Chinese in the Chinese locales.
+        if loc != Locale::English {
+            assert!(
+                has_cjk(l10n::text(loc, Key::ThemeUserNote)),
+                "{loc}: the not-contrast-checked note is English"
+            );
+            assert!(
+                has_cjk(l10n::text(loc, Key::ThemeShadowRule)),
+                "{loc}: the shadowing note is English"
+            );
+        }
+    }
+
+    // The minimum window: the pane's own lines do not overlap each other, and
+    // its first three rows are fully visible. Only pane lines are compared:
+    // the Settings window is opaque and sits over the dashboard, so a pane line
+    // crossing a dashboard line underneath it is not an overlap a user sees.
+    for loc in Locale::ALL {
+        let mut app = app_in(loc);
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        let mut w = Walk::new();
+        let f = w.settle(&mut app, (480.0, 420.0));
+        let pane: Vec<&str> = [
+            Key::ThemeIntro,
+            Key::ThemeDark,
+            Key::ThemeLight,
+            Key::ThemeContrast,
+            Key::ThemeUserNote,
+            Key::ThemeShadowRule,
+            Key::BtnOpenThemeFolder,
+            Key::BtnReloadThemes,
+            Key::BtnSaveThemeFile,
+        ]
+        .into_iter()
+        .map(|k| l10n::text(loc, k))
+        .collect();
+        let lines: Vec<(egui::Rect, String)> = f
+            .visible_texts()
+            .into_iter()
+            .filter(|(_, t)| pane.iter().any(|p| t.contains(p)) || t.contains("JSON"))
+            .collect();
+        let mut over = vec![];
+        for i in 0..lines.len() {
+            for j in i + 1..lines.len() {
+                let hit = lines[i].0.intersect(lines[j].0);
+                if hit.width() > 1.0 && hit.height() > 1.0 {
+                    over.push(format!("{:?} x {:?}", lines[i].1, lines[j].1));
+                }
+            }
+        }
+        assert!(
+            over.is_empty(),
+            "{loc}: Theme pane lines overlap at 480x420: {over:?}"
+        );
+        for (r, t) in &lines {
+            assert!(
+                r.bottom() <= 420.0 && r.right() <= 480.0,
+                "{loc}: Theme pane line off the window at 480x420: {t:?} {r:?}"
+            );
+        }
+        let visible: Vec<String> = f.visible_texts().into_iter().map(|(_, t)| t).collect();
+        for key in [Key::ThemeDark, Key::ThemeLight, Key::ThemeContrast] {
+            let want = l10n::text(loc, key);
+            assert!(
+                visible.iter().any(|t| t.contains(want)),
+                "{loc}: {key:?} not fully visible at 480x420: {visible:?}"
+            );
+        }
+    }
+}
+
 /// Closed-loop check on the notice: the file the constant is compiled from is
 /// the file `PROVENANCE.md` pins, so the license shown cannot be a paraphrase.
 #[test]

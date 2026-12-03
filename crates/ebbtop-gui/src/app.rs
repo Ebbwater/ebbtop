@@ -3548,7 +3548,17 @@ impl App {
                 match self.settings_tab {
                     SettingsTab::Sources => self.settings_sources(ctx, ui),
                     SettingsTab::Display => self.settings_display(ui),
-                    SettingsTab::Theme => self.settings_theme(ui),
+                    // The Theme pane is the tallest tab (three schemes, user
+                    // files, folder path and two notes). In a 480x420 window it
+                    // ran past the bottom edge, so its body scrolls inside a
+                    // height capped to the window, minus the title and tab row.
+                    SettingsTab::Theme => {
+                        let max_h = (ui.ctx().content_rect().height() - 140.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-theme-scroll")
+                            .max_height(max_h)
+                            .show(ui, |ui| self.settings_theme(ui));
+                    }
                     SettingsTab::Connection => {
                         if self.settings_connection(ui) {
                             save = true;
