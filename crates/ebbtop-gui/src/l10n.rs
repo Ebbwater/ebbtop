@@ -286,6 +286,12 @@ strings! {
     HoverConnectOnce => ("connect once to {}", "连接一次 {}", "連線一次 {}"),
     AccessNewSourceName => ("New source name", "新来源名称", "新來源名稱"),
     AccessNewSourceUrl => ("New source URL", "新来源 URL", "新來源 URL"),
+    AccessNewSourceToken => ("New source token", "新来源令牌", "新來源權杖"),
+    HintAddToken => (
+        "paste the agent token now, or add and paste it later",
+        "可在此粘贴代理令牌，也可先添加之后再粘贴",
+        "可在此貼上代理程式權杖，也可先新增之後再貼上"
+    ),
     HintUrlShort => ("ws://host:port/ws", "ws://host:port/ws", "ws://host:port/ws"),
     BtnAdd => ("Add", "添加", "新增"),
     AddedSource => ("added {}", "已添加 {}", "已新增 {}"),
@@ -332,6 +338,11 @@ strings! {
         "no sources yet; add one under Sources",
         "还没有来源；请在“来源”中添加",
         "還沒有來源；請在「來源」中新增"
+    ),
+    TokenGateNoCredential => (
+        "the token field unlocks once a source has a stored credential: add the host and its token under Sources, or run Test on a saved source",
+        "来源存有凭据后才能填写令牌：请在“来源”中添加主机及其令牌，或对已保存的来源运行测试",
+        "來源存有認證後才能填寫權杖：請在「來源」中新增主機及其權杖，或對已儲存的來源執行測試"
     ),
     LabelAgentUrl => ("Agent URL", "代理 URL", "代理程式 URL"),
     LabelAgentVersion => ("Agent version", "代理版本", "代理程式版本"),
