@@ -120,7 +120,6 @@ fn workload_fact(cgroup: &str, st: &State, loc: Locale) -> Option<(String, Strin
     Some(workload_display(&key, st, loc))
 }
 
-
 /// The GPU box is omitted entirely on hosts without a usable GPU.
 fn has_gpu(st: &State) -> bool {
     st.metrics
@@ -5764,10 +5763,7 @@ mod tests {
             },
         );
         st.apply(
-            ebbtop_core::client::Event::ContainerLabels {
-                labels,
-                recv_ms: 0,
-            },
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
             0,
         );
         assert_eq!(
@@ -5803,10 +5799,7 @@ mod tests {
             },
         );
         st.apply(
-            ebbtop_core::client::Event::ContainerLabels {
-                labels,
-                recv_ms: 0,
-            },
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
             0,
         );
         let (label, hover) = workload_display("libpod-deadbeefdead", &st, en);
@@ -5838,10 +5831,7 @@ mod tests {
             },
         );
         st.apply(
-            ebbtop_core::client::Event::ContainerLabels {
-                labels,
-                recv_ms: 0,
-            },
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
             0,
         );
         // A host-only process gets no workload token: the pane already shows

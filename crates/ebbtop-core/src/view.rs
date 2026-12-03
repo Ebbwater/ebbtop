@@ -414,7 +414,11 @@ mod tests {
 
     #[test]
     fn created_date_renders_utc_civil_dates() {
-        assert_eq!(created_date(0), None, "0 means the agent did not report one");
+        assert_eq!(
+            created_date(0),
+            None,
+            "0 means the agent did not report one"
+        );
         assert_eq!(created_date(1_700_000_000).as_deref(), Some("2023-11-14"));
         assert_eq!(created_date(1_790_535_986).as_deref(), Some("2026-09-25"));
         // A leap day, and the second day of the epoch.

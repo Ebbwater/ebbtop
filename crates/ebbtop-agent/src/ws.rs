@@ -188,8 +188,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                 // detail, no argv, no environment.
                 //
                 // The collection is cached for 30 s and the cache stores a
-                // failure as an empty map, so a host without podman costs one
-                // stat and a broken podman cannot become an error loop.
+                // failure as an empty map, so a host without a container
+                // runtime costs one stat and a broken one cannot become an
+                // error loop. Source precedence lives in `containers::collect`.
                 let cached = {
                     let cache = state.cache_container_labels.lock().await;
                     cache
@@ -204,11 +205,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                     Some(v) => v,
                     None => {
                         let fresh = crate::containers::collect().await;
-                        state
-                            .cache_container_labels
-                            .lock()
-                            .await
-                            .set(fresh.clone());
+                        state.cache_container_labels.lock().await.set(fresh.clone());
                         fresh
                     }
                 };
