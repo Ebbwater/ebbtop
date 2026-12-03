@@ -119,7 +119,9 @@ A file is accepted whole or not at all:
 - a file with no usable name.
 
 A refused file is **not** loaded and does not reach the palette: the app stays
-on the theme it had, and the Theme pane shows one line naming the file and the
+on the theme it had (when the theme in use is the file that broke, Reload keeps
+its last good colours; at launch, with no earlier copy, a broken file falls
+back to the default `dark`), and the Theme pane shows one line naming the file and the
 problem (`mytheme.json: missing colour "accent"`). Fix the file and press
 **Reload**; no restart is needed.
 
