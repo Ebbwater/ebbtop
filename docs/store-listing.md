@@ -275,8 +275,11 @@ First Store release (0.3.2).
 Live CPU, memory, network and disk panels; GPU on Linux hosts
 Apple Silicon Mac hosts (macOS 13+) as well as Linux x86-64 hosts
 Sortable, filterable process table
+Sort by any column of the Workloads pane and the process table
 Per-process detail: command, working directory, children, threads, CPU and memory graphs
 Workload grouping by systemd unit and container on Linux hosts
+Three colour themes (dark, light, high contrast) plus your own theme files
+Settings opens with Ctrl+, or Cmd+,
 Multiple hosts in one window, switchable inline
 Pairing with a six-digit code (read-only token)
 Tokens kept in the Windows credential store
@@ -555,9 +558,9 @@ configuration is missing on Microsoft's side. To see a populated dashboard:
    run `~/Library/Application Support/ebbtop-agent/bin/ebbtop-agent --pair` on
    the Mac and enter the six-digit code.
 
-Without a host, the four screenshots on the listing show the populated
-dashboard, the process table, and both steps of the pairing wizard; they are
-rendered from the shipping build, not mocked up.
+Without a host, the screenshots on the listing show the populated dashboard, the
+process table, the pinned row, the zero-result scan and both steps of the
+pairing wizard; they are rendered from the shipping build, not mocked up.
 
 The app makes no outbound connection except to the hosts the customer configures.
 The Store build has no update check and no in-app updater, because the Store
@@ -573,10 +576,11 @@ refused that action.
 
 ## Store listing keywords / search terms
 
+Partner Center caps keywords at 7 entries, 40 characters each and 21 words in
+total. This set is 7 entries, 10 words, longest entry 18 characters:
+
 ```
-system monitor, process monitor, linux, macos, apple silicon, remote monitoring,
-btop, htop, task manager, server monitor, homelab, tailscale, process table,
-resource monitor
+linux, macos, apple silicon, system monitor, process monitor, btop, homelab
 ```
 
 ## Support and additional information
