@@ -21,7 +21,7 @@ missing locale is a compile error rather than a silent English fallback.
 | Surface | Where |
 | --- | --- |
 | Onboarding wizard: introduction, manual-entry hints, fields, Test / Save and connect / Use a pairing code / Skip, the Save gate, paired-credential and connected notes | `onboarding()`, `onboard_test()`, `onboard_save()`, `onboard_begin_pair()`, `onboard_paired()`, `validate_source()` |
-| Settings: title, every tab label, every label/button/hint/tooltip/status line on Sources, Display, Connection and Updates, and the font license notice | `settings()`, `settings_sources()`, `settings_display()`, `settings_connection()`, `settings_updates()`, `save_settings()`, `font_notice()` |
+| Settings: title, every tab label, every label/button/hint/tooltip/status line on Sources, Display, Connection and Updates, the Settings button's shortcut tooltip, and the font license notice | `settings()`, `settings_sources()`, `settings_display()`, `settings_connection()`, `settings_updates()`, `save_settings()`, `font_notice()` |
 | Discovery scanner: scan/cancel controls, the honest scope limit, the empty state, the per-agent row and "use this host" | `discovery::Discovery::draw()` |
 | Pairing prompt: title, address hint, code field and its accessible name, Pair / Cancel, the busy state, and every classified pairing refusal | `discovery::Pairing::draw()`, `l10n::pair_failure_keys` |
 | Kill confirmation and its outcome: dialog title, the whole consequence sentence, TERM / INT / Cancel, the queue note and the agent's success/refusal note | `kill_dialog()`, `queue_kill()`, `status_bar()` |
@@ -52,8 +52,9 @@ missing locale is a compile error rather than a silent English fallback.
 - the brand wordmark `EBBTOP`, the window title, product/CLI names and version
   strings;
 - units and identifiers: `CPU`, `GPU`, `PID`, `CPU%`, `MEM%`, `TERM`, `INT`,
-  `5m` / `60s`, `SIGTERM`, `ws://`, `UDP 45978`, `EBBTOP_AGENT_DISCOVERY`, and
-  every command the user is told to run.
+  `5m` / `60s`, `SIGTERM`, `ws://`, `UDP 45978`, `EBBTOP_AGENT_DISCOVERY`, the
+  key chords `Ctrl+,` / `⌘,` (they name the keys to press, so only the sentence
+  around them is localized), and every command the user is told to run.
 
 Localization happens at the draw layer only; `ebbtop-core` remains the source
 of canonical terms, and the only error keys are the `ProbeFailure` and

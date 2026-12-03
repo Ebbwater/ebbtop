@@ -473,7 +473,11 @@ while a text field has the keyboard). The selected process opens a detail pane
 whose Kill action is reachable with Tab and opened with Space. In the kill
 confirmation, Tab and Space choose the signal and run it. Every step of the
 first-run wizard (host name, address, token, pairing code) can be reached and
-activated from the keyboard.
+activated from the keyboard. Settings also opens with the standard keyboard
+chord (Ctrl+, on Windows and Linux, ⌘, on macOS) from anywhere in the window,
+with the same chord named in the Settings button's hover text; it does not type
+the comma into a field that has the keyboard, and pressing it again with
+Settings open leaves the window (and its unsaved edits) alone.
 
 Screen readers: buttons, text fields, check boxes, drop-downs, sliders and dialog
 titles are exposed with their names and roles through the Windows UI Automation

@@ -26,6 +26,20 @@ use crate::widgets as w;
 
 const STALE_MS: i64 = 2000;
 
+/// The Settings chord: `⌘,` on macOS, `Ctrl+,` everywhere else — one constant
+/// for both, because `Modifiers::COMMAND` is documented as exactly that split
+/// (the same modifier egui's own zoom chords use). Consumed with
+/// `consume_shortcut`, so the keystroke never also reaches a focused text field
+/// as a character.
+const OPEN_SETTINGS: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Comma);
+
+/// How the Settings chord is written on the platform the window runs on.
+/// Canonical, never translated: it names the keys the user has to press.
+fn settings_chord(ctx: &egui::Context) -> &'static str {
+    if ctx.os().is_mac() { "⌘," } else { "Ctrl+," }
+}
+
 /// Map sample-time gap intervals to slot ranges in the currently drawn
 /// window. A gap longer than the window has no points in view and is left out
 /// rather than drawn across the whole graph.
@@ -641,6 +655,19 @@ impl App {
             l10n::install_fonts(ui.ctx(), loc);
             self.fonts_locale = Some(loc);
         }
+        // The Settings chord (`⌘,` / `Ctrl+,`), consumed before any pane draws
+        // so the keystroke never reaches the focused text field as a
+        // character. A modified chord does not conflict with text editing
+        // (`conflicts_with_text_editing()` is false for it), so there is no
+        // focus guard: `egui_wants_keyboard_input()` is true for any focused
+        // widget, not only text fields, and gating on it would switch the
+        // shortcut off for keyboard-only users. Already-open is a no-op: the
+        // window holds unsaved edits (`url_edit`, `token_edit`, the add-source
+        // fields), and an accidental second press must not discard them. The
+        // key is consumed either way, so it cannot fall through to a field.
+        if ui.input_mut(|i| i.consume_shortcut(&OPEN_SETTINGS)) && !self.settings_open {
+            self.open_settings();
+        }
         // Release check bookkeeping: drain a finished check (logging the
         // outcome), re-check at the interval, and pop the dialog for a
         // version the user has not seen yet. The fetch runs on its own
@@ -1221,14 +1248,15 @@ impl App {
                 _ => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(l10n::text(loc, Key::BtnSettings)).clicked() {
-                    self.settings_open = true;
-                    self.url_edit = self
-                        .cfg
-                        .active_source()
-                        .map(|s| s.url.clone())
-                        .unwrap_or_default();
-                    self.settings_msg = None;
+                // The chord is discoverable rather than hidden: the button's
+                // hover text names it, in the platform's own spelling.
+                let chord = settings_chord(ui.ctx());
+                if ui
+                    .button(l10n::text(loc, Key::BtnSettings))
+                    .on_hover_text(l10n::fmt(loc, Key::HoverOpenSettings, &[chord]))
+                    .clicked()
+                {
+                    self.open_settings();
                 }
                 // Source picker, only when there is a choice to make.
                 // Sits with the other controls, left of Settings.
@@ -3236,6 +3264,19 @@ impl App {
         if !open {
             self.onboard = None;
         }
+    }
+
+    /// Open the Settings window on the active source's values. The one entry
+    /// point for the status-bar button and the `⌘,`/`Ctrl+,` chord, so both
+    /// leave the same state behind.
+    fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.url_edit = self
+            .cfg
+            .active_source()
+            .map(|s| s.url.clone())
+            .unwrap_or_default();
+        self.settings_msg = None;
     }
 
     fn settings(&mut self, ctx: &egui::Context) {

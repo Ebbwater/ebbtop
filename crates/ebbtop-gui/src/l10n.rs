@@ -488,6 +488,11 @@ strings! {
     BtnUpdate => ("Update", "更新", "更新"),
     UpdateCheckFailed => ("update check failed", "更新检查失败", "更新檢查失敗"),
     BtnSettings => ("Settings", "设置", "設定"),
+    HoverOpenSettings => (
+        "open Settings ({})",
+        "打开设置（{}）",
+        "開啟設定（{}）"
+    ),
     ComboSource => ("source", "来源", "來源"),
 
     // ---- Top panels: CPU / GPU / memory / network / disk -----------------

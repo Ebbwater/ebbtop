@@ -21,6 +21,9 @@ use egui::accesskit::{Action, NodeId, TreeUpdate};
 /// the same assertions against a Chinese frame.
 #[derive(Clone, Debug)]
 pub(super) struct NodeInfo {
+    /// AccessKit id, so a test can drive the same `Action::Focus` request a
+    /// screen reader issues instead of walking the whole tab order.
+    pub(super) id: NodeId,
     pub(super) role: egui::Role,
     pub(super) label: Option<String>,
     pub(super) value: Option<String>,
@@ -290,6 +293,7 @@ fn nodes_of(update: &TreeUpdate) -> Vec<NodeInfo> {
         .nodes
         .iter()
         .map(|(id, node)| NodeInfo {
+            id: *id,
             role: node.role(),
             label: node.label().map(str::to_string),
             value: node.value().map(str::to_string),
@@ -1085,6 +1089,137 @@ fn a11y_keyboard_zoom_works_and_persists() {
         eframe::App::persist_egui_memory(&app),
         "eframe must persist egui memory"
     );
+}
+
+/// Invariant (passes): Settings is reachable from the keyboard with the
+/// platform's own chord — `Ctrl+,` on Windows/Linux, `⌘,` on macOS, one
+/// `Modifiers::COMMAND` shortcut for both. The chord is consumed at the top of
+/// `draw()` through `consume_shortcut`, so it fires with the process filter
+/// holding the keyboard and never types the comma into the field, while a
+/// plain `,` with no modifier still types. A second press while Settings is
+/// open is a no-op: an accidental chord must not discard the window's unsaved
+/// edits.
+#[test]
+fn a11y_key_command_comma_opens_settings() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let chord = |pressed: bool| egui::Event::Key {
+        key: egui::Key::Comma,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    let tabs_painted = |f: &Frame| {
+        ["Sources", "Display", "Connection"]
+            .iter()
+            .all(|t| f.texts.iter().any(|s| s == t))
+    };
+
+    // Unfocused: nothing has focus yet, and one press opens Settings.
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    w.settle(&mut app, SCREEN);
+    assert!(!app.settings_open, "setup: the dashboard starts closed");
+    w.frame(&mut app, SCREEN, vec![chord(true)]);
+    assert!(app.settings_open, "Ctrl+, / ⌘, must open Settings");
+    // egui only knows the window's size after its first frame, so the contents
+    // paint on the frame after the chord (the spec allows same frame or next).
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert!(
+        tabs_painted(&f),
+        "the Settings tabs must paint by the frame after the chord opens"
+    );
+    w.frame(&mut app, SCREEN, vec![chord(false)]);
+    assert!(
+        app.settings_open,
+        "releasing the chord must not close Settings"
+    );
+
+    // Already open: a second press is a no-op, pressed with focus inside the
+    // window. Focus the Agent URL field the way a screen reader does (an
+    // AccessKit `Focus` action on its node) rather than walking the ~400 tab
+    // stops that the process table contributes. The unsaved edits are the
+    // proof — opening again would re-seed `url_edit` from the saved config.
+    app.url_edit = "ws://unsaved".into();
+    app.token_edit = "typed-token".into();
+    let f = w.settle(&mut app, SCREEN);
+    let agent_url = f
+        .nodes
+        .iter()
+        .find(|n| n.name() == Some("Agent URL"))
+        .expect("the Settings connection fields must be in the tree");
+    let target = agent_url.id;
+    w.frame(
+        &mut app,
+        SCREEN,
+        vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: Action::Focus,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        )],
+    );
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert_eq!(
+        f.focus().map(|n| n.id),
+        Some(target),
+        "setup: the Agent URL field must hold focus inside Settings"
+    );
+    w.frame(&mut app, SCREEN, vec![chord(true)]);
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert!(app.settings_open, "a second chord must not close Settings");
+    assert_eq!(
+        app.url_edit, "ws://unsaved",
+        "a second chord must not reset the unsaved URL edit"
+    );
+    assert_eq!(
+        app.token_edit, "typed-token",
+        "a second chord must not clear the unsaved token edit"
+    );
+    assert_eq!(
+        f.focus().map(|n| n.id),
+        Some(target),
+        "a second chord must not move focus out of the field"
+    );
+
+    // Back on the dashboard with the filter holding the keyboard: the chord
+    // still opens Settings, and the comma does not land in the filter.
+    app.settings_open = false;
+    w.settle(&mut app, SCREEN);
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::Slash)]);
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()),
+        Some("Filter processes"),
+        "setup: `/` must focus the process filter"
+    );
+    w.frame(&mut app, SCREEN, vec![chord(true)]);
+    assert!(
+        app.settings_open,
+        "the chord must open Settings while the filter has focus"
+    );
+    assert_eq!(
+        app.filter, "",
+        "the chord must not type a comma into the focused filter"
+    );
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert!(
+        tabs_painted(&f),
+        "the Settings tabs must paint with the filter focused"
+    );
+
+    // The chord consumes only the modified press: `,` alone still types.
+    app.settings_open = false;
+    w.settle(&mut app, SCREEN);
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::Slash)]);
+    w.frame(&mut app, SCREEN, vec![text(",")]);
+    assert_eq!(
+        app.filter, ",",
+        "`,` with no modifier must still type into the filter"
+    );
+    assert!(!app.settings_open, "a bare comma must not open Settings");
 }
 
 /// Invariant (passes): the pairing wizard is operable from the keyboard alone —
