@@ -4616,6 +4616,19 @@ pub fn style_with(ctx: &egui::Context, compact: bool) {
 /// style a context for a given palette without touching the thread's active
 /// theme.
 pub fn apply_style(ctx: &egui::Context, p: &crate::theme::Palette, compact: bool) {
+    // egui 0.37 keeps one `Style` for dark and one for light, and
+    // `set_visuals` writes only the slot for `ctx.theme()`. With the default
+    // `ThemePreference::System`, an OS dark/light switch at runtime changes
+    // `ctx.theme()`, so the other slot stays at egui's defaults and the window
+    // falls back to them mid-session. EbbTop owns its palette — the Theme
+    // setting is the single source of truth — so pin egui to the mode the
+    // palette belongs to BEFORE writing the visuals, and an OS switch has no
+    // effect (`an_os_theme_switch_at_runtime_keeps_the_palette`).
+    ctx.set_theme(if crate::theme::active_is_light() {
+        egui::ThemePreference::Light
+    } else {
+        egui::ThemePreference::Dark
+    });
     ctx.set_visuals(crate::theme::visuals(p, crate::theme::active_is_light()));
     ctx.global_style_mut(|s| {
         // Density is a spacing constant only — zero per-frame cost.
@@ -6618,6 +6631,67 @@ mod tests {
             "Reload must rebuild the egui Visuals from the edited active theme"
         );
         store::set_test_config(None);
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
+    /// An OS dark/light switch while the app is running must not repaint the
+    /// window in egui's default colours. egui keeps a `Style` per mode and
+    /// `set_visuals` writes only the slot for `ctx.theme()`, so on the default
+    /// `ThemePreference::System` the untouched slot stays at egui's defaults
+    /// and a runtime flip falls back to them until restart. `apply_style` pins
+    /// the preference to the palette's mode, so the slot in use is the styled
+    /// one in both directions.
+    #[test]
+    fn an_os_theme_switch_at_runtime_keeps_the_palette() {
+        // (palette, light base, the OS theme it starts on, the OS theme it
+        // flips to). Starting on the matching OS theme keeps the *first* read
+        // honest: it is the switch, not the initial style, that this asserts.
+        for (p, light_base, from, to) in [
+            (
+                crate::theme::DARK,
+                false,
+                egui::Theme::Dark,
+                egui::Theme::Light,
+            ),
+            (
+                crate::theme::LIGHT,
+                true,
+                egui::Theme::Light,
+                egui::Theme::Dark,
+            ),
+        ] {
+            crate::theme::set_active(p, light_base);
+            let ctx = egui::Context::default();
+            apply_style(&ctx, &p, false);
+            let frame = |system: egui::Theme| {
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(320.0, 200.0),
+                            )),
+                            system_theme: Some(system),
+                            ..Default::default()
+                        },
+                        |_ui| {},
+                    );
+                    out.textures_delta.clear();
+                }
+                ctx.global_style().visuals.panel_fill
+            };
+            assert_eq!(
+                frame(from),
+                p.bg,
+                "the palette must paint the window before any OS switch"
+            );
+            assert_eq!(
+                frame(to),
+                p.bg,
+                "an OS theme switch at runtime must not reset the window to \
+                 egui's default colours"
+            );
+        }
         crate::theme::set_active(crate::theme::DARK, false);
     }
 
