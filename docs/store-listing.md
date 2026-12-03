@@ -18,9 +18,10 @@ These are public distribution identities, not secrets.
 Status: published. Microsoft accepted `EbbTop-0.3.2-x64.msix` and the listing
 is live at <https://apps.microsoft.com/detail/9PJJXH1SBQ23> with package
 `0.3.2.0`; read that back from the Store's own product data before quoting it.
-The copy below is the pack for the 0.4.0 submission, so it is not what the
+The copy below is the pack for the 0.4.1 submission, so it is not what the
 Store serves today: read the live listing before reusing a block, because what
-Partner Center holds is what the Store serves. Publication record and readback
+Partner Center holds is what the Store serves. What's new describes the move
+from the Store's 0.3.2 to 0.4.1. Publication record and readback
 commands: [SIGNING.md](SIGNING.md), "Store publication for 0.3.2".
 
 ## Languages
@@ -135,19 +136,19 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.4.0 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 680 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 670 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
-主题、可排序的工作负载、设置快捷键，以及更安静的只读配对。
+主题、可排序且显示容器名称的工作负载、设置快捷键、在同一处添加主机与令牌，以及更安静的只读配对。
 
-- 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存到 config.json。你也可以在 config.json 旁边的 themes 文件夹中用 JSON 文件添加自己的主题；文件有问题时会以一行说明拒绝，应用退回内置深色主题，不会只应用一半。各内置主题的对比度数值见无障碍审核文档；用户主题不做对比度检查。
-- 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%、内存）即可按该列排序，再点一次反向排序。进程表的“工作负载”列也可以排序。新启动时保持原有顺序：内存占用最大的在前。
-- 修复：现在点击进程表的列标题即可排序。在此之前只有键盘能改变排序，鼠标点击列标题没有反应。
-- Ctrl+,（macOS 上为 Cmd+,）可打开设置。文本框获得焦点时同样有效，并且不会输入逗号；设置按钮的提示会显示该快捷键。
-- 只读配对更安静：代理对每种请求类型、每条连接只记录一次只读拒绝，而不再每秒记录一次。以只读配对码连接的客户端不再请求进程详情；详情面板会说明为空的原因，终止操作也以同样的原因被禁用。
-- 客户端无法识别的代理版本（dev、1.2.x）显示为未知，并且不再弹出升级提示；当前来源行会显示代理版本。
+- 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存。你也可以在 themes 文件夹中用 JSON 文件添加自己的主题；有问题的文件不会被应用，并以一行说明报告。用户主题不做对比度检查。
+- 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%，以及宽窗口中的内存）即可排序，再点一次反向排序；进程表的“工作负载”列也可排序，两张表都可以点击列标题排序。新启动时保持原有顺序：内存占用最大的在前。
+- 容器名称。rootless podman 容器在工作负载和进程表中显示容器名称，而不是 libpod-<id>，两处都按该名称排序。
+- Ctrl+,（macOS 上为 Cmd+,）可打开设置，文本框获得焦点时同样有效，不会输入逗号，按钮提示会显示该快捷键。
+- 在同一处添加主机和令牌：来源页的添加行同时接受两者。若凭据存储拒绝该令牌，应用会为本次会话保留它，或如实说明。
+- 只读配对更安静：进程详情与日志的拒绝每条连接只记录一次，不再每秒记录一次；只读客户端不请求详情，终止操作也以相同原因被禁用。
 
-更安静的只读日志属于代理端改动，请用 ebbtop-install.sh --update 升级已有的代理来获得。旧版代理仍可与 0.4.0 客户端配合使用，令牌不变。没有协议格式变更，也没有新增权限。
+较旧的 Linux 主机同样可用：代理可安装在 glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）上。用 ebbtop-install.sh --update 升级；旧版代理令牌不变，但容器名称需要 0.4.1 版的代理。
 ```
 
 ### zh-CN Previous releases
@@ -209,19 +210,19 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.4.0 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 708 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 699 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
-主題、可排序的工作負載、設定快速鍵，以及更安靜的唯讀配對。
+主題、可排序且顯示容器名稱的工作負載、設定快速鍵、在同一處新增主機與權杖，以及更安靜的唯讀配對。
 
-- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存到 config.json。你也可以在 config.json 旁的 themes 資料夾中以 JSON 檔新增自己的主題；檔案有問題時會以一行說明拒絕，應用程式退回內建深色主題，不會只套用一半。各內建主題的對比度數值見無障礙稽核報告；使用者主題不做對比度檢查。
-- 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%、記憶體）即可依該欄排序，再點一次反向排序。處理程序表的「工作負載」欄也可以排序。全新啟動時維持原有順序：記憶體用量最大的在前。
-- 修正：現在點選處理程序表的欄標題即可排序。在此之前只有鍵盤能改變排序，以滑鼠點選欄標題沒有反應。
-- Ctrl+,（macOS 為 Cmd+,）可開啟設定。文字欄位取得焦點時同樣有效，而且不會輸入逗號；設定按鈕的懸停提示會顯示該快速鍵。
-- 唯讀配對更安靜：代理程式對每種請求類型、每條連線只記錄一次唯讀拒絕，不再每秒記錄一次。以唯讀配對碼連線的用戶端不再要求處理程序詳細資料；詳細資料面板會說明為空的原因，終止動作也以相同原因停用。
-- 用戶端無法辨識的代理程式版本（dev、1.2.x）顯示為未知，且不再顯示升級提示；目前來源列會顯示代理程式版本。
+- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存。你也可以在 themes 資料夾中以 JSON 檔新增自己的主題；有問題的檔案不會被套用，並以一行說明回報。使用者主題不做對比度檢查。
+- 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%，以及寬視窗中的記憶體）即可排序，再點一次反向排序；處理程序表的「工作負載」欄也可排序，兩張表都可以點選欄標題排序。全新啟動時維持原有順序：記憶體用量最大的在前。
+- 容器名稱。rootless podman 容器在工作負載與處理程序表中顯示容器名稱，而不是 libpod-<id>，兩處都依該名稱排序。
+- Ctrl+,（macOS 為 Cmd+,）可開啟設定，文字欄位取得焦點時同樣有效，不會輸入逗號，按鈕的懸停提示會顯示該快速鍵。
+- 在同一處新增主機和權杖：來源頁的新增列同時接受兩者。若認證存放區拒絕該權杖，應用程式會為本次工作階段保留它，或如實說明。
+- 唯讀配對更安靜：處理程序詳細資料與記錄檔的拒絕每條連線只記錄一次，不再每秒記錄一次；唯讀用戶端不要求詳細資料，終止動作也以相同原因停用。
 
-更安靜的唯讀日誌屬於代理程式端變更，請用 ebbtop-install.sh --update 升級既有代理程式來獲得。舊版代理程式仍可與 0.4.0 用戶端搭配使用，權杖不變。沒有通訊協定格式變更，也沒有新增權限。
+較舊的 Linux 主機同樣可用：代理程式可安裝在 glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）上。用 ebbtop-install.sh --update 升級；舊版代理程式權杖不變，但容器名稱需要 0.4.1 版的代理程式。
 ```
 
 ### zh-TW Previous releases
@@ -239,23 +240,50 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ## What's new in this version
 
-Applies to the 0.4.0 submission. Partner Center's What's new field takes 1500
-characters; the block below is 1,496. The 0.3.2 first-release summary is kept
-under "Previous releases" so a reviewer can see what the live Store build
-carries.
+Applies to the 0.4.1 submission (the Store still serves 0.3.2). Partner
+Center's What's new field takes 1500 characters; the block below is 1496. The
+0.3.2 first-release summary is kept under "Previous releases" so a
+reviewer can see what the live Store build carries.
 
 ```
-Themes, sortable workloads, a Settings shortcut and quieter read-only pairing.
+Themes, sortable workloads with container names, a Settings shortcut, a host and its token in one place, and quieter read-only pairing.
 
-- Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved in config.json. You can add your own as JSON files in the themes folder beside config.json; a broken file is reported in one line and the app falls back to the built-in dark theme. Built-in contrast numbers are in the audit; user themes are not checked.
-- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, Mem) to sort by it and again to reverse; the process table's Workload column sorts too. A fresh launch keeps the old order, biggest memory first.
-- Fix: clicking a process table header now sorts it; before, only the keyboard could.
-- Ctrl+, on Windows and Linux, Cmd+, on macOS, opens Settings. It works while a text field has focus, types no comma, and the button's hover text names it.
-- Read-only pairing is quieter: an agent journals one refusal per request kind per connection, not one a second. A read-only paired client never asks for process detail, its pane says why it is empty, and Kill is disabled with that reason.
-- An agent version the client cannot read (dev, 1.2.x) shows as unknown and no longer raises the upgrade notice; the active Sources row shows it.
+- Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved. Add your own as JSON files in the themes folder; a broken file is never applied and is reported in one line. User themes are not contrast-checked.
+- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, and Mem in a wide window) to sort, and again to reverse; the process table's Workload column sorts too, and header clicks sort both. A fresh launch keeps the old order, biggest memory first.
+- Container names. A rootless podman container shows its name, not libpod-<id>, in Workloads and the process table, and both sort by it.
+- Ctrl+, (Cmd+, on macOS) opens Settings, works while a text field has focus, types no comma, and the hover text names it.
+- A host and its token in one place: the Sources add row takes both. If the credential store refuses the token, the app keeps it for the session or says so.
+- Read-only pairing is quieter: process detail and journal refusals are logged once per connection, not once a second; a read-only client asks for no detail, and Kill is disabled for that reason.
 
-The quieter journal is agent-side; ebbtop-install.sh --update upgrades a host's agent. Older agents keep working with 0.4.0 clients and the same tokens. No wire or privilege change.
+Older Linux hosts work too: the agent installs on glibc 2.31+ (Debian 11+, Ubuntu 20.04+). Upgrade with ebbtop-install.sh --update; an older agent keeps its tokens but needs 0.4.1 for container names.
 ```
+
+## How these lengths were measured
+
+Partner Center counts characters, not bytes, and a count recorded here that
+disagrees with the field limit is a false claim even when the text fits. Every
+number above was produced by decoding the shipped block and calling `len()` on
+it, so CJK text counts per character:
+
+```sh
+python3 - <<'PY'
+import re
+t = open('docs/store-listing.md', encoding='utf-8').read()
+for head in ('### zh-CN What\'s new', '### zh-TW What\'s new',
+             "## What's new in this version"):
+    i = t.index(head)
+    s = t.index('```\n', i) + 4
+    print(head, len(t[s:t.index('\n```', s)]))
+kw = re.search(r'```\n(linux, macos.*?)\n```', t, re.S).group(1)
+e = [k.strip() for k in kw.split(',')]
+print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
+      max(map(len, e)), 'longest', max(e, key=len))
+PY
+```
+
+Measured: en-US 1496, zh-CN 670, zh-TW 699 characters against the 1500 limit,
+and the keyword set 7 entries, 10 words and a 15-character longest entry
+(`process monitor`) against caps of 7, 21 and 40.
 
 ## Previous releases (kept for the record)
 
@@ -278,6 +306,7 @@ Sortable, filterable process table
 Sort by any column of the Workloads pane and the process table
 Per-process detail: command, working directory, children, threads, CPU and memory graphs
 Workload grouping by systemd unit and container on Linux hosts
+Container names for rootless podman workloads, in Workloads and the process table
 Three colour themes (dark, light, high contrast) plus your own theme files
 Settings opens with Ctrl+, or Cmd+,
 Multiple hosts in one window, switchable inline
@@ -577,7 +606,8 @@ refused that action.
 ## Store listing keywords / search terms
 
 Partner Center caps keywords at 7 entries, 40 characters each and 21 words in
-total. This set is 7 entries, 10 words, longest entry 18 characters:
+total. This set is 7 entries, 10 words, longest entry 15 characters
+(`process monitor`):
 
 ```
 linux, macos, apple silicon, system monitor, process monitor, btop, homelab

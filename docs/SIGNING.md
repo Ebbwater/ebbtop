@@ -201,17 +201,17 @@ curl -s 'https://displaycatalog.mp.microsoft.com/v7.0/products/9PJJXH1SBQ23?mark
 That prints `Ebbwater.EbbTop_0.3.2.0_x64__46f4w9xy8kqdr` while 0.3.2 is the
 live package, and a later submission moves it.
 
-`v0.4.0` is the newest GitHub release and is **not** in the Store: publishing it
-is a new Partner Center submission of its MSIX, and the Store keeps serving
-0.3.2 until that submission passes certification. The copy for that submission
-is [store-listing.md](store-listing.md).
+`v0.4.1` is the next Partner Center submission of the MSIX, and the Store keeps
+serving 0.3.2 until that submission passes certification. The copy for that
+submission is [store-listing.md](store-listing.md).
 
 ### Certification result for 0.4.0
 
 The `wack-gate` job ran on the release tag `v0.4.0`
 (`cdd18c5`) in hosted run `47126249445`, and the report it produced is the
-evidence for the next submission (published as the `EbbTop-WACK-report-v0.4.0`
-artifact and as a release asset):
+0.4.0 package's certification evidence (published as the `EbbTop-WACK-report-v0.4.0`
+artifact and as a release asset). It is not the evidence for the 0.4.1
+submission, whose MSIX is built by its own tag run:
 
 - `OVERALL_RESULT="PASS"`, 24 tests, 23 PASS, 1 FAIL.
 - The single FAIL is again `Blocked executables` (`OPTIONAL="TRUE"`), with the
@@ -224,9 +224,15 @@ artifact and as a release asset):
   18,565,497 bytes, 88 parts, 86 block-map files, version `0.4.0.0`,
   languages `en-US,zh-CN,zh-TW`, unsigned. The release asset's own `.sha256`
   and `SHA256SUMS` carry the same digest, `verify-msix.py --expect-version
-  0.4.0.0` accepts the downloaded bytes, and the release API reports it as
-  `assets[].digest`. **That digest is the one to compare against the file
-  uploaded to Partner Center.**
+  `0.4.0.0` accepts the downloaded bytes, and the release API reports it as
+  `assets[].digest`. That digest identifies the `v0.4.0` package; it is not the
+  file for the 0.4.1 submission (see below).
+
+### Certification result for 0.4.1
+
+Not yet recorded: the `wack-gate` result for the `v0.4.1` tag run is written
+here after that tag is cut, with the package name, sha256, size and version read
+back from the run's artifacts.
 
 ## Build provenance
 

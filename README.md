@@ -423,10 +423,9 @@ reputation problem. The package is built and certified by the `store-package`
 and `wack-gate` jobs. **The listing is live**:
 [EbbTop in the Microsoft Store](https://apps.microsoft.com/detail/9PJJXH1SBQ23),
 free, in en-US, zh-CN and zh-TW. The Store still serves
-`EbbTop-0.3.2-x64.msix` (`0.3.2.0`): `v0.4.0` is the newest GitHub release and
-is not in the Store, because a Store build reaches users only once its MSIX is
-submitted in Partner Center. See
-[the Store listing pack](docs/store-listing.md) for the 0.4.0 submission copy
+`EbbTop-0.3.2-x64.msix` (`0.3.2.0`): the next submission is `v0.4.1`, which is
+not in the Store until its MSIX is submitted in Partner Center. See
+[the Store listing pack](docs/store-listing.md) for the 0.4.1 submission copy
 and [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
 
 Both Windows executables already carry the metadata a package needs
