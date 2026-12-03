@@ -420,7 +420,7 @@ mod tests {
             "0 means the agent did not report one"
         );
         assert_eq!(created_date(1_700_000_000).as_deref(), Some("2023-11-14"));
-        assert_eq!(created_date(1_790_535_986).as_deref(), Some("2026-09-25"));
+        assert_eq!(created_date(1_790_535_986).as_deref(), Some("2026-09-27"));
         // A leap day, and the second day of the epoch.
         assert_eq!(created_date(1_709_164_800).as_deref(), Some("2024-02-29"));
         assert_eq!(created_date(86_400).as_deref(), Some("1970-01-02"));
