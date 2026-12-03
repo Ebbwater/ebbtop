@@ -24,7 +24,7 @@
 #
 # What it does, in this order:
 #   1. preflight, one clear refusal line each, before any network access:
-#        Linux: x86_64, glibc >= 2.39, a systemd user manager
+#        Linux: x86_64, glibc >= 2.31, a systemd user manager
 #        macOS: Darwin arm64 (not a Rosetta shell), a logged-in launchd domain
 #   2. resolve the release: latest via the GitHub API, --version <tag> to pin,
 #      or --archive <path> for a local tarball with no network at all
@@ -74,7 +74,7 @@ PROG=ebbtop-install.sh
 
 REPO_SLUG='Ebbwater/ebbtop'
 API_BASE="https://api.github.com/repos/$REPO_SLUG/releases"
-MIN_GLIBC='2.39'
+MIN_GLIBC='2.31'
 DEFAULT_PORT=45976
 
 # Platform facts, filled in by detect_platform. This is the only place in the
@@ -482,7 +482,7 @@ preflight_linux() {
     refuse "this package needs glibc $MIN_GLIBC or newer: this host's C library is not glibc (musl or unknown)"
   fi
   if ! version_ge "$glib" "$MIN_GLIBC"; then
-    refuse "this package needs glibc $MIN_GLIBC or newer: this host has glibc $glib (Ubuntu 24.04+, Debian trixie+, Fedora 40+)"
+    refuse "this package needs glibc $MIN_GLIBC or newer: this host has glibc $glib (Debian 11+, Ubuntu 20.04+, Raspberry Pi OS bookworm, Fedora 32+). On an older host, run the agent from a source checkout instead: git clone https://github.com/Ebbwater/ebbtop && bash deploy/install-agent.sh"
   fi
   wz_ok "glibc $glib (package floor $MIN_GLIBC)"
 

@@ -32,7 +32,7 @@ hosts you want to watch. Install the agent on each host first, then the app.
 |---|---|---|---|
 | Desktop app | Windows 10 (1809 or later) and Windows 11, x64 | Microsoft Store, product ID [`9PJJXH1SBQ23`](https://apps.microsoft.com/detail/9PJJXH1SBQ23), or the `EbbTop-Windows-x64.zip` release asset for an offline install | `Get-AppxPackage -Name Ebbwater.EbbTop` lists the package, and its `SignatureKind` reads `Store` |
 | Desktop app | macOS, Apple Silicon (arm64) | `EbbTop.app.zip` release asset: unzip it, then move `EbbTop.app` to Applications | the app launches and reads `LIVE` once a host connects |
-| Agent | Linux, x86-64, glibc 2.39 or newer, systemd user session | the `ebbtop-install.sh` command below | `systemctl --user is-active ebbtop-agent.service` reads `active`, and `ss -tlnp` shows port 45976 |
+| Agent | Linux, x86-64, glibc 2.31 or newer (Debian 11+, Ubuntu 20.04+, Raspberry Pi OS bookworm), systemd user session | the `ebbtop-install.sh` command below | `systemctl --user is-active ebbtop-agent.service` reads `active`, and `ss -tlnp` shows port 45976 |
 | Agent | macOS, Apple Silicon (arm64) | the same `ebbtop-install.sh` command | `ebbtop-agent --version` prints a version |
 
 The agent install, and the whole of it:
@@ -52,7 +52,7 @@ open the desktop app on Windows or macOS to watch it.
 
 ## Start Here
 
-1. **Install the agent** on each Linux host (x86-64, glibc 2.39 or newer, systemd user session):
+1. **Install the agent** on each Linux host (x86-64, glibc 2.31 or newer, systemd user session):
    ```sh
    curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --yes
    ```
@@ -188,7 +188,7 @@ curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-in
 
 | Host | Package it installs | Service |
 |---|---|---|
-| Linux x86_64, glibc ≥ 2.39, systemd user manager | `ebbtop-agent-linux-x86_64.tar.gz` | systemd user unit |
+| Linux x86_64, glibc ≥ 2.31, systemd user manager | `ebbtop-agent-linux-x86_64.tar.gz` | systemd user unit |
 | macOS 13+, Apple Silicon | `ebbtop-agent-macos-arm64.tar.gz` | per-user LaunchAgent |
 
 Anything else — an Intel Mac, a Rosetta shell, Windows, aarch64 Linux — is refused with one line and no network access. The macOS side, including the fail-closed token and bind rules and what metrics are unavailable there, is documented in [docs/platform-macos.md](docs/platform-macos.md).
@@ -265,7 +265,7 @@ packaged unit: a systemd user manager inside a nested namespace has only
 directives make `exec` fail with `status=218/CAPABILITIES` before the agent
 starts.
 
-Before anything on this host changes it refuses: an unsupported OS or architecture, a glibc older than 2.39, no systemd user manager (Linux) or no logged-in launchd domain (macOS), an archive whose sha256 does not match the digest the release reports, an archive whose inner `SHA256SUMS` does not verify, or an archive carrying a member that is not one of the six packaged files. After that it hands the extracted directory to the packaged `install-agent.sh --prebuilt` and installs nothing itself, so the source-build and prebuilt paths cannot drift. `EBBTOP_ADDR` pre-answers the bind prompt with this host's tailnet/LAN IP; `EBBTOP_PORT` is ignored deliberately, because the packaged service definition fixes the port and the script reports the port it actually starts.
+Before anything on this host changes it refuses: an unsupported OS or architecture, a glibc older than 2.31, no systemd user manager (Linux) or no logged-in launchd domain (macOS), an archive whose sha256 does not match the digest the release reports, an archive whose inner `SHA256SUMS` does not verify, or an archive carrying a member that is not one of the six packaged files. After that it hands the extracted directory to the packaged `install-agent.sh --prebuilt` and installs nothing itself, so the source-build and prebuilt paths cannot drift. `EBBTOP_ADDR` pre-answers the bind prompt with this host's tailnet/LAN IP; `EBBTOP_PORT` is ignored deliberately, because the packaged service definition fixes the port and the script reports the port it actually starts.
 
 `ebbtop-install.sh` is attached to releases from v0.2.9 on. On an older release that URL is a 404, so install the archive from a checkout as before:
 
