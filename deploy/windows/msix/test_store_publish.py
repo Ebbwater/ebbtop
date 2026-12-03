@@ -695,6 +695,7 @@ class PublishTests(unittest.TestCase):
 
     def test_main_dry_run_returns_zero_without_cli_calls(self):
         fake = self.fake_cli({})
+        summary_path = self.dir / "summary.md"
         env_patch = mock.patch.dict(os.environ, self.env())
         env_patch.start()
         self.addCleanup(env_patch.stop)
@@ -702,11 +703,19 @@ class PublishTests(unittest.TestCase):
             "--artifact-dir", str(self.artifact()),
             "--tag", "v0.3.3",
             "--cli", fake,
+            "--summary-file", str(summary_path),
             "--dry-run",
         ])
         self.assertEqual(result, 0)
         self.assertEqual(self.cli_log(), "")
         self.assertIn("DRY_RUN", self.stdout())
+        # A dry run must never claim a submission: the summary says so and
+        # carries no status.
+        text = summary_path.read_text(encoding="utf-8")
+        self.assertIn("dry run", text)
+        self.assertIn("No Store call was made", text)
+        self.assertNotIn("Submission status:", text)
+        self.assertNotIn("ACCEPTED", text)
 
     def test_main_writes_the_summary_file(self):
         fake = self.fake_cli({
