@@ -6128,9 +6128,16 @@ mod tests {
             0,
         );
         // A host-only process gets no workload token: the pane already shows
-        // the hostname, so "(host)" there would be noise.
+        // the hostname, so "(host)" there would be noise. The host group is the
+        // empty key (`workload_key` maps `/`, an absent or an unrecognized
+        // cgroup to ""), while `/init.scope` is PID 1's own scope — a real
+        // group the pane and both tables draw as `init.scope`, so it names one.
         assert_eq!(workload_fact("", &st, en), None);
-        assert_eq!(workload_fact("/init.scope", &st, en), None);
+        assert_eq!(workload_fact("/", &st, en), None);
+        assert_eq!(
+            workload_fact("/init.scope", &st, en).map(|(l, _)| l),
+            Some("init.scope".to_string())
+        );
         assert_eq!(
             workload_fact(
                 "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef123456.scope/container",
