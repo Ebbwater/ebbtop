@@ -18,6 +18,13 @@ resolves to it, exactly like a missing `language` resolves to English). An id
 this build does not know resolves to `dark` too, and the raw value is kept as
 written rather than rewritten behind the user's back.
 
+The Theme setting is the **only** source of truth for the palette: the app does
+not follow the desktop's dark/light preference. egui keeps a style per mode and
+only the active one is written, so following the OS would have meant a mode
+switch mid-session painting egui's default colours; `apply_style` pins egui to
+the palette's own mode before writing the visuals
+(`app::tests::an_os_theme_switch_at_runtime_keeps_the_palette`).
+
 The three shipped schemes are contrast-gated per theme: `cargo test -p
 ebbtop-gui --locked wcag_` measures every foreground/background pair the app
 paints against that theme and requires AA (4.5:1 for text, 3:1 for the load
