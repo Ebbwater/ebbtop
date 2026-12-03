@@ -191,10 +191,15 @@ struct KillConfirm {
     start_time_ms: u64,
 }
 
+/// The width the Settings panes are designed for. They never demand more, and
+/// shrink below it when the window is smaller (see `settings`).
+const SETTINGS_WIDTH: f32 = 620.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Sources,
     Display,
+    Theme,
     Connection,
     /// Compiled out of Store builds: the MSIX is sealed and the Store owns
     /// updates, so there is no check state to show or button to press.
@@ -319,6 +324,14 @@ pub struct App {
     detail_pid: Arc<AtomicU32>,
     settings_open: bool,
     settings_tab: SettingsTab,
+    /// The themes the picker offers: built-ins plus whatever loaded from the
+    /// themes folder. Rebuilt by `reload_themes`, never per frame.
+    themes: Vec<crate::theme::Theme>,
+    /// Theme files that failed to load: (file name, problem). Rendered as one
+    /// line each in the Theme pane; the app stays on the default palette.
+    theme_errors: Vec<crate::theme::ThemeFileError>,
+    /// Transient Theme-pane note: what a reload or a write did.
+    theme_msg: Option<String>,
     url_edit: String,
     token_edit: String,
     settings_msg: Option<String>,
@@ -489,6 +502,9 @@ impl App {
             None
         };
         let mut app = Self::with(cfg, token, token_src, rt);
+        // User themes live beside config.json; a broken file is reported in the
+        // Theme pane and leaves the app on the default palette.
+        app.reload_themes(store::themes_dir());
         style_with(&ctx, app.cfg.compact);
         // Install the bundled CJK faces before the first frame, so a Chinese
         // locale never paints a single frame of tofu at launch.
@@ -527,6 +543,11 @@ impl App {
             cfg.update_skipped.clone(),
             client::now_ms(),
         );
+        // Seed the thread's palette from the stored id before the first
+        // frame: a known id wins, anything else is the default theme.
+        let themes = crate::theme::builtin_themes();
+        let idx = crate::theme::resolve(&themes, &cfg.theme);
+        crate::theme::set_active(themes[idx].palette, themes[idx].light_base);
         Self {
             url_edit: cfg
                 .active_source()
@@ -551,6 +572,9 @@ impl App {
             detail_pid: Arc::new(AtomicU32::new(client::NO_DETAIL_PID)),
             settings_open: false,
             settings_tab: SettingsTab::Connection,
+            themes,
+            theme_errors: Vec::new(),
+            theme_msg: None,
             token_edit: String::new(),
             settings_msg: None,
             source_name_edit: String::new(),
@@ -3485,27 +3509,47 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (SettingsTab::Sources, l10n::text(loc, Key::TabSources)),
-                        (SettingsTab::Display, l10n::text(loc, Key::TabDisplay)),
-                        (SettingsTab::Connection, l10n::text(loc, Key::TabConnection)),
-                        #[cfg(not(feature = "store"))]
-                        (SettingsTab::Updates, l10n::text(loc, Key::TabUpdates)),
-                    ] {
-                        if ui
-                            .selectable_label(self.settings_tab == tab, label)
-                            .clicked()
-                        {
-                            self.settings_tab = tab;
+                let screen_w = ui.ctx().content_rect().width();
+                let tabs: Vec<(SettingsTab, &str)> = vec![
+                    (SettingsTab::Sources, l10n::text(loc, Key::TabSources)),
+                    (SettingsTab::Display, l10n::text(loc, Key::TabDisplay)),
+                    (SettingsTab::Theme, l10n::text(loc, Key::TabTheme)),
+                    (SettingsTab::Connection, l10n::text(loc, Key::TabConnection)),
+                    #[cfg(not(feature = "store"))]
+                    (SettingsTab::Updates, l10n::text(loc, Key::TabUpdates)),
+                ];
+                let current = self.settings_tab;
+                let mut picked: Option<SettingsTab> = None;
+                let mut row = |ui: &mut Ui| {
+                    for (tab, label) in &tabs {
+                        if ui.selectable_label(current == *tab, *label).clicked() {
+                            picked = Some(*tab);
                         }
                     }
-                });
+                };
+                // Five tab labels do not fit one line in a 480x420 window at
+                // 200% zoom, so the row wraps when the window is small. Above
+                // that threshold the row is a single line, unchanged.
+                if screen_w >= 520.0 {
+                    ui.horizontal(&mut row);
+                } else {
+                    ui.horizontal_wrapped(&mut row);
+                }
+                if let Some(tab) = picked {
+                    self.settings_tab = tab;
+                }
                 ui.separator();
-                ui.set_max_width(620.0);
+                // The Settings content is capped at 620 pt, and narrower than
+                // that when the window itself is smaller (480x420, or 200%
+                // zoom on the same window): a pane that insisted on 620 hung off
+                // both edges of a small window, where its left column was not
+                // reachable at all.
+                let screen_w = ui.ctx().content_rect().width();
+                ui.set_max_width(SETTINGS_WIDTH.min(screen_w - 32.0).max(240.0));
                 match self.settings_tab {
                     SettingsTab::Sources => self.settings_sources(ctx, ui),
                     SettingsTab::Display => self.settings_display(ui),
+                    SettingsTab::Theme => self.settings_theme(ui),
                     SettingsTab::Connection => {
                         if self.settings_connection(ui) {
                             save = true;
@@ -3522,6 +3566,151 @@ impl App {
             }
         }
         self.settings_open = open;
+    }
+
+    /// Reload the theme list from `dir` (the `themes` folder beside
+    /// `config.json`) and make the configured theme active. A file that fails
+    /// to parse lands in `theme_errors` and the palette falls back to the
+    /// default: never a half-applied theme, never a crash.
+    fn reload_themes(&mut self, dir: Option<std::path::PathBuf>) {
+        let (themes, errors) = crate::theme::load_dir(dir.as_deref());
+        self.themes = themes;
+        self.theme_errors = errors;
+        let idx = crate::theme::resolve(&self.themes, &self.cfg.theme);
+        crate::theme::set_active(self.themes[idx].palette, self.themes[idx].light_base);
+    }
+
+    /// Make theme `i` the active one: repalette this thread, rebuild the egui
+    /// `Visuals` (so the next frame paints in it), persist the id. Only the id
+    /// is stored — a theme's colours never enter `config.json`.
+    fn apply_theme(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(t) = self.themes.get(i) else {
+            return;
+        };
+        self.cfg.theme = t.id.clone();
+        crate::theme::set_active_theme(t);
+        apply_style(ctx, &t.palette, self.cfg.compact);
+        let _ = store::save_config(&self.cfg);
+        ctx.request_repaint();
+    }
+
+    /// Theme pane: built-ins and user files, applied on pick; the folder the
+    /// files live in, a reload, and a worked example of the schema. User
+    /// themes are not contrast-checked, and the pane says so.
+    fn settings_theme(&mut self, ui: &mut Ui) {
+        let loc = self.loc();
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::text(loc, Key::ThemeIntro))
+                    .small()
+                    .color(w::DIM),
+            )
+            .wrap(),
+        );
+        let active = crate::theme::resolve(&self.themes, &self.cfg.theme);
+        let mut pick = None;
+        for (i, t) in self.themes.iter().enumerate() {
+            let label = match t.key_name() {
+                Some(k) => l10n::text(loc, k).to_string(),
+                None => t.literal_name().unwrap_or(&t.id).to_string(),
+            };
+            // A user file that shadows a built-in keeps the built-in's place in
+            // the list; the rule is stated below rather than in the row.
+            if ui.selectable_label(i == active, label).clicked() {
+                pick = Some(i);
+            }
+        }
+        if let Some(i) = pick {
+            self.apply_theme(ui.ctx(), i);
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        let dir = store::themes_dir();
+        // Wrapped row: at 480x420 the pane is 240 pt wide at 200% zoom, so the
+        // three controls have to be able to fall onto a second line.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(l10n::text(loc, Key::BtnOpenThemeFolder))
+                .on_hover_text(
+                    dir.as_deref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default(),
+                )
+                .clicked()
+            {
+                self.theme_msg = match dir.as_deref().map(store::open_folder) {
+                    Some(Ok(())) => None,
+                    Some(Err(e)) => {
+                        Some(l10n::fmt(loc, Key::ThemeFolderFailed, &[&e.to_string()]))
+                    }
+                    None => Some(l10n::fmt(
+                        loc,
+                        Key::ThemeFolderFailed,
+                        &[l10n::text(loc, Key::LogsNoDataDir)],
+                    )),
+                };
+            }
+            if ui.button(l10n::text(loc, Key::BtnReloadThemes)).clicked() {
+                self.reload_themes(dir.clone());
+                let n = self.themes.iter().filter(|t| t.user_file.is_some()).count();
+                self.theme_msg = Some(l10n::fmt(loc, Key::ThemeReloaded, &[&n.to_string()]));
+            }
+            if ui
+                .button(l10n::text(loc, Key::BtnSaveThemeFile))
+                .clicked()
+                && let (Some(d), Some(t)) = (dir.as_deref(), self.themes.get(active))
+            {
+                self.theme_msg = Some(match crate::theme::write_file(d, &t.id, &t.palette) {
+                    Ok(path) => l10n::fmt(loc, Key::ThemeSaved, &[&path.display().to_string()]),
+                    Err(e) => l10n::fmt(loc, Key::ThemeFolderFailed, &[&e.to_string()]),
+                });
+            }
+        });
+        if let Some(d) = &dir {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::fmt(loc, Key::ThemeFolderHint, &[&d.display().to_string()]))
+                        .small()
+                        .monospace()
+                        .color(w::DIM),
+                )
+                .wrap(),
+            );
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::text(loc, Key::ThemeUserNote))
+                    .small()
+                    .color(w::WARN),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::text(loc, Key::ThemeShadowRule))
+                    .small()
+                    .color(w::DIM),
+            )
+            .wrap(),
+        );
+        for e in &self.theme_errors {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::fmt(
+                        loc,
+                        Key::ThemeFileError,
+                        &[&e.file, e.problem.as_str()],
+                    ))
+                    .small()
+                    .color(w::BAD),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(m) = &self.theme_msg {
+            ui.add(egui::Label::new(RichText::new(m).small().color(w::DIM)).wrap());
+        }
     }
 
     fn settings_sources(&mut self, ctx: &egui::Context, ui: &mut Ui) {
@@ -4376,13 +4565,16 @@ pub fn style(ctx: &egui::Context) {
 }
 
 pub fn style_with(ctx: &egui::Context, compact: bool) {
-    ctx.set_visuals(egui::Visuals::dark());
+    apply_style(ctx, &crate::theme::active(), compact);
+}
+
+/// Apply one palette's `Visuals` plus the density spacing. Split from
+/// `style_with` so a theme change can repaint immediately and so tests can
+/// style a context for a given palette without touching the thread's active
+/// theme.
+pub fn apply_style(ctx: &egui::Context, p: &crate::theme::Palette, compact: bool) {
+    ctx.set_visuals(crate::theme::visuals(p, crate::theme::active_is_light()));
     ctx.global_style_mut(|s| {
-        s.visuals.panel_fill = w::BG;
-        s.visuals.window_fill = w::BOX;
-        s.visuals.selection.bg_fill = w::SELECTION;
-        s.visuals.extreme_bg_color = w::BG;
-        s.visuals.faint_bg_color = Color32::from_rgb(0x1b, 0x1f, 0x26);
         // Density is a spacing constant only — zero per-frame cost.
         s.spacing.item_spacing = if compact {
             egui::vec2(4.0, 2.0)
@@ -7345,6 +7537,29 @@ mod tests {
             app.pair_discovery.finished = true;
             app.pair_new = Some(Pairing::for_address("k-server", "ws://10.0.0.164:45976/ws"));
             shot(&dir, "ebbtop-960x1040-settings-pair.png", app);
+        }
+
+        // ---- Themes (issue #40): one dashboard frame per shipped scheme ---
+        // The palette is set before `shot` builds the harness, and `style()` in
+        // the closure reads the active one, so each PNG is the real scheme.
+        for b in crate::theme::BUILTIN {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            fake_state(&app, client::now_ms());
+            // `App::with` seeds the palette from config (dark); switch to the
+            // scheme this shot is for.
+            crate::theme::set_active(b.palette, b.id == "light");
+            shot(&dir, &format!("ebbtop-960x1040-theme-{}.png", b.id), app);
+        }
+        // The Theme pane itself, back on the default palette.
+        {
+            crate::theme::set_active(crate::theme::DARK, false);
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            fake_state(&app, client::now_ms());
+            app.settings_open = true;
+            app.settings_tab = SettingsTab::Theme;
+            shot(&dir, "ebbtop-960x1040-settings-theme.png", app);
         }
     }
 
