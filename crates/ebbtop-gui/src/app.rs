@@ -3663,7 +3663,30 @@ impl App {
     /// to parse lands in `theme_errors` and the palette falls back to the
     /// default: never a half-applied theme, never a crash.
     fn reload_themes(&mut self, dir: Option<std::path::PathBuf>) {
-        let (themes, errors) = crate::theme::load_dir(dir.as_deref());
+        let (mut themes, errors) = crate::theme::load_dir(dir.as_deref());
+        // A refused file must not take the active theme away. When the theme
+        // in use came from a user file and that same file is now refused (a
+        // half-saved edit, a typo), keep its last good palette in the list so
+        // the app stays on it, instead of falling back to the default or to the
+        // built-in it shadowed. At launch there is no previous theme, so a
+        // broken file there still lands on the default.
+        let prev = self
+            .themes
+            .iter()
+            .find(|t| t.id == self.cfg.theme && t.user_file.is_some())
+            .cloned();
+        if let Some(prev) = prev {
+            let file = prev
+                .user_file
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if errors.iter().any(|e| e.file == file) {
+                themes.retain(|t| t.id != prev.id);
+                themes.push(prev);
+            }
+        }
         self.themes = themes;
         self.theme_errors = errors;
         let idx = crate::theme::resolve(&self.themes, &self.cfg.theme);
@@ -6882,6 +6905,55 @@ mod tests {
                  egui's default colours"
             );
         }
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
+    /// Breaking the file of the theme in use and pressing Reload keeps that
+    /// theme's last good palette: the documented "the app stays on the theme it
+    /// had", not a fall back to the default. The error line is still shown.
+    #[test]
+    fn reload_keeps_the_active_user_theme_when_its_file_breaks() {
+        let tmp = ThemeDir::new("keep");
+        store::set_test_config(Some(tmp.config()));
+        std::fs::create_dir_all(tmp.themes()).unwrap();
+        let mut mine = crate::theme::DARK;
+        mine.bg = egui::Color32::from_rgb(0x00, 0x30, 0x30);
+        std::fs::write(tmp.themes().join("mine.json"), mine.to_json()).unwrap();
+
+        crate::theme::set_active(crate::theme::DARK, false);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.reload_themes(Some(tmp.themes()));
+        let i = crate::theme::resolve(&app.themes, "mine");
+        let ctx = egui::Context::default();
+        app.apply_theme(&ctx, i);
+        assert_eq!(crate::theme::active().bg, mine.bg);
+
+        // A half-saved edit: the file no longer parses.
+        std::fs::write(tmp.themes().join("mine.json"), "{\"bg\": \"#003030\"").unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(app.theme_errors.len(), 1, "{:?}", app.theme_errors);
+        assert_eq!(app.theme_errors[0].file, "mine.json");
+        assert_eq!(
+            crate::theme::active().bg,
+            mine.bg,
+            "a refused edit must leave the app on the theme it had"
+        );
+        assert_eq!(app.cfg.theme, "mine", "the stored choice is unchanged");
+
+        // A file that is not the active theme breaking changes nothing either.
+        std::fs::write(tmp.themes().join("other.json"), "not json").unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(crate::theme::active().bg, mine.bg);
+
+        // Fixed again: Reload picks the fixed file up.
+        let mut fixed = mine;
+        fixed.bg = egui::Color32::from_rgb(0x00, 0x40, 0x40);
+        std::fs::write(tmp.themes().join("mine.json"), fixed.to_json()).unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(crate::theme::active().bg, fixed.bg);
+
+        store::set_test_config(None);
         crate::theme::set_active(crate::theme::DARK, false);
     }
 
