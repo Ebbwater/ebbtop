@@ -239,12 +239,19 @@ Every package comes from the project's public GitHub Actions workflow at the
 tagged release commit in
 [github.com/Ebbwater/ebbtop](https://github.com/Ebbwater/ebbtop):
 
-- The `windows-x64`, `store-package` and `wack-gate` jobs run on GitHub-hosted
-  runners (`ubuntu-latest`, `windows-latest`), triggered by `v*` tags or manual
-  dispatch only, so nothing runs for an ordinary push. The `macos-agent` and
-  `macos-gui` jobs run the same way on hosted Apple Silicon (`macos-15`);
-  release assembly takes their run ids and verifies their bytes against the
-  tag before anything is staged.
+- The `windows-x64`, `store-package` and `wack-gate` jobs are the only jobs in
+  `windows-build.yml`; they run on GitHub-hosted runners (`ubuntu-latest`,
+  `windows-latest`), triggered by `v*` tags or manual dispatch only, so
+  nothing runs for an ordinary push. `windows-build.yml` contains no macOS job:
+  the Apple Silicon agent and the desktop bundle come from
+  `.github/workflows/macos-agent.yml` and `macos-gui.yml`, on hosted
+  `macos-15`. Release assembly takes those run ids and verifies their bytes
+  against the tag before anything is staged.
+- Store publishing is a third workflow, `.github/workflows/store-publish.yml`,
+  triggered by `windows-build` completing for a `vX.Y.Z` tag. It downloads this
+  run's MSIX by run id and re-runs the digest, `BUILD` and `verify-msix.py`
+  checks above before submitting, so the bytes Partner Center receives are the
+  bytes WACK certified.
 - The workflow and the scripts it runs (`deploy/cross-build-windows.sh`,
   `deploy/windows/msix/package-msix.sh`, `deploy/windows/msix/make-assets.py`,
   `deploy/windows/msix/verify-msix.py`) live in the repository and are
@@ -290,33 +297,86 @@ Locally built binaries are never signed and are never published.
 ## Release approval
 
 A release is the maintainer's decision: the owner approves by creating the `v*`
-tag. The `store-package` and `wack-gate` jobs gate a `store-publish` job that
-commits the unsigned MSIX to Store product `9PJJXH1SBQ23` and polls to
-PUBLISHED. No listing or metadata changes are made. A manual `workflow_dispatch`
-with `tag` set and `dry_run` false also publishes.
+tag. `.github/workflows/windows-build.yml` builds the ZIP, the MSIX and the WACK
+report; `.github/workflows/store-publish.yml` then runs on that workflow's
+completion and commits the unsigned MSIX to Store product `9PJJXH1SBQ23`. No
+listing or metadata changes are made.
 
 ### Automatic Store publishing
 
 **Off by default. Publishing happens only after the owner opts in twice:** the
-`store-publish` environment with its secrets must exist **and** the repository
-variable `STORE_PUBLISH_ENABLED` must be `true`. Until both are done the job is
-skipped and nothing is published, which is the state today: the repository has
-no `store-publish` environment, so no Store credential exists.
+`store-publish` environment must carry the credential secrets **and** the
+repository variable `STORE_PUBLISH_ENABLED` must be `true`. Until both are done
+nothing is published, which is the state today: the repository has no Store
+credential, so the credential preflight ends the publish path with a notice.
 
-A release cannot break on this. `windows-build.yml` fails a tag whose
-`store-package`, `windows-x64` or `macos-*` job fails, and
-`deploy/release/assemble.sh` refuses a windows-build run whose conclusion is not
-`success`, so the publish path is built to be invisible when it is not
-configured:
+**The Store cannot fail or delay a release.** Publishing lives in its own
+workflow, not in `windows-build.yml`. `deploy/release/assemble.sh` refuses a
+windows-build run whose conclusion is not `success`, and GitHub records a
+failed job as a failed *run* conclusion, so any Store job inside
+`windows-build.yml` would block release assembly on a Partner Center problem.
+A separate workflow's conclusion cannot affect it:
 
-1. **Job-level gate.** `if: vars.STORE_PUBLISH_ENABLED == 'true' && (...)`. With
-   the variable unset the job is `skipped`, not failed, and a skipped job does
-   not change a run's conclusion. An `environment:` only resolves when a job
-   starts, so a missing `store-publish` environment is not an error either.
-2. **Credential preflight.** If the variable is set but a required secret is
+1. **Separate workflow.** `store-publish.yml` is triggered by
+   `workflow_run` on `windows-build` completion (and by `workflow_dispatch`).
+   Its own red run is a red run in `store-publish.yml` only.
+2. **Tag and conclusion gate.** The job runs only for a successful
+   windows-build run whose `head_branch` is a `vX.Y.Z` tag, and only when
+   `vars.STORE_PUBLISH_ENABLED == 'true'`. It re-reads the run object, requires
+   `event == push`, and requires the tag to still resolve to the run's
+   `head_sha`. Anything else is skipped with a notice.
+3. **Credential preflight.** If the variable is set but a required secret is
    empty, the first step names each missing key (by name, never a value) in the
-   run summary and ends the publish path with success. The release artifacts
-   above it are already complete at that point.
+   run summary and ends the publish path with success.
+4. **Same bytes, re-verified.** The MSIX is downloaded from the windows-build
+   run by `run-id` + `github-token`, and `deploy/windows/msix/store_publish.py`
+   re-checks its sha256 against its `.sha256`, the `BUILD` version against the
+   tag, the `BUILD` commit against the run's `head_sha`, and re-runs
+   `verify-msix.py --expect-version` before any Store call.
+
+### What counts as a successful publish
+
+**Success is "the submission was accepted and committed into certification",
+not "the package is live".** Microsoft's certification step can take up to
+three business days ([app certification
+process](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/app-certification-process)),
+so a release run that waited for `Published` would fail on every real tag.
+
+After `msstore publish` (which stages the package, commits the submission and
+polls only until the commit leaves `CommitStarted`), the wrapper reads the
+status once and maps it, using the status values the Partner Center submission
+API documents ([get the status of an app
+submission](https://learn.microsoft.com/en-us/windows/uwp/monetize/get-status-for-an-app-submission)):
+
+| Status | Meaning | Result |
+|---|---|---|
+| `CommitStarted` | Microsoft is ingesting the commit | success |
+| `PreProcessing` | package queued for testing | success |
+| `Certification` | in certification (up to three business days) | success |
+| `PendingPublication` | passed, awaiting release | success |
+| `Release` | release in progress | success |
+| `Publishing` | publishing | success |
+| `Published` | live in the Store | success |
+| `PreProcessingFailed`, `CertificationFailed`, `ReleaseFailed`, `PublishFailed`, `CommitFailed`, `Canceled` | Microsoft rejected or abandoned the submission | failure |
+| `None`, `PendingCommit` | nothing committed | failure |
+| anything else, or no status line | unreadable | failure |
+
+The job summary and the step log report the status, the submission id (when the
+CLI prints one) and the package digest. A failure here means: read the "Publish
+to the Store" log, fix the submission, re-run `store-publish.yml` for that run
+id. The release itself is unaffected.
+
+The parser strips Spectre markup (`Submission Status = [green]Certification[/]`)
+and ANSI colour codes first, because msstore-cli colourises those lines.
+
+**Triggers, both workflows.** A `v*` tag runs `windows-build.yml` and then
+`store-publish.yml` (`workflow_run`, which GitHub only delivers when the file
+exists on the default branch — so merging this workflow is what arms the
+chain). `workflow_dispatch` on `windows-build.yml` builds and certifies only; to
+publish from such a run, dispatch `store-publish.yml` with that run id, which is
+also the fallback if a chained run does not appear. `dry_run` defaults to true
+there, which prints the planned commands with every credential redacted and
+makes no Store call.
 
 To turn it on, in this order:
 
@@ -331,9 +391,8 @@ To turn it on, in this order:
    Certificate auth wins when both are present.
 3. Set the repository variable `STORE_PUBLISH_ENABLED` to `true`
    (`gh variable set STORE_PUBLISH_ENABLED --body true`).
-4. Dispatch `windows-build.yml` for a tag with `dry_run` on (the default) to see
-   the planned commands with every credential redacted. A dry run makes no Store
-   call and uploads nothing. Then cut the next real `v*` tag.
+4. Dispatch `store-publish.yml` against the last release run with `dry_run` on
+   (the default) to see the planned commands. Then cut the next real `v*` tag.
 
 The k-server Arc identity is not used for Store publishing. Rollback: delete the
 pending submission in Partner Center or with

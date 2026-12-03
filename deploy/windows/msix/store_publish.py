@@ -4,6 +4,12 @@ Stdlib only, offline by design. The MSIX verifier and the Store CLI are
 injected as paths, so tests can use fake scripts instead of Windows tooling or
 Partner Center. Credential values are read from the environment and never
 printed or written to disk by this module.
+
+Success means the submission was ACCEPTED AND COMMITTED into certification,
+not that it reached PUBLISHED: Store certification can take up to three
+business days (Microsoft, "The app certification process for MSIX app"), so a
+release tag must never wait for it. See STATUS_OUTCOMES for the vocabulary and
+its mapping.
 """
 
 from __future__ import annotations
@@ -19,11 +25,74 @@ from pathlib import Path
 from typing import Mapping
 
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+# Status lines the Store CLI can print, in every form its commands use:
+#
+#   `Submission Status = [green]Certification[/]`   Submission/StatusCommand.cs
+#   `Submission Status - [green]CommitStarted[/]`   PollSubmissionStatusAsync
+#   `Submission Committed with status [green u]X[/]` Submission/PublishCommand.cs
+#   `Submission Committed - Status=[green u]X[/]`   PublishAsync
+#   `Current submission status: Published`          StoreBroker-style output
+#
+# Status details tables can repeat the word "status", so the LAST match wins.
 STATUS_RE = re.compile(
-    r"(?:Current submission status:\s*|Submission Status\s*=\s*)([A-Za-z]+)",
+    r"(?:Current submission status:\s*"
+    r"|Submission Committed\s*(?:with\s+status\s*|[-=]\s*Status\s*=\s*)"
+    r"|Submission Status\s*[-=]\s*)"
+    r"([A-Za-z][A-Za-z_]*)",
     re.IGNORECASE,
 )
+
+# Spectre.Console markup (`[green]`, `[green u]`, `[/]`, `[link]`) and ANSI
+# colour sequences both wrap the status word the CLI prints.
+SPECTRE_RE = re.compile(r"\[[^\[\]]*\]")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+# Submission id appears only inside the Partner Center URLs the CLI prints when
+# it reports a failure or a certification report.
+SUBMISSION_ID_RE = re.compile(r"/submissions/(\d{6,})")
+
 DIGEST_RE = re.compile(r"^([0-9a-fA-F]{64})\s+(.+)$")
+
+# Partner Center submission status values, from
+# https://learn.microsoft.com/en-us/windows/uwp/monetize/get-status-for-an-app-submission
+# ("None, Canceled, PendingCommit, CommitStarted, CommitFailed,
+#  PendingPublication, Publishing, Published, PublishFailed, PreProcessing,
+#  PreProcessingFailed, Certification, CertificationFailed, Release,
+#  ReleaseFailed"), plus the documented CommitStarted -> PreProcessing or
+# CommitFailed transition for a commit
+# (https://learn.microsoft.com/en-us/windows/uwp/monetize/manage-app-submissions).
+#
+# ACCEPTED: the submission was accepted and is inside Microsoft's pipeline:
+# preprocessing, certification, release or publishing. Waiting for Published
+# would mean waiting up to three business days inside a release run, which is
+# exactly what this wrapper must not do.
+# FAILED: Microsoft ended the submission without publishing it.
+# NOT_SUBMITTED: no committed submission yet (a draft or no submission at all).
+# Anything not in this table is UNREADABLE and fails closed.
+STATUS_OUTCOMES = {
+    "commitstarted": "ACCEPTED",
+    "preprocessing": "ACCEPTED",
+    "certification": "ACCEPTED",
+    "pendingpublication": "ACCEPTED",
+    "release": "ACCEPTED",
+    "publishing": "ACCEPTED",
+    "published": "ACCEPTED",
+    "commitfailed": "FAILED",
+    "preprocessingfailed": "FAILED",
+    "certificationfailed": "FAILED",
+    "releasefailed": "FAILED",
+    "publishfailed": "FAILED",
+    "canceled": "FAILED",
+    "cancelled": "FAILED",
+    "none": "NOT_SUBMITTED",
+    "pendingcommit": "NOT_SUBMITTED",
+}
+
+ACCEPTED = "ACCEPTED"
+FAILED = "FAILED"
+NOT_SUBMITTED = "NOT_SUBMITTED"
+UNREADABLE = "UNREADABLE"
 
 # Key names only. Values come from the caller's environment and are never
 # echoed by this module.
@@ -39,8 +108,6 @@ CREDENTIAL_KEYS = {
 # The verifier is injected here so offline tests can substitute a fake script.
 VERIFIER = str(Path(__file__).resolve().with_name("verify-msix.py"))
 DEFAULT_PRODUCT_ID = "9PJJXH1SBQ23"
-DEFAULT_CLI = "msstore"
-DEFAULT_POLL_TIMEOUT_S = 1200
 REDACTED = "<redacted>"
 
 
@@ -56,25 +123,51 @@ def expected_version(tag: str) -> str:
     return f"{match.group(1)}.{match.group(2)}.{match.group(3)}.0"
 
 
-def parse_status(output: str) -> str:
+def strip_markup(text: str) -> str:
+    """Remove Spectre markup and ANSI colour codes from CLI output."""
+    return SPECTRE_RE.sub("", ANSI_RE.sub("", text))
+
+
+@dataclass(frozen=True)
+class StatusReading:
+    """One reading of the Store CLI's submission status.
+
+    `status` is the token as the CLI printed it (`Certification`), empty when
+    no status line was found. `outcome` is one of ACCEPTED, FAILED,
+    NOT_SUBMITTED, UNREADABLE.
+    """
+
+    status: str
+    outcome: str
+
+    def __str__(self) -> str:
+        return f"{self.outcome} ({self.status or 'no status line'})"
+
+
+def classify(status: str) -> str:
+    """Map one Partner Center status token to an outcome, or UNREADABLE."""
+    return STATUS_OUTCOMES.get(status.strip().lower(), UNREADABLE)
+
+
+def parse_status(output: str) -> StatusReading:
     """Read the final submission status from Store CLI output.
 
-    Both `Current submission status: <status>` and the msstore-cli format
-    `Submission Status = <status>` are accepted; the last matching line wins.
-    A missing, failed, canceled or otherwise unrecognized status is never
-    reported as success.
+    The last status line wins. Markup is stripped first, so a status the CLI
+    colourises (`Submission Status = [green]Certification[/]`) parses. A
+    token outside the Partner Center vocabulary is UNREADABLE, which callers
+    must treat as failure.
     """
-    matches = STATUS_RE.findall(output)
+    matches = STATUS_RE.findall(strip_markup(output))
     if not matches:
-        return "UNREADABLE"
-    status = matches[-1].lower()
-    if status == "published":
-        return "PUBLISHED"
-    if status == "failed":
-        return "FAILED"
-    if status in ("canceled", "cancelled"):
-        return "CANCELED"
-    return "IN_FLIGHT"
+        return StatusReading("", UNREADABLE)
+    status = matches[-1]
+    return StatusReading(status, classify(status))
+
+
+def submission_id(output: str) -> str | None:
+    """Return the submission id from a Partner Center URL in CLI output."""
+    match = SUBMISSION_ID_RE.findall(strip_markup(output))
+    return match[-1] if match else None
 
 
 @dataclass
@@ -110,11 +203,31 @@ def require_credentials(env: Mapping[str, str]) -> CredentialSet:
     return CredentialSet(**values)
 
 
-def preflight(artifact_dir: Path, tag: str, verifier: str) -> Path:
+def read_build_marker(directory: Path) -> dict[str, str]:
+    """Parse the `key value` lines of dist/msix/BUILD."""
+    marker: dict[str, str] = {}
+    for line in (directory / "BUILD").read_text(encoding="utf-8").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            marker[parts[0]] = parts[1].strip()
+    return marker
+
+
+def preflight(
+    artifact_dir: Path,
+    tag: str,
+    verifier: str,
+    expect_commit: str | None = None,
+) -> tuple[Path, str]:
     """Check the local artifact, then run the injected MSIX verifier.
 
     Fail closed on zero or multiple MSIX files, a missing BUILD marker, a
-    missing or mismatched digest line, a bad tag, or a nonzero verifier exit.
+    BUILD marker naming another version or commit, a missing or mismatched
+    digest line, a bad tag, or a nonzero verifier exit. `expect_commit` pins
+    the commit the artifact must have been built from, which is how a package
+    downloaded from another workflow run is bound to that run.
+
+    Returns the package path and its sha256.
     """
     directory = Path(artifact_dir)
     msix_files = sorted(directory.glob("*.msix"))
@@ -126,6 +239,23 @@ def preflight(artifact_dir: Path, tag: str, verifier: str) -> Path:
 
     if not (directory / "BUILD").is_file():
         raise PublishError(f"missing BUILD marker in {directory}")
+
+    version = expected_version(tag)
+    marker = read_build_marker(directory)
+    if marker.get("version") != tag[1:]:
+        raise PublishError(
+            f"BUILD names version {marker.get('version')!r}, expected {tag[1:]!r}"
+        )
+    if marker.get("msix") != version:
+        raise PublishError(
+            f"BUILD names MSIX version {marker.get('msix')!r}, expected {version!r}"
+        )
+    if expect_commit is not None:
+        stamped = marker.get("commit", "")
+        if stamped != expect_commit[:7]:
+            raise PublishError(
+                f"BUILD names commit {stamped!r}, expected {expect_commit[:7]!r}"
+            )
 
     digest_file = directory / (msix.name + ".sha256")
     if not digest_file.is_file():
@@ -141,14 +271,14 @@ def preflight(artifact_dir: Path, tag: str, verifier: str) -> Path:
     if digest != actual:
         raise PublishError(f"digest mismatch for {msix.name}")
 
-    cmd = [sys.executable, verifier, str(msix), "--expect-version", expected_version(tag)]
+    cmd = [sys.executable, verifier, str(msix), "--expect-version", version]
     try:
         result = subprocess.run(cmd, check=False)
     except OSError as e:
         raise PublishError(f"cannot run MSIX verifier: {e}") from e
     if result.returncode != 0:
         raise PublishError(f"MSIX verifier failed for {msix.name}")
-    return msix
+    return msix, actual
 
 
 def _redact(text: str, creds: CredentialSet) -> str:
@@ -229,9 +359,54 @@ def _planned_commands(
         reconfigure,
         [cli, "submission", "status", product_id],
         [cli, "publish", str(msix), "-id", product_id],
-        [cli, "submission", "poll", product_id],
         [cli, "submission", "status", product_id],
     ]
+
+
+@dataclass(frozen=True)
+class PublishReport:
+    """What the run summary and the job log state, with no credential in it."""
+
+    tag: str
+    product_id: str
+    artifact: str
+    digest: str
+    status: StatusReading
+    submission_id: str | None = None
+
+    @property
+    def accepted(self) -> bool:
+        return self.status.outcome == ACCEPTED
+
+    def lines(self) -> list[str]:
+        where = f", submission {self.submission_id}" if self.submission_id else ""
+        return [
+            f"submission {self.product_id}: {self.status.outcome} "
+            f"status {self.status.status}{where}",
+            f"artifact {self.artifact} sha256 {self.digest}",
+            "certification is Microsoft's to finish (up to three business days); "
+            "this run does not wait for PUBLISHED",
+        ]
+
+    def summary(self) -> str:
+        """Markdown block for $GITHUB_STEP_SUMMARY."""
+        rows = [
+            "### Microsoft Store publish",
+            "",
+            f"- Tag: `{self.tag}`",
+            f"- Product: `{self.product_id}`",
+            f"- Package: `{self.artifact}`",
+            f"- sha256: `{self.digest}`",
+            f"- Submission status: `{self.status.status or 'unreadable'}` "
+            f"({self.status.outcome})",
+            f"- Submission id: `{self.submission_id or 'not reported by the CLI'}`",
+            "",
+            "Success means the submission was accepted and committed into "
+            "certification. Microsoft finishes certification and publishing "
+            "(up to three business days); this job does not wait for it.",
+            "",
+        ]
+        return "\n".join(rows)
 
 
 def publish(
@@ -240,48 +415,87 @@ def publish(
     product_id: str,
     cli: str,
     env: Mapping[str, str],
-    poll_timeout_s: int,
     dry_run: bool = False,
-) -> str:
-    """Gate a Store submission and poll it to PUBLISHED, or fail closed.
+    expect_commit: str | None = None,
+) -> PublishReport:
+    """Gate a Store submission, commit it, and read back its status.
 
     Local checks run first. No Store CLI call happens when a credential is
-    missing, the artifact is bad, a submission is still in flight, or dry_run
-    is set. Failed, canceled and unreadable statuses are never reported as
-    success. No retry is attempted because a retry can duplicate a submission.
+    missing, the artifact is bad, a submission is still open, or dry_run is
+    set. After the commit the status is read once: an accepted status
+    (anything from CommitStarted through Published) is success, because
+    certification takes up to three business days and must not be waited for.
+    Failed, canceled and unreadable statuses fail closed. No retry is
+    attempted because a retry can duplicate a submission.
     """
     creds = require_credentials(env)
-    msix = preflight(artifact_dir, tag, VERIFIER)
+    msix, digest = preflight(artifact_dir, tag, VERIFIER, expect_commit=expect_commit)
 
     if dry_run:
         print(f"DRY_RUN submission {product_id}: no Store CLI calls (credentials redacted)")
         for cmd in _planned_commands(cli, creds, msix, product_id):
             print(_redact(" ".join(cmd), creds))
-        return "DRY_RUN"
+        return PublishReport(
+            tag, product_id, msix.name, digest, StatusReading("", UNREADABLE)
+        )
 
     _run_cli(_reconfigure_command(cli, creds), "reconfigure")
 
-    status = parse_status(
+    before = parse_status(
         _run_cli([cli, "submission", "status", product_id], "submission status")
     )
-    if status != "PUBLISHED":
-        raise PublishError(f"submission {product_id} is {status}; refusing to publish")
-    print(f"submission {product_id}: pre-flight status {status}")
+    if before.status.lower() != "published":
+        raise PublishError(
+            f"submission {product_id} is {before.status or 'unreadable'}; "
+            "refusing to publish over an open submission"
+        )
+    print(f"submission {product_id}: pre-flight status {before.status}")
 
-    _run_cli([cli, "publish", str(msix), "-id", product_id], "publish")
-    _run_cli(
-        [cli, "submission", "poll", product_id],
-        "submission poll",
-        timeout=poll_timeout_s,
-    )
+    # `msstore publish` stages the package, commits the submission and polls
+    # only until the commit leaves CommitStarted; it exits nonzero when the
+    # commit fails. It never waits for certification.
+    commit_output = _run_cli([cli, "publish", str(msix), "-id", product_id], "publish")
+    commit = parse_status(commit_output)
 
-    status = parse_status(
-        _run_cli([cli, "submission", "status", product_id], "submission status")
+    # The follow-up read is a second opinion, not a wait: one call, no polling.
+    follow_output = _run_cli(
+        [cli, "submission", "status", product_id], "submission status"
     )
-    if status != "PUBLISHED":
-        raise PublishError(f"submission {product_id} is {status} after poll")
-    print(f"submission {product_id}: final status {status}")
-    return status
+    follow = parse_status(follow_output)
+
+    submission = submission_id(commit_output) or submission_id(follow_output)
+
+    if commit.outcome == FAILED or follow.outcome == FAILED:
+        failed = commit if commit.outcome == FAILED else follow
+        raise PublishError(
+            f"submission {product_id} (id {submission or 'unknown'}) is "
+            f"{failed.status}: Microsoft reported a failed submission"
+        )
+    if commit.outcome == ACCEPTED and follow.outcome == ACCEPTED:
+        # Both readable: the follow-up read was taken later, so it is the
+        # fresher state (CommitStarted -> PreProcessing -> Certification).
+        reading = follow
+    elif commit.outcome == ACCEPTED:
+        # The CLI's post-commit read was unreadable; the commit line stands.
+        reading = commit
+    elif follow.outcome == ACCEPTED:
+        # The commit line was unreadable, but the CLI's own post-commit read
+        # reports an accepted state and the publish call exited zero.
+        reading = follow
+    else:
+        raise PublishError(
+            f"submission {product_id} is "
+            f"{commit.status or 'unreadable'} (commit) / "
+            f"{follow.status or 'unreadable'} (status) after commit; "
+            "refusing to call this a success"
+        )
+
+    report = PublishReport(
+        tag, product_id, msix.name, digest, reading, submission_id=submission
+    )
+    for line in report.lines():
+        print(line)
+    return report
 
 
 def main(argv: list[str]) -> int:
@@ -290,25 +504,33 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--artifact-dir", required=True, type=Path)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--product-id", default=DEFAULT_PRODUCT_ID)
-    parser.add_argument("--cli", default=DEFAULT_CLI)
-    parser.add_argument("--poll-timeout-s", default=DEFAULT_POLL_TIMEOUT_S, type=int)
+    parser.add_argument("--cli", default="msstore")
+    parser.add_argument(
+        "--expect-commit",
+        default=None,
+        help="commit the package must have been built from (7-char prefix matched)",
+    )
+    parser.add_argument("--summary-file", default=None, type=Path)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
     try:
-        status = publish(
+        report = publish(
             args.artifact_dir,
             args.tag,
             args.product_id,
             args.cli,
             os.environ,
-            args.poll_timeout_s,
             dry_run=args.dry_run,
+            expect_commit=args.expect_commit,
         )
     except PublishError as e:
         print(f"PUBLISH FAILED: {e}", file=sys.stderr)
         return 1
-    print(status)
+
+    if args.summary_file is not None:
+        args.summary_file.write_text(report.summary(), encoding="utf-8")
+    print(f"PUBLISH {report.status.outcome}: {report.status.status}")
     return 0
 
 
