@@ -282,17 +282,33 @@ def preflight(
 
 
 def _redact(text: str, creds: CredentialSet) -> str:
-    """Replace every credential value in a line before it can be logged."""
-    for value in (
-        creds.tenant_id,
-        creds.seller_id,
-        creds.client_id,
-        creds.cert_path,
-        creds.cert_password,
-        creds.secret,
-    ):
-        if value:
-            text = text.replace(value, REDACTED)
+    """Replace every credential value in a line before it can be logged.
+
+    Values are substituted longest first, so a short value that happens to be a
+    substring of a longer one cannot fragment the replacement. Values shorter
+    than four characters are skipped: a real credential is a GUID, a seller id
+    or a path, and substituting a one-character value would rewrite every line
+    into unreadable noise while revealing nothing. Live credentials that short
+    do not exist, and the placeholder plan already hides every field.
+    """
+    values = sorted(
+        {
+            value
+            for value in (
+                creds.tenant_id,
+                creds.seller_id,
+                creds.client_id,
+                creds.cert_path,
+                creds.cert_password,
+                creds.secret,
+            )
+            if value and len(value) >= 4
+        },
+        key=len,
+        reverse=True,
+    )
+    for value in values:
+        text = text.replace(value, REDACTED)
     return text
 
 
