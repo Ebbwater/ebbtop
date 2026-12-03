@@ -54,6 +54,11 @@ pub struct ContainerLabels {
     pub labels: HashMap<String, ContainerLabel>,
     #[serde(default)]
     pub cached_at: u64,
+    /// Which agent-side source answered (`"podman"` or `"db"`), empty when none
+    /// could. Diagnostic only: nothing in the client branches on it, and it is
+    /// defaulted so an agent without the field still decodes.
+    #[serde(default)]
+    pub source: String,
 }
 
 /// Additive control-plane request, served from the agent's read-only metadata.
