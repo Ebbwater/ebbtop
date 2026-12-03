@@ -2,43 +2,10 @@
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
-pub const BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
-pub const BOX: Color32 = Color32::from_rgb(0x16, 0x19, 0x1f);
-pub const LINE: Color32 = Color32::from_rgb(0x2c, 0x31, 0x3a);
-pub const DIM: Color32 = Color32::from_rgb(0x7d, 0x85, 0x90);
-pub const TEXT: Color32 = Color32::from_rgb(0xd8, 0xdc, 0xe2);
-pub const ACCENT: Color32 = Color32::from_rgb(0x5f, 0xb3, 0xe6);
-/// Selected-row fill. Lightened from egui's dark default (#005c80) so the
-/// selection itself passes the 3:1 non-text minimum against a panel.
-pub const SELECTION: Color32 = Color32::from_rgb(0x2a, 0x6d, 0x8f);
-/// Every cell of a selected row uses this instead of its usual colour. The
-/// semantic hues do not reach AA on the lighter fill, so selection trades
-/// hue for legibility; the fill still marks which row is selected.
-pub const SELECTION_TEXT: Color32 = Color32::WHITE;
-
-pub const OK: Color32 = Color32::from_rgb(0x5c, 0xc8, 0x6e);
-pub const WARN: Color32 = Color32::from_rgb(0xe6, 0xb4, 0x50);
-pub const BAD: Color32 = Color32::from_rgb(0xe6, 0x5c, 0x5c);
-pub const RX: Color32 = Color32::from_rgb(0x5f, 0xb3, 0xe6);
-pub const TX: Color32 = Color32::from_rgb(0xc0, 0x7f, 0xe0);
-/// Per-metric hues (phase 1). `heat()` stays for CPU%/temp cells only.
-/// Values reuse the existing btop-ish palette, so no new look-shock.
-pub const CPU: Color32 = Color32::from_rgb(0x5f, 0xb3, 0xe6);
-pub const MEM: Color32 = Color32::from_rgb(0x5c, 0xc8, 0x6e);
-pub const GPU: Color32 = Color32::from_rgb(0xc0, 0x7f, 0xe0);
-pub const DISK: Color32 = Color32::from_rgb(0xe6, 0xb4, 0x50);
-
-/// Fill of the window's top bar: `BOX` lifted 35% toward `LINE`, i.e.
-/// `lerp(BOX, LINE, 0.35)`. The bar reads as its own surface above the page
-/// (distinct from `BG`) without introducing a hue the palette does not
-/// already carry — no new cyan, no gradient, one flat fill
-/// (`bar_colors_derive_from_the_palette`).
-pub const BAR: Color32 = Color32::from_rgb(0x1e, 0x21, 0x28);
-
-/// The bar's bottom edge: one pixel of `ACCENT` pulled back 70% toward
-/// `LINE`, `lerp(LINE, ACCENT, 0.30)`. Visible against both the bar fill and
-/// the page below it, still the app's own blue rather than a new accent.
-pub const BAR_RULE_COLOR: Color32 = Color32::from_rgb(0x3b, 0x58, 0x6e);
+// The palette used to live here as 19 `pub const Color32`. It is now a runtime
+// value (`crate::theme::Palette`) read through the accessors below, so the
+// theme can change without a rebuild. The default theme's values are pinned
+// against the old literals by `theme::tests::default_palette_is_the_shipped_dark_literals`.
 
 /// Height (points) of the bar's bottom rule: one logical pixel, painted
 /// inside the bar's own last row so it costs the layout no height.
@@ -50,19 +17,83 @@ pub const BAR_RULE: f32 = 1.0;
 /// form and is not derived from this.
 pub const BRAND: &str = "EbbTop";
 
-fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+/// Runtime palette accessors.
+///
+/// Every draw site reads its colour through `w::<name>()` instead of a
+/// `const`, so switching the active theme repaints the next frame. Each one
+/// is a `Copy` read of the active [`Palette`](crate::theme::Palette): the
+/// accessor approach was chosen over threading `&Theme` through every `draw`
+/// signature because it keeps the 140 existing sites mechanical and costs a
+/// thread-local read per call, not a lock.
+pub fn bg() -> Color32 {
+    crate::theme::active().bg
+}
+/// Panel/window fill (`BOX`). Not `box`: that is a Rust keyword.
+pub fn box_fill() -> Color32 {
+    crate::theme::active().box_fill
+}
+pub fn line() -> Color32 {
+    crate::theme::active().line
+}
+pub fn dim() -> Color32 {
+    crate::theme::active().dim
+}
+pub fn text() -> Color32 {
+    crate::theme::active().text
+}
+pub fn accent() -> Color32 {
+    crate::theme::active().accent
+}
+pub fn ok() -> Color32 {
+    crate::theme::active().ok
+}
+pub fn warn() -> Color32 {
+    crate::theme::active().warn
+}
+pub fn bad() -> Color32 {
+    crate::theme::active().bad
+}
+pub fn rx() -> Color32 {
+    crate::theme::active().rx
+}
+pub fn tx() -> Color32 {
+    crate::theme::active().tx
+}
+pub fn cpu() -> Color32 {
+    crate::theme::active().cpu
+}
+pub fn mem() -> Color32 {
+    crate::theme::active().mem
+}
+pub fn gpu() -> Color32 {
+    crate::theme::active().gpu
+}
+pub fn disk() -> Color32 {
+    crate::theme::active().disk
+}
+/// Every cell of a selected row paints this instead of its usual colour. The
+/// selection fill itself comes from `Visuals::selection.bg_fill` (set by
+/// `app::apply_style` from the same palette), so there is no accessor for it.
+pub fn selection_text() -> Color32 {
+    crate::theme::active().selection_text
+}
+/// Top-bar fill, derived from the active palette's panel and border.
+pub fn bar() -> Color32 {
+    crate::theme::active().bar()
+}
+/// The bar's one-pixel bottom rule, derived from the active palette.
+pub fn bar_rule_color() -> Color32 {
+    crate::theme::active().bar_rule()
 }
 
-/// Green -> amber -> red as `frac` goes 0 -> 1 (btop's default gradient).
+/// Colour blend, re-exported so the widget tests can keep asserting the bar
+/// derivations against it.
+pub use crate::theme::lerp;
+
+/// Green -> amber -> red as `frac` goes 0 -> 1 (btop's default gradient), from
+/// the active palette's own `ok`/`warn`/`bad` stops.
 pub fn heat(frac: f32) -> Color32 {
-    if frac < 0.5 {
-        lerp(OK, WARN, frac * 2.0)
-    } else {
-        lerp(WARN, BAD, (frac - 0.5) * 2.0)
-    }
+    crate::theme::active().heat(frac)
 }
 
 /// btop-like line + area graph, newest sample at the right edge. `slots`
@@ -83,13 +114,13 @@ pub fn graph_with_gaps(
 ) -> Rect {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 2.0, BG);
+    p.rect_filled(rect, 2.0, bg());
     // 80/90% thresholds (phase 1) replace the old 25/75 grid; 50% stays.
     for f in [0.5f32, 0.8, 0.9] {
         let y = rect.bottom() - rect.height() * f;
         p.line_segment(
             [pos2(rect.left(), y), pos2(rect.right(), y)],
-            Stroke::new(1.0, LINE),
+            Stroke::new(1.0, line()),
         );
     }
     let slots = slots.max(2);
@@ -106,8 +137,8 @@ pub fn graph_with_gaps(
             pos2(rect.left() + a as f32 * w, rect.top()),
             pos2(rect.left() + b as f32 * w, rect.bottom()),
         );
-        let shade = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 26);
-        let hatch = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 70);
+        let shade = Color32::from_rgba_unmultiplied(warn().r(), warn().g(), warn().b(), 26);
+        let hatch = Color32::from_rgba_unmultiplied(warn().r(), warn().g(), warn().b(), 70);
         p.rect_filled(band, 0.0, shade);
         let mut x = band.left();
         while x < band.right() {
@@ -178,7 +209,7 @@ pub fn graph_with_gaps(
             let x = rect.left() + (slot as f32 + 0.5) * w;
             p.line_segment(
                 [pos2(x, rect.top()), pos2(x, rect.bottom())],
-                Stroke::new(1.0, ACCENT),
+                Stroke::new(1.0, accent()),
             );
             let font = egui::TextStyle::Monospace.resolve(ui.style());
             let txt = if max == 100.0 {
@@ -186,7 +217,7 @@ pub fn graph_with_gaps(
             } else {
                 format!("{v:.0}")
             };
-            let galley = p.layout_no_wrap(txt, font, TEXT);
+            let galley = p.layout_no_wrap(txt, font, text());
             let pos = pos2(
                 (x + 4.0).min((rect.right() - galley.size().x - 4.0).max(rect.left() + 2.0)),
                 rect.top() + 2.0,
@@ -194,9 +225,9 @@ pub fn graph_with_gaps(
             p.rect_filled(
                 Rect::from_min_size(pos - vec2(2.0, 1.0), galley.size() + vec2(4.0, 2.0)),
                 2.0,
-                BG,
+                bg(),
             );
-            p.galley(pos, galley, TEXT);
+            p.galley(pos, galley, text());
         }
     }
     rect
@@ -209,8 +240,8 @@ pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Col
     let p = ui.painter_at(rect);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     // Measure both texts first; the bar takes what is left between them.
-    let lg = p.layout_no_wrap(label.to_string(), font.clone(), DIM);
-    let rg = p.layout_no_wrap(right.to_string(), font, TEXT);
+    let lg = p.layout_no_wrap(label.to_string(), font.clone(), dim());
+    let rg = p.layout_no_wrap(right.to_string(), font, text());
     let label_w = (lg.size().x + 6.0).max(30.0);
     let right_w = rg.size().x + 6.0;
     let bar = Rect::from_min_max(
@@ -220,15 +251,15 @@ pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Col
             rect.bottom() - 3.0,
         ),
     );
-    p.rect_filled(bar, 2.0, BG);
+    p.rect_filled(bar, 2.0, bg());
     let f = frac.clamp(0.0, 1.0);
     if f > 0.0 {
         let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * f, bar.height()));
         p.rect_filled(fill, 2.0, color.unwrap_or_else(|| heat(f)));
     }
     let ly = rect.center().y - lg.size().y / 2.0;
-    p.galley(pos2(rect.left(), ly), lg, DIM);
-    p.galley(pos2(rect.right() - rg.size().x, ly), rg, TEXT);
+    p.galley(pos2(rect.left(), ly), lg, dim());
+    p.galley(pos2(rect.right() - rg.size().x, ly), rg, text());
 }
 
 /// Short form of a GPU name: the body rows and the panel header both drop
@@ -285,8 +316,8 @@ pub fn panel_with_model(
     add: impl FnOnce(&mut Ui),
 ) {
     egui::Frame::new()
-        .fill(BOX)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(box_fill())
+        .stroke(Stroke::new(1.0, line()))
         .corner_radius(4.0)
         .inner_margin(8.0)
         .show(ui, |ui| {
@@ -300,10 +331,10 @@ pub fn panel_with_model(
                 ..Default::default()
             };
             let mut job = egui::text::LayoutJob::default();
-            job.append(&format!("{arrow}{title}"), 0.0, fmt(ACCENT));
+            job.append(&format!("{arrow}{title}"), 0.0, fmt(accent()));
             if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
-                job.append(" · ", 0.0, fmt(LINE));
-                job.append(m, 0.0, fmt(DIM));
+                job.append(" · ", 0.0, fmt(line()));
+                job.append(m, 0.0, fmt(dim()));
             }
             // Clickable label (not selectable_label): the whole header line is
             // one hit target, and `sense(click)` still gives the pointer cursor.
@@ -321,11 +352,11 @@ pub fn panel_with_model(
                 egui::pos2(resp.rect.left(), resp.rect.bottom()),
                 egui::vec2(ui.available_width(), TITLE_RULE),
             );
-            ui.painter().rect_filled(line_rect, 0.0, LINE);
+            ui.painter().rect_filled(line_rect, 0.0, line());
             ui.painter().rect_filled(
                 egui::Rect::from_min_size(line_rect.min, egui::vec2(line_rect.width(), 1.0)),
                 0.0,
-                ACCENT,
+                accent(),
             );
             if *open {
                 add(ui);
@@ -335,7 +366,7 @@ pub fn panel_with_model(
 
 /// Inline CPU% cell: translucent heat bar behind monospace text.
 /// One extra rect per *visible* row only; no per-frame Vec allocation.
-pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, text: &str) {
+pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, label: &str) {
     let h = ui.text_style_height(&egui::TextStyle::Monospace);
     let w = ui.available_width();
     if w <= 0.0 {
@@ -343,7 +374,7 @@ pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, text: &str) {
     }
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 2.0, BG);
+    p.rect_filled(rect, 2.0, bg());
     let f = frac.clamp(0.0, 1.0);
     if f > 0.005 {
         let base = heat(f);
@@ -352,12 +383,12 @@ pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, text: &str) {
         p.rect_filled(fill, 2.0, wash);
     }
     let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let galley = p.layout_no_wrap(text.to_string(), font, TEXT);
+    let galley = p.layout_no_wrap(label.to_string(), font, text());
     let pos = pos2(
         rect.right() - galley.size().x,
         rect.center().y - galley.size().y / 2.0,
     );
-    p.galley(pos, galley, TEXT);
+    p.galley(pos, galley, text());
 }
 
 /// One classified failure, drawn the same way on every surface (E4): the
@@ -373,8 +404,8 @@ pub fn error_block(
     detail: &str,
 ) {
     ui.add_space(4.0);
-    ui.label(RichText::new(headline).strong().color(BAD));
-    ui.add(egui::Label::new(RichText::new(next_action).small().color(TEXT)).wrap());
+    ui.label(RichText::new(headline).strong().color(bad()));
+    ui.add(egui::Label::new(RichText::new(next_action).small().color(text())).wrap());
     ui.add(
         egui::Label::new(
             RichText::new(crate::l10n::fmt(
@@ -384,7 +415,7 @@ pub fn error_block(
             ))
             .small()
             .monospace()
-            .color(DIM),
+            .color(dim()),
         )
         .wrap(),
     );
@@ -393,20 +424,31 @@ pub fn error_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{self, Palette};
 
     #[test]
     fn heat_endpoints() {
-        assert_eq!(heat(0.0), OK);
-        assert_eq!(heat(0.5), WARN);
-        assert_eq!(heat(1.0), BAD);
-        assert_eq!(heat(7.0), BAD);
+        // The default theme's stops, then the same assertion per shipped theme
+        // so a palette cannot silently invert the gradient.
+        theme::set_active(theme::DARK, false);
+        assert_eq!(heat(0.0), theme::DARK.ok);
+        assert_eq!(heat(0.5), theme::DARK.warn);
+        assert_eq!(heat(1.0), theme::DARK.bad);
+        assert_eq!(heat(7.0), theme::DARK.bad);
+        for b in theme::BUILTIN {
+            theme::set_active(b.palette, b.id == "light");
+            assert_eq!(heat(0.0), b.palette.ok, "{}", b.id);
+            assert_eq!(heat(0.5), b.palette.warn, "{}", b.id);
+            assert_eq!(heat(1.0), b.palette.bad, "{}", b.id);
+        }
+        theme::set_active(theme::DARK, false);
     }
 
     /// A gap band is painted as a shaded interval plus diagonal hatching,
     /// while the plain graph paints no hatch at all.
     #[test]
     fn gap_bands_paint_hatching() {
-        let hatch = Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 70);
+        let hatch = Color32::from_rgba_unmultiplied(warn().r(), warn().g(), warn().b(), 70);
         let count = |shapes: &[egui::epaint::ClippedShape]| -> usize {
             fn walk(s: &egui::Shape, hatch: Color32, n: &mut usize) {
                 match s {
@@ -433,7 +475,7 @@ mod tests {
                 4,
                 100.0,
                 40.0,
-                Some(CPU),
+                Some(cpu()),
                 &[(1, 3)],
             );
         });
@@ -445,7 +487,7 @@ mod tests {
                 4,
                 100.0,
                 40.0,
-                Some(CPU),
+                Some(cpu()),
                 &[],
             );
         });
@@ -454,24 +496,27 @@ mod tests {
         assert_eq!(count(&plain.shapes), 0, "plain graph must stay clean");
     }
 
-    /// The bar's colours are derived from the existing palette, not new hues:
-    /// the fill is `BOX` lifted toward `LINE`, the rule is `ACCENT` pulled back
-    /// toward `LINE`, and neither is the page fill.
+    /// The bar's colours are derived from the palette, not new hues: the fill
+    /// is `BOX` lifted toward `LINE`, the rule is `ACCENT` pulled back toward
+    /// `LINE`, and neither is the page fill. Asserted for every shipped theme,
+    /// because a theme that hardcoded a bar would go dark on a light page.
     #[test]
     fn bar_colors_derive_from_the_palette() {
+        theme::set_active(theme::DARK, false);
         assert_eq!(
-            BAR,
-            lerp(BOX, LINE, 0.35),
+            bar(),
+            lerp(box_fill(), line(), 0.35),
             "bar fill must be BOX lifted toward LINE"
         );
         assert_eq!(
-            BAR_RULE_COLOR,
-            lerp(LINE, ACCENT, 0.30),
+            bar_rule_color(),
+            lerp(line(), accent(), 0.30),
             "bar rule must be ACCENT pulled toward LINE"
         );
-        assert_ne!(BAR, BG, "the bar must not be the page fill");
+        assert_ne!(bar(), bg(), "the bar must not be the page fill");
         assert_ne!(
-            BAR, BOX,
+            bar(),
+            box_fill(),
             "the bar must read as its own surface, not a panel"
         );
         assert_eq!(BAR_RULE, 1.0, "the bottom rule is one pixel");
@@ -479,15 +524,24 @@ mod tests {
             !BRAND.is_empty() && BRAND.len() <= 8,
             "wordmark stays short: {BRAND}"
         );
+        for b in theme::BUILTIN {
+            theme::set_active(b.palette, b.id == "light");
+            assert_eq!(bar(), b.palette.bar(), "{}", b.id);
+            assert_eq!(bar_rule_color(), b.palette.bar_rule(), "{}", b.id);
+            assert_ne!(bar(), bg(), "{}: bar must differ from the page", b.id);
+        }
+        theme::set_active(theme::DARK, false);
     }
 
     // ---------------------------------------------------------- WCAG 2.2 ---
     // Contrast is measured, not eyeballed: these tests compute the WCAG 2.2
     // relative-luminance ratio for every foreground/background pair the app
-    // actually paints, and pin the numbers so a palette edit cannot slip a
-    // pair below AA unnoticed. Findings A-6/A-4 in
-    // `docs/accessibility-audit.md` are the pairs that fail today; they are
-    // asserted as failures on purpose and flip when the palette is fixed.
+    // actually paints, and pin the numbers **per shipped theme** so a palette
+    // edit cannot slip a pair below AA unnoticed. The table for `dark` is the
+    // pre-theme audit verbatim, so the default theme is proven unchanged; each
+    // other theme carries its own re-derived numbers and its own gaps.
+    // Findings A-6/A-4 are the pairs that fail in `dark`; they are asserted as
+    // failures *for that theme* and flip where a theme fixes them.
 
     /// WCAG 2.2 relative luminance (sRGB, per channel de-gamma).
     fn luminance(c: Color32) -> f64 {
@@ -527,138 +581,258 @@ mod tests {
         );
     }
 
-    /// Text the app paints, at the AA threshold for its size: 4.5:1 for body
-    /// and table text (13 pt monospace), 3:1 for the 15 pt panel titles.
-    #[test]
-    fn wcag_aa_text_contrast_holds_for_every_passing_pair() {
+    /// Style a context with one palette through the app's own path, so these
+    /// tests measure the `Visuals` the window actually uses.
+    fn styled(p: Palette, light: bool) -> egui::Visuals {
+        theme::set_active(p, light);
         let ctx = egui::Context::default();
-        crate::app::style(&ctx);
-        let v = ctx.global_style().visuals.clone();
-        let faint = v.faint_bg_color;
+        crate::app::apply_style(&ctx, &p, false);
+        ctx.global_style().visuals.clone()
+    }
 
-        // (what, fg, bg, minimum, recorded ratio)
-        let cases: &[(&str, Color32, Color32, f64, f64)] = &[
-            ("body text on the page", TEXT, BG, 4.5, 13.62),
-            ("body text in a panel", TEXT, BOX, 4.5, 12.79),
-            ("body text in the status bar", TEXT, BAR, 4.5, 11.70),
-            ("body text in a table row", TEXT, faint, 4.5, 12.01),
-            ("secondary text on the page", DIM, BG, 4.5, 5.03),
-            ("secondary text in a panel", DIM, BOX, 4.5, 4.72),
+    /// One text pair the GUI paints: (what, fg, bg, AA minimum).
+    type Pair = (&'static str, Color32, Color32, f64);
+
+    fn text_pairs(p: &Palette, v: &egui::Visuals) -> Vec<Pair> {
+        vec![
+            ("body text on the page", p.text, p.bg, 4.5),
+            ("body text in a panel", p.text, p.box_fill, 4.5),
+            ("body text in the status bar", p.text, p.bar(), 4.5),
+            ("body text in a table row", p.text, v.faint_bg_color, 4.5),
+            ("secondary text on the page", p.dim, p.bg, 4.5),
+            ("secondary text in a panel", p.dim, p.box_fill, 4.5),
             (
                 "pane titles and the wordmark in panels",
-                ACCENT,
-                BOX,
+                p.accent,
+                p.box_fill,
                 3.0,
-                7.61,
             ),
-            ("pane titles in the status bar", ACCENT, BAR, 3.0, 6.96),
-            ("LIVE badge", OK, BAR, 4.5, 7.63),
-            ("STALE / CONNECTING badge", WARN, BAR, 4.5, 8.45),
-            ("DOWN badge", BAD, BAR, 4.5, 4.64),
-            ("warnings in a panel", WARN, BOX, 4.5, 9.23),
-            ("errors in a panel", BAD, BOX, 4.5, 5.07),
-            ("errors on the page", BAD, BG, 4.5, 5.40),
+            ("pane titles in the status bar", p.accent, p.bar(), 3.0),
+            ("LIVE badge", p.ok, p.bar(), 4.5),
+            ("STALE / CONNECTING badge", p.warn, p.bar(), 4.5),
+            ("DOWN badge", p.bad, p.bar(), 4.5),
+            ("warnings in a panel", p.warn, p.box_fill, 4.5),
+            ("errors in a panel", p.bad, p.box_fill, 4.5),
+            ("errors on the page", p.bad, p.bg, 4.5),
             (
                 "primary text on a selected row",
-                SELECTION_TEXT,
+                p.selection_text,
                 v.selection.bg_fill,
                 4.5,
-                5.70,
             ),
             (
                 "button label",
                 v.widgets.inactive.fg_stroke.color,
                 v.widgets.inactive.weak_bg_fill,
                 4.5,
-                8.91,
             ),
             (
                 "hovered button label",
                 v.widgets.hovered.fg_stroke.color,
                 v.widgets.hovered.weak_bg_fill,
                 4.5,
-                9.51,
             ),
             (
                 "focused/active button label",
                 v.widgets.active.fg_stroke.color,
                 v.widgets.active.weak_bg_fill,
                 4.5,
-                14.74,
             ),
             (
                 "non-interactive label in a window",
                 v.widgets.noninteractive.fg_stroke.color,
-                BOX,
+                p.box_fill,
                 4.5,
-                5.23,
             ),
-        ];
-        for (what, fg, bg, min, recorded) in cases {
-            let got = contrast(*fg, *bg);
-            pin(what, got, *recorded);
-            assert!(got >= *min, "{what}: {got:.2}:1 is below AA {min}:1");
+        ]
+    }
+
+    /// The pairs that can fall below AA, as a gap table per theme. A theme
+    /// lists here only what it really fails; the same pairs are asserted to
+    /// pass when a theme does not list them.
+    fn gap_pairs(p: &Palette) -> [Pair; 4] {
+        [
+            ("secondary text in the status bar", p.dim, p.bar(), 4.5),
+            ("secondary text in a striped row", p.dim, p.faint, 4.5),
+            ("dim palette on a selected row", p.dim, p.selection, 4.5),
+            (
+                "accent palette on a selected row",
+                p.accent,
+                p.selection,
+                4.5,
+            ),
+        ]
+    }
+
+    /// The audited ratio of every passing pair, per theme. `dark` is the
+    /// pre-theme table unchanged; `light` and `contrast` are re-derived.
+    fn recorded(id: &str) -> &'static [(&'static str, f64)] {
+        match id {
+            "dark" => &[
+                ("body text on the page", 13.62),
+                ("body text in a panel", 12.79),
+                ("body text in the status bar", 11.70),
+                ("body text in a table row", 12.01),
+                ("secondary text on the page", 5.03),
+                ("secondary text in a panel", 4.72),
+                ("pane titles and the wordmark in panels", 7.61),
+                ("pane titles in the status bar", 6.96),
+                ("LIVE badge", 7.63),
+                ("STALE / CONNECTING badge", 8.45),
+                ("DOWN badge", 4.64),
+                ("warnings in a panel", 9.23),
+                ("errors in a panel", 5.07),
+                ("errors on the page", 5.40),
+                ("primary text on a selected row", 5.70),
+                ("button label", 8.91),
+                ("hovered button label", 9.51),
+                ("focused/active button label", 14.74),
+                ("non-interactive label in a window", 5.23),
+            ],
+            "light" => &[
+                ("body text on the page", 16.75),
+                ("body text in a panel", 18.15),
+                ("body text in the status bar", 15.47),
+                ("body text in a table row", 15.43),
+                ("secondary text on the page", 6.49),
+                ("secondary text in a panel", 7.03),
+                ("pane titles and the wordmark in panels", 6.92),
+                ("pane titles in the status bar", 5.90),
+                ("LIVE badge", 5.66),
+                ("STALE / CONNECTING badge", 5.90),
+                ("DOWN badge", 6.46),
+                ("warnings in a panel", 6.92),
+                ("errors in a panel", 7.58),
+                ("errors on the page", 7.00),
+                ("primary text on a selected row", 6.69),
+                ("button label", 8.84),
+                ("hovered button label", 15.31),
+                ("focused/active button label", 8.53),
+                ("non-interactive label in a window", 8.06),
+            ],
+            "contrast" => &[
+                ("body text on the page", 21.00),
+                ("body text in a panel", 19.34),
+                ("body text in the status bar", 15.99),
+                ("body text in a table row", 17.48),
+                ("secondary text on the page", 10.93),
+                ("secondary text in a panel", 10.07),
+                ("pane titles and the wordmark in panels", 11.20),
+                ("pane titles in the status bar", 9.27),
+                ("LIVE badge", 11.47),
+                ("STALE / CONNECTING badge", 10.60),
+                ("DOWN badge", 7.01),
+                ("warnings in a panel", 12.82),
+                ("errors in a panel", 8.47),
+                ("errors on the page", 9.20),
+                ("primary text on a selected row", 5.57),
+                ("button label", 8.91),
+                ("hovered button label", 9.51),
+                ("focused/active button label", 14.74),
+                ("non-interactive label in a window", 5.75),
+            ],
+            other => panic!("theme {other} ships without a pinned contrast table"),
         }
     }
 
-    /// Finding A-6 (minor) is still open and stays pinned as a failure. A-4
-    /// was fixed by a lighter selection fill and white selected-row text; the
-    /// old palettes are still pinned on that surface so they cannot be reused
-    /// by accident.
+    /// The audited gap ratios per theme: pairs pinned *below* AA on purpose.
+    fn recorded_gaps(id: &str) -> &'static [(&'static str, f64)] {
+        match id {
+            // A-6 stays open on the default scheme, exactly as audited.
+            "dark" => &[
+                ("secondary text in the status bar", 4.32),
+                ("secondary text in a striped row", 4.43),
+                ("dim palette on a selected row", 1.53),
+                ("accent palette on a selected row", 2.46),
+            ],
+            // The light and high-contrast schemes clear A-6 on both surfaces;
+            // only the selected-row fill remains a gap, and selected cells
+            // paint `selection_text` there by design.
+            "light" => &[
+                ("dim palette on a selected row", 1.05),
+                ("accent palette on a selected row", 1.03),
+            ],
+            "contrast" => &[
+                ("dim palette on a selected row", 2.90),
+                ("accent palette on a selected row", 3.22),
+            ],
+            other => panic!("theme {other} ships without a pinned gap table"),
+        }
+    }
+
     #[test]
-    fn wcag_aa_contrast_gaps_are_pinned() {
-        let ctx = egui::Context::default();
-        crate::app::style(&ctx);
-        let v = ctx.global_style().visuals.clone();
-        let faint = v.faint_bg_color;
-        let sel = v.selection.bg_fill;
+    fn wcag_aa_text_contrast_holds_for_every_shipped_theme() {
+        for b in theme::BUILTIN {
+            let p = b.palette;
+            let v = styled(p, b.id == "light");
+            let table = recorded(b.id);
+            assert_eq!(
+                table.len(),
+                text_pairs(&p, &v).len(),
+                "{}: the pinned table must cover every pair",
+                b.id
+            );
+            for (what, fg, bg, min) in text_pairs(&p, &v) {
+                let want = table
+                    .iter()
+                    .find(|(n, _)| *n == what)
+                    .unwrap_or_else(|| panic!("{}: no pinned ratio for {what}", b.id))
+                    .1;
+                let got = contrast(fg, bg);
+                pin(&format!("{} / {what}", b.id), got, want);
+                assert!(
+                    got >= min,
+                    "{} / {what}: {got:.2}:1 is below AA {min}:1",
+                    b.id
+                );
+            }
+        }
+        theme::set_active(theme::DARK, false);
+    }
 
-        // Secondary text on the two surfaces that sit behind it.
-        let dim_on_bar = contrast(DIM, BAR);
-        pin("secondary text in the status bar", dim_on_bar, 4.32);
-        assert!(
-            dim_on_bar < 4.5,
-            "A-6: the stale age / kill note is below AA on the bar"
-        );
-
-        let dim_on_row = contrast(DIM, faint);
-        pin("secondary text in a striped row", dim_on_row, 4.43);
-        assert!(
-            dim_on_row < 4.5,
-            "A-6: PID, state, MEM and workload cells are below AA at 4.43:1"
-        );
-
-        // The selected-row surface used to be the worst pair. The fill is now
-        // light enough for the 1.4.11 non-text minimum, and every cell on a
-        // selected row paints SELECTION_TEXT instead of its usual hue.
-        let dim_on_sel = contrast(DIM, sel);
-        pin("dim palette on a selected row", dim_on_sel, 1.53);
-        assert!(
-            dim_on_sel < 4.5,
-            "the ordinary dim palette is still too weak on the lighter fill"
-        );
-
-        let accent_on_sel = contrast(ACCENT, sel);
-        pin("accent palette on a selected row", accent_on_sel, 2.46);
-        assert!(
-            accent_on_sel < 4.5,
-            "the ordinary accent is still too weak on the lighter fill"
-        );
-
-        let white_on_sel = contrast(SELECTION_TEXT, sel);
-        pin("selected-row cell text", white_on_sel, 5.70);
-        assert!(
-            white_on_sel >= 4.5,
-            "A-4: selected-row cells must use SELECTION_TEXT"
-        );
-
-        // 1.4.11 non-text: the selection fill is the only cue a row is selected.
-        let sel_on_box = contrast(sel, BOX);
-        pin("selection fill against a panel", sel_on_box, 3.09);
-        assert!(
-            sel_on_box >= 3.0,
-            "A-4: the selection fill must meet the 3:1 component minimum"
-        );
+    /// The known failures stay pinned as failures, per theme. A pair a theme
+    /// does not list is asserted to pass, so fixing a gap moves the row.
+    #[test]
+    fn wcag_aa_contrast_gaps_are_pinned_per_theme() {
+        for b in theme::BUILTIN {
+            let p = b.palette;
+            let v = styled(p, b.id == "light");
+            let gaps = recorded_gaps(b.id);
+            for (what, fg, bg, _) in gap_pairs(&p) {
+                let got = contrast(fg, bg);
+                if let Some((_, want)) = gaps.iter().find(|(n, _)| *n == what) {
+                    pin(&format!("{} / {what}", b.id), got, *want);
+                    assert!(
+                        got < 4.5,
+                        "{} / {what}: {got:.2}:1 is pinned as a gap but now passes — move it to the passing table",
+                        b.id
+                    );
+                } else {
+                    assert!(
+                        got >= 4.5,
+                        "{} / {what}: {got:.2}:1 is an unrecorded gap; add it to the table",
+                        b.id
+                    );
+                }
+            }
+            // The selected-row cue itself is the one pair the gap list cannot
+            // absorb: it must clear the 1.4.11 non-text minimum.
+            let sel = v.selection.bg_fill;
+            assert_eq!(sel, p.selection, "{}", b.id);
+            let sel_on_box = contrast(sel, p.box_fill);
+            assert!(
+                sel_on_box >= 3.0,
+                "{}: selection fill against a panel {sel_on_box:.2}:1 is below 3:1",
+                b.id
+            );
+            let text_on_sel = contrast(p.selection_text, sel);
+            assert!(
+                text_on_sel >= 4.5,
+                "{}: selected-row text {text_on_sel:.2}:1 is below AA",
+                b.id
+            );
+        }
+        theme::set_active(theme::DARK, false);
     }
 
     /// 1.4.11 non-text contrast for the load bars: every stop of `heat()` is a
@@ -666,36 +840,42 @@ mod tests {
     /// value text on a CPU cell keeps AA over its translucent wash.
     #[test]
     fn wcag_non_text_contrast_for_load_bars() {
-        for (frac, name) in [
-            (0.0, "green"),
-            (0.25, "green-amber"),
-            (0.5, "amber"),
-            (0.75, "amber-red"),
-            (1.0, "red"),
-        ] {
-            let c = heat(frac);
-            for (surface, bg) in [("page", BG), ("panel", BOX)] {
-                let r = contrast(c, bg);
+        for b in theme::BUILTIN {
+            let p = b.palette;
+            for (frac, name) in [
+                (0.0, "green"),
+                (0.25, "green-amber"),
+                (0.5, "amber"),
+                (0.75, "amber-red"),
+                (1.0, "red"),
+            ] {
+                let c = p.heat(frac);
+                for (surface, bg) in [("page", p.bg), ("panel", p.box_fill)] {
+                    let r = contrast(c, bg);
+                    assert!(
+                        r >= 3.0,
+                        "{}: load bar {name} on {surface}: {r:.2}:1 is below 3:1",
+                        b.id
+                    );
+                }
+            }
+            // The CPU cell paints `TEXT` over a 42/255 wash of `heat()` on `BG`.
+            for frac in [0.0f32, 0.3, 0.6, 1.0] {
+                let wash = over(p.heat(frac), p.bg, 42.0 / 255.0);
+                let r = contrast(p.text, wash);
                 assert!(
-                    r >= 3.0,
-                    "load bar {name} on {surface}: {r:.2}:1 is below 3:1"
+                    r >= 4.5,
+                    "{}: CPU cell text over a {frac} wash: {r:.2}:1 is below AA",
+                    b.id
                 );
             }
-        }
-        // The CPU cell paints `TEXT` over a 42/255 wash of `heat()` on `BG`.
-        for frac in [0.0f32, 0.3, 0.6, 1.0] {
-            let wash = over(heat(frac), BG, 42.0 / 255.0);
-            let r = contrast(TEXT, wash);
+            // Decorative separators are exempt from 1.4.11, and stay decorative.
             assert!(
-                r >= 4.5,
-                "CPU cell text over a {frac} wash: {r:.2}:1 is below AA"
+                contrast(p.line, p.bg) < 3.0,
+                "{}: panel borders must stay quiet, not become UI indicators",
+                b.id
             );
         }
-        // Decorative separators are exempt from 1.4.11, and stay decorative.
-        assert!(
-            contrast(LINE, BG) < 3.0,
-            "panel borders must stay quiet, not become UI indicators"
-        );
     }
 
     /// Disabled controls are exempt from 1.4.3 (WCAG: "inactive user interface
@@ -704,16 +884,69 @@ mod tests {
     /// doing hidden work.
     #[test]
     fn wcag_disabled_text_is_exempt_but_measured() {
-        let ctx = egui::Context::default();
-        crate::app::style(&ctx);
-        let v = ctx.global_style().visuals.clone();
-        let alpha = v.disabled_alpha;
-        let fg = v.widgets.noninteractive.fg_stroke.color;
-        let got = contrast(over(fg, BOX, alpha), BOX);
-        pin("disabled label over a panel", got, 2.28);
-        assert!(
-            got < 4.5,
-            "disabled text is exempt, not readable: {got:.2}:1"
-        );
+        for b in theme::BUILTIN {
+            let p = b.palette;
+            let v = styled(p, b.id == "light");
+            let alpha = v.disabled_alpha;
+            let fg = v.widgets.noninteractive.fg_stroke.color;
+            let got = contrast(over(fg, p.box_fill, alpha), p.box_fill);
+            let want = match b.id {
+                "dark" => 2.28,
+                "light" => 2.38,
+                "contrast" => 2.29,
+                _ => unreachable!(),
+            };
+            pin(
+                &format!("{} / disabled label over a panel", b.id),
+                got,
+                want,
+            );
+            assert!(
+                got < 4.5,
+                "{}: disabled text is exempt, not readable: {got:.2}:1",
+                b.id
+            );
+        }
+        theme::set_active(theme::DARK, false);
+    }
+
+    /// Not a gate: prints every measured ratio so the audit tables and this
+    /// file are filled from one run instead of by hand.
+    /// `cargo test -p ebbtop-gui theme_contrast_report -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn theme_contrast_report() {
+        for b in theme::BUILTIN {
+            let p = b.palette;
+            let v = styled(p, b.id == "light");
+            println!("== {}", b.id);
+            for (what, fg, bg, min) in text_pairs(&p, &v) {
+                let got = contrast(fg, bg);
+                println!("  {:<42} {got:6.2} (min {min})", what);
+            }
+            for (what, fg, bg, _) in gap_pairs(&p) {
+                println!("  {:<42} {:.2} (gap candidate)", what, contrast(fg, bg));
+            }
+            println!(
+                "  {:<42} {:.2} (min 3.0)",
+                "selection fill against a panel",
+                contrast(p.selection, p.box_fill)
+            );
+            let alpha = v.disabled_alpha;
+            let fg = v.widgets.noninteractive.fg_stroke.color;
+            println!(
+                "  {:<42} {:.2}",
+                "disabled label over a panel",
+                contrast(over(fg, p.box_fill, alpha), p.box_fill)
+            );
+            for (frac, name) in [(0.0, "green"), (0.5, "amber"), (1.0, "red")] {
+                println!(
+                    "  heat {name:<10} page {:.2} panel {:.2}",
+                    contrast(p.heat(frac), p.bg),
+                    contrast(p.heat(frac), p.box_fill)
+                );
+            }
+        }
+        theme::set_active(theme::DARK, false);
     }
 }

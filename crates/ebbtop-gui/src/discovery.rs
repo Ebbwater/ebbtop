@@ -312,7 +312,7 @@ impl Discovery {
                 if ui.button(l10n::text(locale, Key::ScanCancel)).clicked() {
                     self.cancel();
                 }
-                ui.label(RichText::new(l10n::text(locale, Key::ScanningSegment)).color(w::DIM));
+                ui.label(RichText::new(l10n::text(locale, Key::ScanningSegment)).color(w::dim()));
             } else if ui
                 .button(l10n::text(locale, Key::BtnFindAgents))
                 .on_hover_text(l10n::text(locale, Key::HoverFindAgents))
@@ -325,7 +325,7 @@ impl Discovery {
             egui::Label::new(
                 RichText::new(l10n::text(locale, Key::ScanScopeNote))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             )
             .wrap(),
         );
@@ -335,7 +335,7 @@ impl Discovery {
                 // A canonical diagnostic string: painted verbatim.
                 None => m.clone(),
             };
-            ui.add(egui::Label::new(RichText::new(text).color(w::BAD)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).color(w::bad())).wrap());
         }
         if !self.agents.is_empty() {
             egui::ScrollArea::vertical()
@@ -344,17 +344,17 @@ impl Discovery {
                 .show(ui, |ui| {
                     for (i, a) in self.agents.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&a.name).strong().color(w::TEXT));
+                            ui.label(RichText::new(&a.name).strong().color(w::text()));
                             ui.label(
                                 RichText::new(format!("v{}", a.agent_version))
                                     .small()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             );
                             ui.label(
                                 RichText::new(format!("{}:{}", a.host(), a.port))
                                     .monospace()
                                     .small()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             );
                             if ui
                                 .button(l10n::text(locale, Key::BtnUseThisHost))
@@ -371,7 +371,7 @@ impl Discovery {
                 egui::Label::new(
                     RichText::new(l10n::text(locale, Key::NoAgentAnswered))
                         .small()
-                        .color(w::WARN),
+                        .color(w::warn()),
                 )
                 .wrap(),
             );
@@ -379,7 +379,7 @@ impl Discovery {
             ui.label(
                 RichText::new(l10n::text(locale, Key::CoachRunOnHost))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             );
             ui.horizontal(|ui| {
                 ui.label(RichText::new(PAIR_COMMAND).monospace());
@@ -397,7 +397,7 @@ impl Discovery {
                     ui.label(
                         RichText::new(l10n::text(locale, Key::CoachCopied))
                             .small()
-                            .color(w::OK),
+                            .color(w::ok()),
                     );
                 }
             });
@@ -407,12 +407,12 @@ impl Discovery {
                 Key::CoachCauseInstall,
             ] {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("·").color(w::DIM));
+                    ui.label(RichText::new("·").color(w::dim()));
                     ui.add(
                         egui::Label::new(
                             RichText::new(l10n::text(locale, key))
                                 .small()
-                                .color(w::TEXT),
+                                .color(w::text()),
                         )
                         .wrap(),
                     );
@@ -422,7 +422,7 @@ impl Discovery {
                 egui::Label::new(
                     RichText::new(l10n::text(locale, Key::CoachManualOk))
                         .small()
-                        .color(w::DIM),
+                        .color(w::dim()),
                 )
                 .wrap(),
             );
@@ -576,13 +576,13 @@ impl Pairing {
         ui.label(
             RichText::new(l10n::fmt(locale, Key::PairWith, &[&self.name]))
                 .strong()
-                .color(w::TEXT),
+                .color(w::text()),
         );
         ui.add(
             egui::Label::new(
                 RichText::new(l10n::fmt(locale, Key::PairCodeHint, &[&self.url]))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             )
             .wrap(),
         );
@@ -609,7 +609,7 @@ impl Pairing {
             }
         });
         if self.busy {
-            ui.label(RichText::new(l10n::text(locale, Key::PairBusy)).color(w::DIM));
+            ui.label(RichText::new(l10n::text(locale, Key::PairBusy)).color(w::dim()));
         }
         if let Some(e) = &self.error {
             // Classified by the stable `PairFailure` variant, never by English
@@ -627,7 +627,7 @@ impl Pairing {
                 Some(k) => l10n::fmt(locale, k, &[m]),
                 None => m.clone(),
             };
-            ui.add(egui::Label::new(RichText::new(text).color(w::WARN)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).color(w::warn())).wrap());
         }
         action
     }

@@ -7,6 +7,7 @@ mod app;
 mod discovery;
 mod l10n;
 mod store;
+mod theme;
 // The updater (release check, verified download, install.ps1/macOS apply) is
 // compiled out of Store builds: the MSIX is sealed and Microsoft delivers
 // updates for Store apps. Everything else -- including the version string in

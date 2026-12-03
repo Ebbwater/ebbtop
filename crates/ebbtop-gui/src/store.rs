@@ -29,6 +29,13 @@ fn default_language() -> String {
     "en".to_string()
 }
 
+/// Theme default: the scheme this app shipped before themes existed. Stored as
+/// an id string like `language`; any id this build does not know resolves to
+/// this default (see `theme::resolve`), and the raw string is never rewritten.
+fn default_theme() -> String {
+    crate::theme::DEFAULT_ID.to_string()
+}
+
 /// One monitored host. Each source keeps its own token in the OS
 /// credential store under its name.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -121,6 +128,12 @@ pub struct Config {
     /// from a newer build is never rewritten behind the user's back.
     #[serde(default = "default_language")]
     pub language: String,
+    /// UI theme id: a built-in (`dark`, `light`, `contrast`) or the stem of a
+    /// user theme file in the `themes` folder. Missing in old files and unknown
+    /// ids both resolve to the default theme; only the id lives here, never a
+    /// colour, so a theme edit cannot corrupt the config.
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -151,12 +164,42 @@ impl Default for Config {
             update_skipped: String::new(),
             agent_update_dismissed: String::new(),
             language: default_language(),
+            theme: default_theme(),
         }
     }
 }
 
 pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("ebbtop").join("config.json"))
+}
+
+/// The folder user themes live in: a `themes` directory beside `config.json`
+/// (`%APPDATA%/ebbtop/themes` on Windows, the XDG equivalent elsewhere).
+/// Store builds can write here too — the MSIX is sealed, but `%APPDATA%` is
+/// not.
+pub fn themes_dir() -> Option<PathBuf> {
+    config_path().map(|p| p.with_file_name("themes"))
+}
+
+/// Reveal a folder with the OS handler. Best effort: the caller shows the
+/// error as a note. Never fails the app. Distinct from `open_logs`, which
+/// *selects* a file; here the target is the folder itself.
+pub fn open_folder(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let d = dir.display().to_string();
+    #[cfg(target_os = "windows")]
+    let (cmd, args) = ("explorer".to_string(), vec![d]);
+    #[cfg(target_os = "macos")]
+    let (cmd, args) = ("open".to_string(), vec![d]);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (cmd, args) = ("xdg-open".to_string(), vec![d]);
+    std::process::Command::new(&cmd)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 /// Load the config file if it parses, else a fresh default.
@@ -757,6 +800,50 @@ mod tests {
         assert_eq!(c.language, "en");
         assert_eq!(c.locale(), crate::l10n::Locale::English);
         assert_eq!(Config::default().language, "en");
+    }
+
+    /// The theme is an id like `language`: missing resolves to the default,
+    /// an unknown id resolves to the default, and the raw value is kept.
+    #[test]
+    fn theme_is_an_id_with_a_default_and_no_colours() {
+        let c = parse_config(r#"{"sources":[]}"#);
+        assert_eq!(c.theme, "dark");
+        assert_eq!(Config::default().theme, "dark");
+
+        let c = parse_config(r#"{"sources":[],"theme":"light"}"#);
+        assert_eq!(c.theme, "light");
+
+        // An id this build does not know is never rewritten, and it must not
+        // make the rest of the config unparseable.
+        let c = parse_config(
+            r#"{"sources":[{"name":"a","url":"ws://h:1/ws"}],"theme":"solarized-future"}"#,
+        );
+        assert_eq!(c.theme, "solarized-future");
+        assert_eq!(c.sources.len(), 1);
+
+        // Only the id lives in the file: no colour, no hex triple.
+        let c = Config {
+            theme: "light".into(),
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).expect("serialize");
+        assert!(json.contains("\"theme\":\"light\""));
+        assert!(!json.contains('#'), "no colour may enter config.json");
+
+        // Round trip.
+        let back = parse_config(&json);
+        assert_eq!(back.theme, "light");
+        assert_eq!(back, c);
+    }
+
+    /// The themes folder sits beside `config.json`, in the same directory, and
+    /// is a directory (not a file) one level down.
+    #[test]
+    fn themes_dir_sits_beside_config() {
+        let cfg = config_path().expect("config dir");
+        let dir = themes_dir().expect("themes dir");
+        assert_eq!(dir.parent(), cfg.parent());
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("themes"));
     }
 
     #[test]

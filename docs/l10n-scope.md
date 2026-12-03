@@ -21,13 +21,14 @@ missing locale is a compile error rather than a silent English fallback.
 | Surface | Where |
 | --- | --- |
 | Onboarding wizard: introduction, manual-entry hints, fields, Test / Save and connect / Use a pairing code / Skip, the Save gate, paired-credential and connected notes | `onboarding()`, `onboard_test()`, `onboard_save()`, `onboard_begin_pair()`, `onboard_paired()`, `validate_source()` |
-| Settings: title, every tab label, every label/button/hint/tooltip/status line on Sources, Display, Connection and Updates, the Settings button's shortcut tooltip, the agent-version chip on the active source row and the unknown word, and the font license notice | `settings()`, `settings_sources()`, `settings_display()`, `settings_connection()`, `settings_updates()`, `save_settings()`, `font_notice()` |
+| Settings: title, every tab label, every label/button/hint/tooltip/status line on Sources, Display, Theme, Connection and Updates, the Settings button's shortcut tooltip, the agent-version chip on the active source row and the unknown word, and the font license notice | `settings()`, `settings_sources()`, `settings_display()`, `settings_theme()`, `settings_connection()`, `settings_updates()`, `save_settings()`, `font_notice()` |
+| Settings → Theme: the intro line, the three built-in theme names, the two notes (user themes are not contrast-checked; a file named like a built-in replaces it), the folder hint, Open theme folder / Reload / Save as file, the reload and save confirmations, and the theme-file error line | `settings_theme()` |
 | Discovery scanner: scan/cancel controls, the honest scope limit, the empty state, the per-agent row and "use this host" | `discovery::Discovery::draw()` |
 | Pairing prompt: title, address hint, code field and its accessible name, Pair / Cancel, the busy state, and every classified pairing refusal | `discovery::Pairing::draw()`, `l10n::pair_failure_keys` |
 | Kill confirmation and its outcome: dialog title, the whole consequence sentence, TERM / INT / Cancel, the queue note and the agent's success/refusal note | `kill_dialog()`, `queue_kill()`, `status_bar()` |
 | Status bar: connection state word, host / no-source label, the agent-version chip and its unknown word, age and its tooltip (lag, sample time, tick p95, reconnects), down-and-retry and attempt notes, the update prompt, Settings / Dense / source-picker labels | `status_bar()` |
 | Top panels: CPU, GPU, memory, network and disk titles, cores / load / uptime, meter labels (Used, Swap, Load, VRAM), interface and disk pickers, peak lines, "measuring", "waiting for data" | `cpu_box()`, `gpu_box()`, `mem_box()`, `net_box()`, `disk_box()` |
-| Workload roll-up and the workload chip: title, column headers, and the chip's painted close affordance | `workloads_box()`, `proc_box()` |
+| Workload roll-up and the workload chip: title, its column headers (each is also a sort header — the `▲`/`▼` glyph is appended to the same string, so no new key), and the chip's painted close affordance | `workloads_box()`, `proc_box()` |
 | Process table and detail pane: filter, count, chip, sample time, column headers, Kill / Copy and the facts rows, children/thread blocks, empty states, and the read-only explanation ("detail unavailable for a read-only paired token", the same reason on the disabled Kill action) | `proc_box()`, `proc_detail_box()`, `kill_gate()` |
 | Updater dialogs (updater builds only): available / downloading / ready / failed, their bodies, Download update / Later / Restart / Check again, and the status-bar prompt | `update_dialog()`, `settings_updates()`, `status_bar()` |
 | GUI-facing support and log actions: "Open logs" failures and the support-summary copy note | `store::open_logs()`, `support_summary_action()`, `open_logs_note()` |
@@ -51,6 +52,10 @@ missing locale is a compile error rather than a silent English fallback.
   `CONNECTING` / `DOWN` stay English there, localized only on screen);
 - the brand wordmark `EBBTOP`, the window title, product/CLI names and version
   strings;
+- theme ids and user theme names: a theme file's id is its file name and the
+  list renders it verbatim, like host data (the built-in ids `dark`, `light`
+  and `contrast` appear as data in the pane's shadowing note); a theme file's
+  parse diagnostic is an English log line by design, so a user can paste it;
 - units and identifiers: `CPU`, `GPU`, `PID`, `CPU%`, `MEM%`, `TERM`, `INT`,
   `5m` / `60s`, `SIGTERM`, `ws://`, `UDP 45978`, `EBBTOP_AGENT_DISCOVERY`, the
   key chords `Ctrl+,` / `⌘,` (they name the keys to press, so only the sentence

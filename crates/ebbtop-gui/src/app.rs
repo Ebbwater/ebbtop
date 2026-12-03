@@ -140,6 +140,21 @@ fn move_selection(
     Some(rows[idx[next]].pid)
 }
 
+/// Default direction for a freshly clicked process-table sort header: numbers
+/// start high-first, text starts A-Z.
+fn default_desc(key: SortKey) -> bool {
+    matches!(key, SortKey::Cpu | SortKey::Mem)
+}
+
+/// Same rule for the Workloads pane: CPU%, MEM%/MEM and the PID count start
+/// high-first; the workload name starts A-Z.
+fn default_desc_workload(key: view::WorkloadSortKey) -> bool {
+    matches!(
+        key,
+        view::WorkloadSortKey::Cpu | view::WorkloadSortKey::Mem | view::WorkloadSortKey::Pids
+    )
+}
+
 /// Move the pinned row to the front of the already filtered and sorted index.
 /// The pin is anchored on start time: a recycled pid with a different start
 /// must not inherit it.
@@ -176,10 +191,15 @@ struct KillConfirm {
     start_time_ms: u64,
 }
 
+/// The width the Settings panes are designed for. They never demand more, and
+/// shrink below it when the window is smaller (see `settings`).
+const SETTINGS_WIDTH: f32 = 620.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Sources,
     Display,
+    Theme,
     Connection,
     /// Compiled out of Store builds: the MSIX is sealed and the Store owns
     /// updates, so there is no check state to show or button to press.
@@ -289,6 +309,11 @@ pub struct App {
     group_scroll_max: f32,
     sort: SortKey,
     desc: bool,
+    /// Workloads pane sort, session only like `sort`/`desc`. Default
+    /// `Mem`/descending, which is the order `group_by_workload` emits, so a
+    /// fresh launch looks exactly like the memory-ordered pane.
+    wl_sort: view::WorkloadSortKey,
+    wl_desc: bool,
     selected: Option<u32>,
     /// Pinned process row, anchored on `(pid, start_time_ms)` so PID reuse
     /// cannot inherit the pin. Session only, not persisted in config.
@@ -299,6 +324,14 @@ pub struct App {
     detail_pid: Arc<AtomicU32>,
     settings_open: bool,
     settings_tab: SettingsTab,
+    /// The themes the picker offers: built-ins plus whatever loaded from the
+    /// themes folder. Rebuilt by `reload_themes`, never per frame.
+    themes: Vec<crate::theme::Theme>,
+    /// Theme files that failed to load: (file name, problem). Rendered as one
+    /// line each in the Theme pane; the app stays on the default palette.
+    theme_errors: Vec<crate::theme::ThemeFileError>,
+    /// Transient Theme-pane note: what a reload or a write did.
+    theme_msg: Option<String>,
     url_edit: String,
     token_edit: String,
     settings_msg: Option<String>,
@@ -390,18 +423,18 @@ fn draw_failure(ui: &mut Ui, locale: Locale, d: &client::Diagnosis) {
     ui.label(
         RichText::new(l10n::failure_headline(locale, d))
             .strong()
-            .color(w::BAD),
+            .color(w::bad()),
     );
     ui.add(
         egui::Label::new(
             RichText::new(l10n::failure_next_action(locale, d))
                 .small()
-                .color(w::TEXT),
+                .color(w::text()),
         )
         .wrap(),
     );
     let detail = l10n::fmt(locale, Key::DetailPrefix, &[&d.detail]);
-    ui.add(egui::Label::new(RichText::new(detail).small().monospace().color(w::DIM)).wrap());
+    ui.add(egui::Label::new(RichText::new(detail).small().monospace().color(w::dim())).wrap());
 }
 
 /// The workload chip's close affordance, painted instead of typed: `U+2715`
@@ -415,7 +448,7 @@ fn workload_close(ui: &mut Ui, locale: Locale) -> bool {
     // `Role` (egui 0.37's renamed `WidgetType`) keeps this warning-free.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let hovered = resp.hovered() || resp.has_focus();
-    let stroke = egui::Stroke::new(1.6, if hovered { w::TEXT } else { w::ACCENT });
+    let stroke = egui::Stroke::new(1.6, if hovered { w::text() } else { w::accent() });
     let cross = rect.shrink(3.5);
     let p = ui.painter_at(rect);
     p.line_segment([cross.left_top(), cross.right_bottom()], stroke);
@@ -469,6 +502,9 @@ impl App {
             None
         };
         let mut app = Self::with(cfg, token, token_src, rt);
+        // User themes live beside config.json; a broken file is reported in the
+        // Theme pane and leaves the app on the default palette.
+        app.reload_themes(store::themes_dir());
         style_with(&ctx, app.cfg.compact);
         // Install the bundled CJK faces before the first frame, so a Chinese
         // locale never paints a single frame of tofu at launch.
@@ -507,6 +543,11 @@ impl App {
             cfg.update_skipped.clone(),
             client::now_ms(),
         );
+        // Seed the thread's palette from the stored id before the first
+        // frame: a known id wins, anything else is the default theme.
+        let themes = crate::theme::builtin_themes();
+        let idx = crate::theme::resolve(&themes, &cfg.theme);
+        crate::theme::set_active(themes[idx].palette, themes[idx].light_base);
         Self {
             url_edit: cfg
                 .active_source()
@@ -524,11 +565,16 @@ impl App {
             group_scroll_max: 0.0,
             sort: SortKey::Cpu,
             desc: true,
+            wl_sort: view::WorkloadSortKey::Mem,
+            wl_desc: true,
             selected: None,
             pinned: None,
             detail_pid: Arc::new(AtomicU32::new(client::NO_DETAIL_PID)),
             settings_open: false,
             settings_tab: SettingsTab::Connection,
+            themes,
+            theme_errors: Vec::new(),
+            theme_msg: None,
             token_edit: String::new(),
             settings_msg: None,
             source_name_edit: String::new(),
@@ -769,7 +815,7 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(w::BAR)
+                    .fill(w::bar())
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ui, |ui| self.status_bar(ui, &st, now));
@@ -783,11 +829,11 @@ impl App {
                 egui::vec2(ui.ctx().content_rect().width(), w::BAR_RULE),
             ),
             0.0,
-            w::BAR_RULE_COLOR,
+            w::bar_rule_color(),
         );
 
         egui::CentralPanel::default_margins()
-            .frame(egui::Frame::new().fill(w::BG).inner_margin(8.0))
+            .frame(egui::Frame::new().fill(w::bg()).inner_margin(8.0))
             .show(ui, |ui| {
                 let slots = self.cfg.window_s as usize;
                 let wide = ui.available_width() >= 1100.0;
@@ -821,7 +867,7 @@ impl App {
                         egui::Sense::drag(),
                     );
                     let hover_like = resp.hovered() || resp.dragged();
-                    let line_col = if hover_like { w::ACCENT } else { w::LINE };
+                    let line_col = if hover_like { w::accent() } else { w::line() };
                     let cy = rect.center().y;
                     ui.painter_at(rect).line_segment(
                         [
@@ -1103,11 +1149,11 @@ impl App {
         // A small WARN-coloured "!" makes the bar chip an indicator, not just
         // a version readout. The command itself is in Settings > Connection.
         let (agent_label, chip_color) = match (&agent_parsed, agent_outdated) {
-            (Some(label), true) => (format!("{label} !"), w::WARN),
-            (Some(label), false) => (label.clone(), w::DIM),
+            (Some(label), true) => (format!("{label} !"), w::warn()),
+            (Some(label), false) => (label.clone(), w::dim()),
             (None, _) => (
                 l10n::text(loc, Key::AgentVersionUnknown).to_string(),
-                w::DIM,
+                w::dim(),
             ),
         };
         ui.horizontal(|ui| {
@@ -1128,7 +1174,7 @@ impl App {
                 0.0,
                 egui::text::TextFormat {
                     font_id: w::title_font(ui.style()),
-                    color: w::ACCENT,
+                    color: w::accent(),
                     extra_letter_spacing: w::TITLE_TRACKING,
                     ..Default::default()
                 },
@@ -1138,18 +1184,18 @@ impl App {
             // pixel, so the brand reads as the bar's mark rather than as the
             // first chip of the status line.
             let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
-            ui.painter().rect_filled(sep, 0.0, w::LINE);
+            ui.painter().rect_filled(sep, 0.0, w::line());
             ui.add_space(1.0);
             let age = st.since_new_sample_ms(now);
             let (label, color) = match (&st.conn, age) {
                 (Conn::Connected, Some(a)) if a < STALE_MS => {
-                    (l10n::text(loc, Key::ConnLive), w::OK)
+                    (l10n::text(loc, Key::ConnLive), w::ok())
                 }
-                (Conn::Connected, Some(_)) => (l10n::text(loc, Key::ConnStale), w::WARN),
+                (Conn::Connected, Some(_)) => (l10n::text(loc, Key::ConnStale), w::warn()),
                 (Conn::Connected, None) | (Conn::Connecting { .. }, _) => {
-                    (l10n::text(loc, Key::ConnConnecting), w::WARN)
+                    (l10n::text(loc, Key::ConnConnecting), w::warn())
                 }
-                (Conn::Down { .. }, _) => (l10n::text(loc, Key::ConnDown), w::BAD),
+                (Conn::Down { .. }, _) => (l10n::text(loc, Key::ConnDown), w::bad()),
             };
             // Dot + text (phase 1): no background fill, so no contrast hack.
             // Dot is painted as a circle — no glyph dependency.
@@ -1173,7 +1219,7 @@ impl App {
                 .map(|h| h.to_string())
                 .unwrap_or_else(|| l10n::text(loc, Key::NoSource).to_string());
             let host = host.as_str();
-            ui.label(RichText::new(host).monospace().strong().color(w::TEXT));
+            ui.label(RichText::new(host).monospace().strong().color(w::text()));
             // Source entry: the configured host's agent build, from the live
             // wire state, never from a discovery scan. When it is behind this
             // client the hover text names the exact upgrade command, so the
@@ -1199,7 +1245,7 @@ impl App {
                 }
             }
             if let Some(a) = age {
-                let c = if a < STALE_MS { w::DIM } else { w::WARN };
+                let c = if a < STALE_MS { w::dim() } else { w::warn() };
                 // Diagnostics live here, not in the bar: sample time, tick
                 // p95 and reconnects join the summary line in the tooltip. The
                 // summary line itself is the canonical English support text.
@@ -1246,14 +1292,14 @@ impl App {
                             &[reason, &view::age(retry_in.as_millis() as i64)],
                         ))
                         .monospace()
-                        .color(w::BAD),
+                        .color(w::bad()),
                     );
                 }
                 Conn::Connecting { attempt } if *attempt > 1 => {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::AttemptN, &[&attempt.to_string()]))
                             .monospace()
-                            .color(w::WARN),
+                            .color(w::warn()),
                     );
                 }
                 _ => {}
@@ -1276,7 +1322,7 @@ impl App {
                             Key::KillOk,
                             &[&r.pid.to_string(), &r.signal.to_string()],
                         ),
-                        w::OK,
+                        w::ok(),
                     )
                 } else {
                     let why = r
@@ -1285,12 +1331,12 @@ impl App {
                         .unwrap_or_else(|| l10n::text(loc, Key::KillErrorFallback).to_string());
                     (
                         l10n::fmt(loc, Key::KillRefused, &[&r.pid.to_string(), &why]),
-                        w::BAD,
+                        w::bad(),
                     )
                 };
                 ui.label(RichText::new(txt).monospace().color(col));
             } else if !narrow && let Some(note) = &self.kill_note {
-                ui.label(RichText::new(note).monospace().color(w::DIM));
+                ui.label(RichText::new(note).monospace().color(w::dim()));
             }
             // Release check outcome: an available release gets a prompt
             // button; a failed check is a quiet note (spec: retry next
@@ -1302,7 +1348,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::UpdateReadyBar, &[&version]))
                             .monospace()
-                            .color(w::WARN),
+                            .color(w::warn()),
                     );
                     if ui.button(l10n::text(loc, Key::BtnUpdate)).clicked() {
                         self.update_open = true;
@@ -1313,7 +1359,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::text(loc, Key::UpdateCheckFailed))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     );
                 }
                 _ => {}
@@ -1384,7 +1430,7 @@ impl App {
             &mut open,
             |ui| {
                 let Some(m) = &st.metrics else {
-                    ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                    ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
                     return;
                 };
                 ui.horizontal(|ui| {
@@ -1401,10 +1447,14 @@ impl App {
                             &[&m.cpu_per_core.len().to_string()],
                         ))
                         .monospace()
-                        .color(w::DIM),
+                        .color(w::dim()),
                     );
                     if let Some(t) = m.cpu_temp_c {
-                        ui.label(RichText::new(format!("{t:.0}°C")).monospace().color(w::DIM));
+                        ui.label(
+                            RichText::new(format!("{t:.0}°C"))
+                                .monospace()
+                                .color(w::dim()),
+                        );
                     }
                     if let Some([a, b, c]) = m.load_avg {
                         ui.label(
@@ -1414,21 +1464,21 @@ impl App {
                                 &[&format!("{a:.2}"), &format!("{b:.2}"), &format!("{c:.2}")],
                             ))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                         );
                     }
                     if let Some(u) = m.uptime_s {
                         ui.label(
                             RichText::new(l10n::fmt(loc, Key::Uptime, &[&view::uptime(u)]))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                 });
                 let pts: Vec<Point> = st.cpu.iter().copied().collect();
                 let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                 let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-                w::graph_with_gaps(ui, &vals, slots, 100.0, graph_h, Some(w::CPU), &bands);
+                w::graph_with_gaps(ui, &vals, slots, 100.0, graph_h, Some(w::cpu()), &bands);
                 ui.add_space(4.0);
                 let cols = ((ui.available_width() / 150.0).floor() as usize).clamp(1, 8);
                 for (row_i, chunk) in m.cpu_per_core.chunks(cols).enumerate() {
@@ -1440,7 +1490,7 @@ impl App {
                                 &format!("C{i}"),
                                 v / 100.0,
                                 &format!("{v:3.0}%"),
-                                Some(w::CPU),
+                                Some(w::cpu()),
                             );
                         }
                     });
@@ -1481,7 +1531,7 @@ impl App {
                             RichText::new(format!("G{i} {short}"))
                                 .monospace()
                                 .strong()
-                                .color(w::TEXT),
+                                .color(w::text()),
                         )
                         .on_hover_text(&g.name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1499,7 +1549,7 @@ impl App {
                         l10n::text(loc, Key::MeterLoadGpu),
                         g.utilization_gpu_pct as f32 / 100.0,
                         &format!("{}%", g.utilization_gpu_pct),
-                        Some(w::GPU),
+                        Some(w::gpu()),
                     );
                     let vram = if g.mem_total_bytes == 0 {
                         0.0
@@ -1515,13 +1565,13 @@ impl App {
                             view::bytes(g.mem_used_bytes),
                             view::bytes(g.mem_total_bytes)
                         ),
-                        Some(w::GPU),
+                        Some(w::gpu()),
                     );
                     if let Some(ring) = st.gpu_pct.get(&g.name) {
                         let pts: Vec<Point> = ring.iter().copied().collect();
                         let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                         let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-                        w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::GPU), &bands);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::gpu()), &bands);
                     }
                     // VRAM history (ring added in history.rs, same clock).
                     // No label line: 24+18 keeps the box compact for half-screen.
@@ -1529,7 +1579,7 @@ impl App {
                         let pts: Vec<Point> = ring.iter().copied().collect();
                         let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                         let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-                        w::graph_with_gaps(ui, &vals, slots, 100.0, 18.0, Some(w::GPU), &bands);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 18.0, Some(w::gpu()), &bands);
                     }
                     if i + 1 < gpus.len() {
                         ui.add_space(4.0);
@@ -1555,7 +1605,7 @@ impl App {
                 l10n::text(loc, Key::MeterUsed),
                 f(m.mem_used, m.mem_total),
                 &format!("{} / {}", view::bytes(m.mem_used), view::bytes(m.mem_total)),
-                Some(w::MEM),
+                Some(w::mem()),
             );
             w::meter(
                 ui,
@@ -1566,12 +1616,12 @@ impl App {
                     view::bytes(m.swap_used),
                     view::bytes(m.swap_total)
                 ),
-                Some(w::MEM),
+                Some(w::mem()),
             );
             let pts: Vec<Point> = st.mem_pct.iter().copied().collect();
             let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
             let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-            w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::MEM), &bands);
+            w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::mem()), &bands);
             // Swap history was already tracked in State, just not drawn.
             // Only drawn when swap exists, to save vertical room.
             if m.swap_total > 0 {
@@ -1579,7 +1629,7 @@ impl App {
                 let svals: Vec<f64> = spts.iter().map(|p| p.1).collect();
                 let sbands = gap_bands(&point_times(&spts), &gaps_of(st), slots);
                 // Amber (DISK) reads as swap/disk-backed, distinct from RAM green.
-                w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::DISK), &sbands);
+                w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::disk()), &sbands);
             }
         });
         let collapsed = !open;
@@ -1622,14 +1672,14 @@ impl App {
                 let _ = store::save_config(&self.cfg);
             }
             let Some(ring) = st.net.get(&pick) else {
-                ui.label(RichText::new(l10n::text(loc, Key::MeterMeasuring)).color(w::DIM));
+                ui.label(RichText::new(l10n::text(loc, Key::MeterMeasuring)).color(w::dim()));
                 return;
             };
             let take = slots.min(ring.len());
             let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
             let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
             let bands = gap_bands(&times, &gaps_of(st), slots);
-            for (arrow, color, sel) in [("rx", w::RX, true), ("tx", w::TX, false)] {
+            for (arrow, color, sel) in [("rx", w::rx(), true), ("tx", w::tx(), false)] {
                 let linear: Vec<f64> = recent
                     .iter()
                     .map(|r| if sel { r.rx_bps } else { r.tx_bps })
@@ -1653,7 +1703,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::Peak, &[&view::rate_bits(peak_lin)]))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     );
                 });
                 w::graph_with_gaps(ui, &vals, slots, peak, 30.0, Some(color), &bands);
@@ -1682,7 +1732,7 @@ impl App {
                     .then(a.name.cmp(&b.name))
             });
             if disks.is_empty() {
-                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
             }
             for d in disks.iter().take(4) {
                 let used = d.total.saturating_sub(d.available);
@@ -1692,7 +1742,7 @@ impl App {
                     &name,
                     used as f32 / d.total as f32,
                     &format!("{} / {}", view::bytes(used), view::bytes(d.total)),
-                    Some(w::DISK),
+                    Some(w::disk()),
                 );
             }
             if disks.len() > 4 {
@@ -1703,7 +1753,7 @@ impl App {
                         &[&(disks.len() - 4).to_string()],
                     ))
                     .monospace()
-                    .color(w::DIM),
+                    .color(w::dim()),
                 );
             }
             // r/w history graphs for the picked disk (pin or busiest),
@@ -1731,7 +1781,7 @@ impl App {
                     let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
                     let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
                     let bands = gap_bands(&times, &gaps_of(st), slots);
-                    for (arrow, color, sel) in [("r", w::RX, true), ("w", w::TX, false)] {
+                    for (arrow, color, sel) in [("r", w::rx(), true), ("w", w::tx(), false)] {
                         let linear: Vec<f64> = recent
                             .iter()
                             .map(|r| if sel { r.rx_bps } else { r.tx_bps })
@@ -1784,7 +1834,7 @@ impl App {
                                     &[&view::bytes(peak_lin as u64)],
                                 ))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                             );
                         });
                         w::graph_with_gaps(ui, &vals, slots, peak, 18.0, Some(color), &bands);
@@ -1858,7 +1908,7 @@ impl App {
                         RichText::new(format!("{pid} {name} {user} {state_str}"))
                             .monospace()
                             .strong()
-                            .color(w::TEXT),
+                            .color(w::text()),
                     );
                     if let Some(d) = detail.as_ref() {
                         let p = &d.process;
@@ -1926,7 +1976,7 @@ impl App {
                                 } else {
                                     cmd
                                 };
-                                ui.label(RichText::new(cmd).monospace().color(w::DIM));
+                                ui.label(RichText::new(cmd).monospace().color(w::dim()));
                                 if ui
                                     .button(l10n::text(loc, Key::BtnCopy))
                                     .on_hover_text(l10n::text(loc, Key::HoverCopyCommand))
@@ -1956,7 +2006,7 @@ impl App {
                                 p.cpu_time_user.saturating_add(p.cpu_time_system),
                             )],
                         ));
-                        ui.label(RichText::new(facts.join(" · ")).monospace().color(w::DIM));
+                        ui.label(RichText::new(facts.join(" · ")).monospace().color(w::dim()));
                         // Facts row 2: memory + I/O. r/w stay adjacent (exe test).
                         let mut mem = vec![l10n::fmt(
                             loc,
@@ -1980,7 +2030,7 @@ impl App {
                             }
                             (None, None) => {}
                         }
-                        ui.label(RichText::new(mem.join(" · ")).monospace().color(w::DIM));
+                        ui.label(RichText::new(mem.join(" · ")).monospace().color(w::dim()));
                         // Facts row 3: origin.
                         let mut origin = vec![l10n::fmt(
                             loc,
@@ -1990,9 +2040,13 @@ impl App {
                         if let Some(cwd) = p.working_directory.as_ref().filter(|c| !c.is_empty()) {
                             origin.push(l10n::fmt(loc, Key::FactsCwd, &[cwd]));
                         }
-                        ui.label(RichText::new(origin.join(" · ")).monospace().color(w::DIM));
+                        ui.label(
+                            RichText::new(origin.join(" · "))
+                                .monospace()
+                                .color(w::dim()),
+                        );
                         if let Some(exe) = p.executable_path.as_ref().filter(|e| !e.is_empty()) {
-                            ui.label(RichText::new(exe).monospace().color(w::DIM));
+                            ui.label(RichText::new(exe).monospace().color(w::dim()));
                         }
                         // Children on one row; click jumps the selection there.
                         if !p.child_processes.is_empty() {
@@ -2000,7 +2054,7 @@ impl App {
                                 ui.label(
                                     RichText::new(l10n::text(loc, Key::ChildrenHeader))
                                         .monospace()
-                                        .color(w::DIM),
+                                        .color(w::dim()),
                                 );
                                 for c in p.child_processes.iter().take(4) {
                                     if ui
@@ -2018,7 +2072,7 @@ impl App {
                                             &[&(p.child_processes.len() - 4).to_string()],
                                         ))
                                         .monospace()
-                                        .color(w::DIM),
+                                        .color(w::dim()),
                                     );
                                 }
                             });
@@ -2034,7 +2088,7 @@ impl App {
                             ui.label(
                                 RichText::new(l10n::text(loc, Key::ThreadHeader))
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             );
                             for t in th.iter().take(5) {
                                 let cpu = view::cpu_time(
@@ -2050,7 +2104,7 @@ impl App {
                                         view::state_letter(&t.status)
                                     )
                                 };
-                                ui.label(RichText::new(row).monospace().color(w::DIM));
+                                ui.label(RichText::new(row).monospace().color(w::dim()));
                             }
                             if th.len() > 5 {
                                 ui.label(
@@ -2060,7 +2114,7 @@ impl App {
                                         &[&(th.len() - 5).to_string()],
                                     ))
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                                 );
                             }
                         }
@@ -2072,7 +2126,7 @@ impl App {
                             ui.label(
                                 RichText::new(l10n::text(loc, Key::NoDetail))
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             );
                         } else {
                             let mem_pts: Vec<Point> = st.proc_detail_mem.iter().copied().collect();
@@ -2086,7 +2140,7 @@ impl App {
                                     slots,
                                     100.0,
                                     40.0,
-                                    Some(w::CPU),
+                                    Some(w::cpu()),
                                     &cpu_bands,
                                 );
                                 w::graph_with_gaps(
@@ -2095,7 +2149,7 @@ impl App {
                                     slots,
                                     mem_peak,
                                     40.0,
-                                    Some(w::MEM),
+                                    Some(w::mem()),
                                     &mem_bands,
                                 );
                             });
@@ -2105,17 +2159,19 @@ impl App {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::DetailReadOnly))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                     None if st.proc_detail.is_none() => {
-                        ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                        ui.label(
+                            RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()),
+                        );
                     }
                     None => {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::NoDetail))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                 }
@@ -2153,6 +2209,12 @@ impl App {
                 let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
                 let narrow = ui.available_width() < 640.0;
                 let mut pick: Option<String> = None;
+                // Header click order for this frame; written back after the
+                // table, like `proc_box`. MEM% and Mem share `Mem`, exactly as
+                // the process table's two memory columns share `SortKey::Mem`.
+                let mut sort = (self.wl_sort, self.wl_desc);
+                let mut groups = st.workloads.clone();
+                view::sort_workloads(&mut groups, sort.0, sort.1);
                 let mut tb = TableBuilder::new(ui)
                     .id_salt("workloads-table")
                     .striped(true)
@@ -2168,35 +2230,68 @@ impl App {
                 }
                 let out = tb
                     .header(row_h + 2.0, |mut h| {
-                        for name in [
-                            l10n::text(loc, Key::ColWorkload),
-                            l10n::text(loc, Key::ColPids),
-                            l10n::text(loc, Key::ColCpuPct),
-                            l10n::text(loc, Key::ColMemPct),
-                        ] {
-                            h.col(|ui| {
-                                ui.label(RichText::new(name).monospace().strong().color(w::TEXT));
-                            });
-                        }
+                        let mut cols: Vec<(&str, view::WorkloadSortKey)> = vec![
+                            (
+                                l10n::text(loc, Key::ColWorkload),
+                                view::WorkloadSortKey::Name,
+                            ),
+                            (l10n::text(loc, Key::ColPids), view::WorkloadSortKey::Pids),
+                            (l10n::text(loc, Key::ColCpuPct), view::WorkloadSortKey::Cpu),
+                            (l10n::text(loc, Key::ColMemPct), view::WorkloadSortKey::Mem),
+                        ];
                         if !narrow {
+                            cols.push((l10n::text(loc, Key::ColMem), view::WorkloadSortKey::Mem));
+                        }
+                        for (name, key) in &cols {
                             h.col(|ui| {
-                                ui.label(
-                                    RichText::new(l10n::text(loc, Key::ColMem))
-                                        .monospace()
-                                        .strong()
-                                        .color(w::TEXT),
-                                );
+                                let on = sort.0 == *key;
+                                let txt = if on {
+                                    format!("{name}{}", if sort.1 { "▼" } else { "▲" })
+                                } else {
+                                    name.to_string()
+                                };
+                                // Text-only sort marker (same clickable-Label
+                                // pattern as panel titles): a text glyph and the
+                                // accent colour, no filled background, which is
+                                // reserved for row selection and view toggles.
+                                //
+                                // The CLICK MUST BE READ FROM THE LABEL, not
+                                // from the cell response: `egui_extras` covers a
+                                // cell with its own rect, the label is laid out
+                                // on top, and the cell response reports
+                                // `contains_pointer` but never `clicked` (so a
+                                // handler on the cell response never fires).
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(txt).monospace().strong().color(if on {
+                                                w::accent()
+                                            } else {
+                                                w::text()
+                                            }),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    sort = if on {
+                                        (*key, !sort.1)
+                                    } else {
+                                        // Numbers default to high-first, text A-Z.
+                                        (*key, default_desc_workload(*key))
+                                    };
+                                }
                             });
                         }
                     })
                     .body(|body| {
-                        body.rows(row_h, st.workloads.len(), |mut row| {
-                            let g = &st.workloads[row.index()];
+                        body.rows(row_h, groups.len(), |mut row| {
+                            let g = &groups[row.index()];
                             let active = self.workload_filter.as_deref() == Some(g.key.as_str());
                             row.set_selected(active);
                             let mono = |s: String, c: Color32| {
                                 RichText::new(s).monospace().color(if active {
-                                    w::SELECTION_TEXT
+                                    w::selection_text()
                                 } else {
                                     c
                                 })
@@ -2205,11 +2300,11 @@ impl App {
                             row.col(|ui| {
                                 ui.label(mono(
                                     view::workload_label(&g.key),
-                                    if active { w::ACCENT } else { w::TEXT },
+                                    if active { w::accent() } else { w::text() },
                                 ));
                             });
                             row.col(|ui| {
-                                ui.label(mono(g.pids.to_string(), w::DIM));
+                                ui.label(mono(g.pids.to_string(), w::dim()));
                             });
                             row.col(|ui| {
                                 w::cpu_bar_cell(
@@ -2223,7 +2318,7 @@ impl App {
                             });
                             if !narrow {
                                 row.col(|ui| {
-                                    ui.label(mono(view::bytes(g.mem_bytes), w::DIM));
+                                    ui.label(mono(view::bytes(g.mem_bytes), w::dim()));
                                 });
                             }
                             if row.response().clicked() {
@@ -2232,6 +2327,7 @@ impl App {
                         });
                     });
                 scroll.viewport = out.inner_rect.height();
+                (self.wl_sort, self.wl_desc) = sort;
                 if let Some(key) = pick {
                     self.workload_filter = if self.workload_filter.as_deref() == Some(key.as_str())
                     {
@@ -2255,7 +2351,7 @@ impl App {
         let mut scroll = LinkedTable::NONE;
         w::panel(ui, l10n::text(loc, Key::PanelTitleProc), &mut open, |ui| {
             let Some(p) = &st.procs else {
-                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
                 return;
             };
             let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
@@ -2293,14 +2389,14 @@ impl App {
                         &[&idx.len().to_string(), &p.rows.len().to_string()],
                     ))
                     .monospace()
-                    .color(w::DIM),
+                    .color(w::dim()),
                 );
                 if let Some(wk) = &self.workload_filter {
                     let label = view::workload_label(wk);
                     let chip = l10n::fmt(loc, Key::WorkloadChip, &[&label]);
                     let resp = ui
                         .add(
-                            egui::Label::new(RichText::new(chip).monospace().color(w::ACCENT))
+                            egui::Label::new(RichText::new(chip).monospace().color(w::accent()))
                                 .sense(egui::Sense::click()),
                         )
                         .on_hover_text(l10n::text(loc, Key::HoverClearWorkload))
@@ -2363,9 +2459,9 @@ impl App {
                     let resp = ui
                         .add(
                             egui::Label::new(RichText::new(chip).monospace().color(if gone {
-                                w::WARN
+                                w::warn()
                             } else {
-                                w::ACCENT
+                                w::accent()
                             }))
                             .sense(egui::Sense::click()),
                         )
@@ -2379,7 +2475,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::AtTime, &[&local_time(p.sampled_at_ms)]))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     );
                 }
             });
@@ -2439,7 +2535,6 @@ impl App {
                 .column(Column::exact(64.0));
             if !narrow {
                 tb = tb.column(Column::exact(76.0));
-                // Workload: display only (click a workloads row to filter).
                 tb = tb.column(Column::exact(120.0).clip(true));
             }
             let mut cols: Vec<(&str, SortKey)> = vec![
@@ -2456,55 +2551,48 @@ impl App {
             ]);
             if !narrow {
                 cols.push((l10n::text(loc, Key::ColMem), SortKey::Mem));
+                // Same rule as the Workloads pane: the column is a sort header
+                // now, not display only.
+                cols.push((l10n::text(loc, Key::ColWorkload), SortKey::Workload));
             }
             let out = tb
                 .header(row_h + 2.0, |mut h| {
                     for (name, key) in &cols {
-                        let resp = h
-                            .col(|ui| {
-                                let on = sort.0 == *key;
-                                let txt = if on {
-                                    format!("{name}{}", if sort.1 { "▼" } else { "▲" })
-                                } else {
-                                    name.to_string()
-                                };
-                                // Text-only sort marker (same clickable-Label pattern
-                                // as panel titles): the filled Accent background is
-                                // reserved for row selection and view toggles, so the
-                                // three blue fills stop competing.
-                                ui.add(
+                        h.col(|ui| {
+                            let on = sort.0 == *key;
+                            let txt = if on {
+                                format!("{name}{}", if sort.1 { "▼" } else { "▲" })
+                            } else {
+                                name.to_string()
+                            };
+                            // Text-only sort marker (same clickable-Label pattern
+                            // as panel titles): the filled Accent background is
+                            // reserved for row selection and view toggles, so the
+                            // three blue fills stop competing.
+                            //
+                            // Read the click from the LABEL: the table cell's own
+                            // response sits under it and never reports `clicked`,
+                            // so a handler on `h.col(...).1` silently never fires.
+                            let resp = ui
+                                .add(
                                     egui::Label::new(
                                         RichText::new(txt).monospace().strong().color(if on {
-                                            w::ACCENT
+                                            w::accent()
                                         } else {
-                                            w::TEXT
+                                            w::text()
                                         }),
                                     )
                                     .sense(egui::Sense::click()),
-                                );
-                            })
-                            .1;
-                        if resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            let on = sort.0 == *key;
-                            sort = if on {
-                                (*key, !sort.1)
-                            } else {
-                                // Numbers default to high-first, text to A-Z.
-                                (*key, matches!(key, SortKey::Cpu | SortKey::Mem))
-                            };
-                        }
-                    }
-                    if !narrow {
-                        h.col(|ui| {
-                            ui.label(
-                                RichText::new(l10n::text(loc, Key::ColWorkload))
-                                    .monospace()
-                                    .strong()
-                                    .color(w::TEXT),
-                            );
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                sort = if on {
+                                    (*key, !sort.1)
+                                } else {
+                                    // Numbers default to high-first, text to A-Z.
+                                    (*key, default_desc(*key))
+                                };
+                            }
                         });
                     }
                 })
@@ -2516,7 +2604,7 @@ impl App {
                         row.set_selected(sel);
                         let mono = |s: String, c: Color32| {
                             RichText::new(s).monospace().color(if sel {
-                                w::SELECTION_TEXT
+                                w::selection_text()
                             } else {
                                 c
                             })
@@ -2528,22 +2616,26 @@ impl App {
                             });
                             ui.label(mono(
                                 r.pid.to_string(),
-                                if pinned_here { w::ACCENT } else { w::DIM },
+                                if pinned_here { w::accent() } else { w::dim() },
                             ));
                         });
                         row.col(|ui| {
-                            ui.label(mono(r.name.clone(), w::TEXT));
+                            ui.label(mono(r.name.clone(), w::text()));
                         });
                         if !narrow {
                             row.col(|ui| {
                                 ui.label(mono(
                                     r.user.clone(),
-                                    if r.user == "root" { w::WARN } else { w::DIM },
+                                    if r.user == "root" {
+                                        w::warn()
+                                    } else {
+                                        w::dim()
+                                    },
                                 ));
                             });
                         }
                         row.col(|ui| {
-                            ui.label(mono(view::state_letter(&r.state).into(), w::DIM));
+                            ui.label(mono(view::state_letter(&r.state).into(), w::dim()));
                         });
                         row.col(|ui| {
                             w::cpu_bar_cell(
@@ -2557,10 +2649,13 @@ impl App {
                         });
                         if !narrow {
                             row.col(|ui| {
-                                ui.label(mono(view::bytes(r.mem_bytes), w::DIM));
+                                ui.label(mono(view::bytes(r.mem_bytes), w::dim()));
                             });
                             row.col(|ui| {
-                                ui.label(mono(view::workload_label(row_wk.unwrap_or("")), w::DIM));
+                                ui.label(mono(
+                                    view::workload_label(row_wk.unwrap_or("")),
+                                    w::dim(),
+                                ));
                             });
                         }
                         if row.response().clicked() {
@@ -3150,22 +3245,22 @@ impl App {
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbManualHeader))
                         .strong()
-                        .color(w::TEXT),
+                        .color(w::text()),
                 );
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbPortHint))
                         .small()
-                        .color(w::DIM),
+                        .color(w::dim()),
                 );
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbFetchHint))
                         .small()
-                        .color(w::DIM),
+                        .color(w::dim()),
                 );
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbBareHostTip))
                         .small()
-                        .color(w::DIM),
+                        .color(w::dim()),
                 );
                 ui.add_space(6.0);
 
@@ -3230,7 +3325,7 @@ impl App {
                             egui::Label::new(
                                 RichText::new(l10n::text(loc, Key::NotePairedCredential))
                                     .small()
-                                    .color(w::OK),
+                                    .color(w::ok()),
                             )
                             .wrap(),
                         );
@@ -3239,7 +3334,7 @@ impl App {
                         ui.label(
                             RichText::new(l10n::fmt(loc, Key::WillConnectTo, &[&u]))
                                 .small()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                     if tok_warn {
@@ -3249,7 +3344,7 @@ impl App {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::TokenUnusual))
                                 .small()
-                                .color(w::WARN),
+                                .color(w::warn()),
                         );
                     }
                     ui.add_space(6.0);
@@ -3279,7 +3374,7 @@ impl App {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::NoteSaveUnlock))
                                 .small()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                     if stale_test {
@@ -3287,16 +3382,16 @@ impl App {
                             egui::Label::new(
                                 RichText::new(l10n::text(loc, Key::NoteFieldsChanged))
                                     .small()
-                                    .color(w::WARN),
+                                    .color(w::warn()),
                             )
                             .wrap(),
                         );
                     }
                     if ob.testing {
-                        ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::DIM));
+                        ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::dim()));
                     }
                     if let Some(m) = &ob.msg {
-                        ui.add(egui::Label::new(RichText::new(m).color(w::WARN)).wrap());
+                        ui.add(egui::Label::new(RichText::new(m).color(w::warn())).wrap());
                     }
                     // Failed Test: the class, one concrete next action, the
                     // scrubbed detail, and the way to the logs. Same window,
@@ -3313,7 +3408,7 @@ impl App {
                                     ))
                                     .small()
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                                 )
                                 .wrap(),
                             );
@@ -3431,27 +3526,56 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (SettingsTab::Sources, l10n::text(loc, Key::TabSources)),
-                        (SettingsTab::Display, l10n::text(loc, Key::TabDisplay)),
-                        (SettingsTab::Connection, l10n::text(loc, Key::TabConnection)),
-                        #[cfg(not(feature = "store"))]
-                        (SettingsTab::Updates, l10n::text(loc, Key::TabUpdates)),
-                    ] {
-                        if ui
-                            .selectable_label(self.settings_tab == tab, label)
-                            .clicked()
-                        {
-                            self.settings_tab = tab;
+                let screen_w = ui.ctx().content_rect().width();
+                let tabs: Vec<(SettingsTab, &str)> = vec![
+                    (SettingsTab::Sources, l10n::text(loc, Key::TabSources)),
+                    (SettingsTab::Display, l10n::text(loc, Key::TabDisplay)),
+                    (SettingsTab::Theme, l10n::text(loc, Key::TabTheme)),
+                    (SettingsTab::Connection, l10n::text(loc, Key::TabConnection)),
+                    #[cfg(not(feature = "store"))]
+                    (SettingsTab::Updates, l10n::text(loc, Key::TabUpdates)),
+                ];
+                let current = self.settings_tab;
+                let mut picked: Option<SettingsTab> = None;
+                let mut row = |ui: &mut Ui| {
+                    for (tab, label) in &tabs {
+                        if ui.selectable_label(current == *tab, *label).clicked() {
+                            picked = Some(*tab);
                         }
                     }
-                });
+                };
+                // Five tab labels do not fit one line in a 480x420 window at
+                // 200% zoom, so the row wraps when the window is small. Above
+                // that threshold it stays one line, exactly as before.
+                if screen_w >= 520.0 {
+                    ui.horizontal(&mut row);
+                } else {
+                    ui.horizontal_wrapped(&mut row);
+                }
+                if let Some(tab) = picked {
+                    self.settings_tab = tab;
+                }
                 ui.separator();
-                ui.set_max_width(620.0);
+                // The Settings content is capped at 620 pt, and narrower than
+                // that when the window itself is smaller (480x420, or 200%
+                // zoom on the same window): a pane that insisted on 620 hung off
+                // both edges of a small window, where its left column was not
+                // reachable at all.
+                ui.set_max_width(SETTINGS_WIDTH.min(screen_w - 32.0).max(240.0));
                 match self.settings_tab {
                     SettingsTab::Sources => self.settings_sources(ctx, ui),
                     SettingsTab::Display => self.settings_display(ui),
+                    // The Theme pane is the tallest tab (three schemes, user
+                    // files, folder path and two notes). In a 480x420 window it
+                    // ran past the bottom edge, so its body scrolls inside a
+                    // height capped to the window, minus the title and tab row.
+                    SettingsTab::Theme => {
+                        let max_h = (ui.ctx().content_rect().height() - 140.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-theme-scroll")
+                            .max_height(max_h)
+                            .show(ui, |ui| self.settings_theme(ui));
+                    }
                     SettingsTab::Connection => {
                         if self.settings_connection(ui) {
                             save = true;
@@ -3470,10 +3594,172 @@ impl App {
         self.settings_open = open;
     }
 
+    /// Reload the theme list from `dir` (the `themes` folder beside
+    /// `config.json`) and make the configured theme active. A file that fails
+    /// to parse lands in `theme_errors` and the palette falls back to the
+    /// default: never a half-applied theme, never a crash.
+    fn reload_themes(&mut self, dir: Option<std::path::PathBuf>) {
+        let (themes, errors) = crate::theme::load_dir(dir.as_deref());
+        self.themes = themes;
+        self.theme_errors = errors;
+        let idx = crate::theme::resolve(&self.themes, &self.cfg.theme);
+        crate::theme::set_active(self.themes[idx].palette, self.themes[idx].light_base);
+    }
+
+    /// The pane's Reload: re-read the folder, then rebuild the egui `Visuals`
+    /// from the (possibly edited) active theme. Without the restyle an edit to
+    /// the active file reached the accessor colours but not the window fill,
+    /// stripes or selection, leaving a half-applied palette.
+    fn reload_and_restyle(&mut self, ctx: &egui::Context, dir: Option<std::path::PathBuf>) {
+        self.reload_themes(dir);
+        let idx = crate::theme::resolve(&self.themes, &self.cfg.theme);
+        apply_style(ctx, &self.themes[idx].palette, self.cfg.compact);
+        ctx.request_repaint();
+    }
+
+    /// Make theme `i` the active one: repalette this thread, rebuild the egui
+    /// `Visuals` (so the next frame paints in it), persist the id. Only the id
+    /// is stored — a theme's colours never enter `config.json`.
+    fn apply_theme(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(t) = self.themes.get(i) else {
+            return;
+        };
+        self.cfg.theme = t.id.clone();
+        crate::theme::set_active_theme(t);
+        apply_style(ctx, &t.palette, self.cfg.compact);
+        let _ = store::save_config(&self.cfg);
+        ctx.request_repaint();
+    }
+
+    /// Theme pane: built-ins and user files, applied on pick; the folder the
+    /// files live in, a reload, and a worked example of the schema. User
+    /// themes are not contrast-checked, and the pane says so.
+    fn settings_theme(&mut self, ui: &mut Ui) {
+        let loc = self.loc();
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::text(loc, Key::ThemeIntro))
+                    .small()
+                    .color(w::dim()),
+            )
+            .wrap(),
+        );
+        let active = crate::theme::resolve(&self.themes, &self.cfg.theme);
+        let mut pick = None;
+        for (i, t) in self.themes.iter().enumerate() {
+            let label = match t.key_name() {
+                Some(k) => l10n::text(loc, k).to_string(),
+                None => t.literal_name().unwrap_or(&t.id).to_string(),
+            };
+            // A user file that shadows a built-in keeps the built-in's place in
+            // the list; the row says so on hover, and the rule is stated below.
+            let row = ui.selectable_label(i == active, label);
+            let row = if t.shadows_builtin {
+                row.on_hover_text(l10n::text(loc, Key::ThemeShadowRule))
+            } else {
+                row
+            };
+            if row.clicked() {
+                pick = Some(i);
+            }
+        }
+        if let Some(i) = pick {
+            self.apply_theme(ui.ctx(), i);
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        let dir = store::themes_dir();
+        // Wrapped row: at 480x420 the pane is 240 pt wide at 200% zoom, so the
+        // three controls have to be able to fall onto a second line.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(l10n::text(loc, Key::BtnOpenThemeFolder))
+                .on_hover_text(
+                    dir.as_deref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default(),
+                )
+                .clicked()
+            {
+                self.theme_msg = match dir.as_deref().map(store::open_folder) {
+                    Some(Ok(())) => None,
+                    Some(Err(e)) => Some(l10n::fmt(loc, Key::ThemeFolderFailed, &[&e.to_string()])),
+                    None => Some(l10n::fmt(
+                        loc,
+                        Key::ThemeFolderFailed,
+                        &[l10n::text(loc, Key::LogsNoDataDir)],
+                    )),
+                };
+            }
+            if ui.button(l10n::text(loc, Key::BtnReloadThemes)).clicked() {
+                self.reload_and_restyle(ui.ctx(), dir.clone());
+                let n = self.themes.iter().filter(|t| t.user_file.is_some()).count();
+                self.theme_msg = Some(l10n::fmt(loc, Key::ThemeReloaded, &[&n.to_string()]));
+            }
+            if ui.button(l10n::text(loc, Key::BtnSaveThemeFile)).clicked()
+                && let (Some(d), Some(t)) = (dir.as_deref(), self.themes.get(active))
+            {
+                self.theme_msg = Some(match crate::theme::write_file(d, &t.id, &t.palette) {
+                    Ok(path) => l10n::fmt(loc, Key::ThemeSaved, &[&path.display().to_string()]),
+                    Err(e) => l10n::fmt(loc, Key::ThemeFolderFailed, &[&e.to_string()]),
+                });
+            }
+        });
+        if let Some(d) = &dir {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::fmt(
+                        loc,
+                        Key::ThemeFolderHint,
+                        &[&d.display().to_string()],
+                    ))
+                    .small()
+                    .monospace()
+                    .color(w::dim()),
+                )
+                .wrap(),
+            );
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::text(loc, Key::ThemeUserNote))
+                    .small()
+                    .color(w::warn()),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::text(loc, Key::ThemeShadowRule))
+                    .small()
+                    .color(w::dim()),
+            )
+            .wrap(),
+        );
+        for e in &self.theme_errors {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::fmt(
+                        loc,
+                        Key::ThemeFileError,
+                        &[&e.file, e.problem.as_str()],
+                    ))
+                    .small()
+                    .color(w::bad()),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(m) = &self.theme_msg {
+            ui.add(egui::Label::new(RichText::new(m).small().color(w::dim())).wrap());
+        }
+    }
+
     fn settings_sources(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let loc = self.loc();
         if self.cfg.sources.is_empty() {
-            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddBelow)).color(w::DIM));
+            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddBelow)).color(w::dim()));
         }
         let n = self.cfg.sources.len();
         for i in 0..n {
@@ -3508,9 +3794,9 @@ impl App {
                     let _ = store::save_config(&self.cfg);
                     self.use_active_source(ctx);
                 }
-                ui.label(RichText::new(&url).monospace().small().color(w::DIM));
+                ui.label(RichText::new(&url).monospace().small().color(w::dim()));
                 if let Some(label) = agent_label {
-                    ui.label(RichText::new(label).small().monospace().color(w::DIM))
+                    ui.label(RichText::new(label).small().monospace().color(w::dim()))
                         .on_hover_text(l10n::text(loc, Key::LabelAgentVersion));
                 }
                 if ui
@@ -3533,10 +3819,10 @@ impl App {
             }
         }
         if self.testing {
-            ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::DIM));
+            ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::dim()));
         }
         if let Some(m) = &self.source_msg {
-            ui.label(RichText::new(m).color(w::WARN));
+            ui.label(RichText::new(m).color(w::warn()));
         }
         let mut open_logs = false;
         if let Some(d) = &self.source_failure {
@@ -3585,13 +3871,13 @@ impl App {
         ui.label(
             RichText::new(l10n::text(loc, Key::PairNewHost))
                 .strong()
-                .color(w::TEXT),
+                .color(w::text()),
         );
         ui.add(
             egui::Label::new(
                 RichText::new(l10n::text(loc, Key::PairRunHint))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             )
             .wrap(),
         );
@@ -3630,7 +3916,7 @@ impl App {
             }
         }
         if let Some(m) = &self.pair_msg {
-            ui.add(egui::Label::new(RichText::new(m).color(w::WARN)).wrap());
+            ui.add(egui::Label::new(RichText::new(m).color(w::warn())).wrap());
         }
         if manual_pair {
             let name = self.source_name_edit.trim().to_string();
@@ -3659,7 +3945,7 @@ impl App {
         ui.label(
             RichText::new(l10n::text(loc, Key::PanelsHeader))
                 .strong()
-                .color(w::TEXT),
+                .color(w::text()),
         );
         egui::Grid::new("panels")
             .num_columns(3)
@@ -3729,7 +4015,7 @@ impl App {
             ui.label(
                 RichText::new(l10n::text(loc, Key::LanguageLabel))
                     .strong()
-                    .color(w::TEXT),
+                    .color(w::text()),
             );
             let mut chosen = None;
             for opt in Locale::ALL {
@@ -3783,13 +4069,13 @@ impl App {
                 ui.label(
                     RichText::new(l10n::text(loc, Key::NoticeHeading))
                         .strong()
-                        .color(w::TEXT),
+                        .color(w::text()),
                 );
                 ui.add(
                     egui::Label::new(
                         RichText::new(l10n::text(loc, Key::NoticeIntro))
                             .small()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     )
                     .wrap(),
                 );
@@ -3799,7 +4085,7 @@ impl App {
                             RichText::new(l10n::text(loc, key))
                                 .small()
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         )
                         .wrap(),
                     );
@@ -3808,7 +4094,7 @@ impl App {
                 ui.label(
                     RichText::new(l10n::text(loc, Key::NoticeLicenseLabel))
                         .small()
-                        .color(w::TEXT),
+                        .color(w::text()),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("font-license-text")
@@ -3821,7 +4107,7 @@ impl App {
                                 RichText::new(l10n::FONT_LICENSE_TEXT)
                                     .small()
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             )
                             .wrap(),
                         );
@@ -3838,10 +4124,10 @@ impl App {
             ui.label(
                 RichText::new(l10n::fmt(loc, Key::SourceLine, &[&s.name]))
                     .strong()
-                    .color(w::TEXT),
+                    .color(w::text()),
             );
         } else {
-            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddUnder)).color(w::WARN));
+            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddUnder)).color(w::warn()));
         }
         // Issue 17: a configured host whose agent is older than this client
         // raises a dismissible notice naming the exact upgrade command. No
@@ -3862,7 +4148,7 @@ impl App {
                 ],
             );
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(text).small().color(w::WARN));
+                ui.label(RichText::new(text).small().color(w::warn()));
                 if ui.small_button(l10n::text(loc, Key::BtnDismiss)).clicked() {
                     // Keyed by the normalized version so the same build is not
                     // re-announced after a restart, whichever way its raw
@@ -3913,7 +4199,7 @@ impl App {
                     Some(v) => v,
                     None => l10n::text(loc, Key::AgentVersionUnknown).to_string(),
                 };
-                ui.label(RichText::new(v).monospace().small().color(w::DIM));
+                ui.label(RichText::new(v).monospace().small().color(w::dim()));
                 ui.end_row();
             });
         ui.add_space(6.0);
@@ -3921,14 +4207,14 @@ impl App {
             ui.label(
                 RichText::new(l10n::fmt(loc, Key::ConfigPath, &[&p.display().to_string()]))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             );
         }
         if let Some(p) = store::log_path() {
             ui.label(
                 RichText::new(l10n::fmt(loc, Key::LogLine, &[&p.display().to_string()]))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             );
         }
         ui.horizontal(|ui| {
@@ -3946,7 +4232,7 @@ impl App {
             }
         });
         if let Some(m) = &self.settings_msg {
-            ui.label(RichText::new(m).color(w::WARN));
+            ui.label(RichText::new(m).color(w::warn()));
         }
         if ui.button(l10n::text(loc, Key::BtnSaveReconnect)).clicked() {
             save = true;
@@ -4015,7 +4301,7 @@ impl App {
         ui.label(
             RichText::new(format!("EbbTop {}", version::current_version()))
                 .strong()
-                .color(w::TEXT),
+                .color(w::text()),
         );
         let status = match self.update.status() {
             UpdateStatus::Idle => l10n::text(loc, Key::UpdatesNeverChecked).to_string(),
@@ -4037,7 +4323,7 @@ impl App {
                 l10n::fmt(loc, Key::UpdatesReadyRestart, &[version])
             }
         };
-        ui.label(RichText::new(status).monospace().color(w::DIM));
+        ui.label(RichText::new(status).monospace().color(w::dim()));
         ui.add_space(6.0);
         if ui.button(l10n::text(loc, Key::BtnCheckUpdates)).clicked() {
             self.update.start(update::fetch_latest_release);
@@ -4142,7 +4428,7 @@ impl App {
                         // update worker: painted verbatim inside the localized frame.
                         ui.label(
                             RichText::new(l10n::fmt(loc, Key::UpdateFailedBody, &[&e]))
-                                .color(w::WARN),
+                                .color(w::warn()),
                         );
                         if ui.button(l10n::text(loc, Key::BtnCheckAgain)).clicked() {
                             act = Act::Recheck;
@@ -4322,13 +4608,16 @@ pub fn style(ctx: &egui::Context) {
 }
 
 pub fn style_with(ctx: &egui::Context, compact: bool) {
-    ctx.set_visuals(egui::Visuals::dark());
+    apply_style(ctx, &crate::theme::active(), compact);
+}
+
+/// Apply one palette's `Visuals` plus the density spacing. Split from
+/// `style_with` so a theme change can repaint immediately and so tests can
+/// style a context for a given palette without touching the thread's active
+/// theme.
+pub fn apply_style(ctx: &egui::Context, p: &crate::theme::Palette, compact: bool) {
+    ctx.set_visuals(crate::theme::visuals(p, crate::theme::active_is_light()));
     ctx.global_style_mut(|s| {
-        s.visuals.panel_fill = w::BG;
-        s.visuals.window_fill = w::BOX;
-        s.visuals.selection.bg_fill = w::SELECTION;
-        s.visuals.extreme_bg_color = w::BG;
-        s.visuals.faint_bg_color = Color32::from_rgb(0x1b, 0x1f, 0x26);
         // Density is a spacing constant only — zero per-frame cost.
         s.spacing.item_spacing = if compact {
             egui::vec2(4.0, 2.0)
@@ -5436,11 +5725,11 @@ mod tests {
             })
         };
         assert!(
-            under(w::LINE, w::TITLE_RULE),
+            under(w::line(), w::TITLE_RULE),
             "missing LINE rule under the title: {fills:?}"
         );
         assert!(
-            under(w::ACCENT, 1.0),
+            under(w::accent(), 1.0),
             "missing ACCENT hairline under the title"
         );
     }
@@ -6151,6 +6440,237 @@ mod tests {
         );
         // The dismissal key is the normalized label, not the raw wire string.
         assert_eq!(app.cfg.agent_update_dismissed, "v0.2.8");
+    }
+
+    // ------------------------------------------------------------ themes ---
+
+    /// A temp dir standing in for `%APPDATA%/ebbtop`, removed on drop.
+    struct ThemeDir(std::path::PathBuf);
+
+    impl ThemeDir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!(
+                "ebbtop-theme-pane-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).expect("temp dir");
+            Self(d)
+        }
+        fn themes(&self) -> std::path::PathBuf {
+            self.0.join("themes")
+        }
+        fn config(&self) -> std::path::PathBuf {
+            self.0.join("config.json")
+        }
+    }
+
+    impl Drop for ThemeDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The pane applies a pick on the next frame, persists only the id, and a
+    /// restart reads it back: the round trip an upgrade has to survive.
+    #[test]
+    fn theme_pane_pick_applies_persists_and_survives_a_restart() {
+        let tmp = ThemeDir::new("pick");
+        store::set_test_config(Some(tmp.config()));
+        crate::theme::set_active(crate::theme::DARK, false);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        fake_state(&app, client::now_ms());
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (960.0f32, 1000.0f32);
+        frame(&ctx, &mut app, w, h, vec![]);
+        let mut shapes = frame(&ctx, &mut app, w, h, vec![]);
+        // The Settings window auto-sizes from wrapped content, so the row can
+        // still be settling: move, re-read the row from that very frame, and
+        // only then press. A click aimed at a stale rect misses the widget.
+        let mut target = egui::Pos2::ZERO;
+        for _ in 0..4 {
+            target = text_rects(&shapes)
+                .into_iter()
+                .find(|(s, _)| s == "Light")
+                .unwrap_or_else(|| panic!("no Light row: {:?}", texts(&shapes)))
+                .1
+                .center();
+            shapes = frame(
+                &ctx,
+                &mut app,
+                w,
+                h,
+                vec![egui::Event::PointerMoved(target)],
+            );
+        }
+        let btn = |pressed: bool| egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut app, w, h, vec![btn(true)]);
+        frame(&ctx, &mut app, w, h, vec![btn(false)]);
+        let after = frame(&ctx, &mut app, w, h, vec![]);
+
+        assert_eq!(
+            app.cfg.theme, "light",
+            "the pick must be recorded in config"
+        );
+        // The palette is live, not deferred: what the next frame draws is the
+        // light scheme's page colour.
+        assert_eq!(
+            crate::theme::active().bg,
+            crate::theme::LIGHT.bg,
+            "the active palette must be the picked theme"
+        );
+        // The window is repainted in it, not just the stored id.
+        let panel = fill_rects(&after)
+            .into_iter()
+            .find(|(r, c)| *c == crate::theme::LIGHT.bg && r.width() > 100.0);
+        assert!(
+            panel.is_some(),
+            "the frame after the pick must paint the light page fill"
+        );
+        // Only the id is written: no colour ever enters config.json.
+        let saved = std::fs::read_to_string(tmp.config()).expect("config written");
+        assert!(saved.contains("\"theme\": \"light\""), "{saved}");
+        assert!(!saved.contains('#'), "no colour in config.json: {saved}");
+
+        // A restart: a fresh App reads the stored id and comes up light.
+        crate::theme::set_active(crate::theme::DARK, false);
+        let app = App::with(
+            store::load_config(),
+            Some("t".into()),
+            TokenSource::Env,
+            None,
+        );
+        assert_eq!(app.cfg.theme, "light");
+        assert_eq!(
+            crate::theme::active().bg,
+            crate::theme::LIGHT.bg,
+            "a restart must come up in the stored theme"
+        );
+        store::set_test_config(None);
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
+    /// A hand-written theme file is listed without a rebuild, `Reload` picks up
+    /// an edit to a file already loaded, and both survive in the pane's list.
+    #[test]
+    fn theme_pane_lists_a_user_file_and_reload_sees_an_edit() {
+        let tmp = ThemeDir::new("user");
+        store::set_test_config(Some(tmp.config()));
+        std::fs::create_dir_all(tmp.themes()).unwrap();
+        // A theme whose page is unmistakably not the default: pure red.
+        let mut red = crate::theme::DARK;
+        red.bg = egui::Color32::from_rgb(0x40, 0x00, 0x00);
+        std::fs::write(tmp.themes().join("my-red.json"), red.to_json()).unwrap();
+
+        // `App::with` seeds from config; `reload_themes` is what the pane's
+        // Reload button calls, and what `App::new` calls at launch.
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(app.theme_errors.len(), 0, "{:?}", app.theme_errors);
+        let listed = app.themes.iter().any(|t| t.id == "my-red");
+        assert!(listed, "a user theme must be listed without a rebuild");
+
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            t.iter().any(|x| x.contains("my-red")),
+            "the user theme name must be drawn: {t:?}"
+        );
+
+        // Edit the file, then reload: the new colour is what the pick applies.
+        let mut blue = crate::theme::DARK;
+        blue.bg = egui::Color32::from_rgb(0x00, 0x00, 0x40);
+        std::fs::write(tmp.themes().join("my-red.json"), blue.to_json()).unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        let i = crate::theme::resolve(&app.themes, "my-red");
+        app.apply_theme(&egui::Context::default(), i);
+        assert_eq!(
+            crate::theme::active().bg,
+            egui::Color32::from_rgb(0x00, 0x00, 0x40),
+            "reload must pick up an edit to an already-loaded file"
+        );
+        assert_eq!(app.cfg.theme, "my-red");
+
+        // Reload with the edited theme already active must restyle egui too:
+        // the window fill and panel fill follow the new file, not the old one.
+        let ctx = egui::Context::default();
+        app.apply_theme(&ctx, i);
+        let mut green = crate::theme::DARK;
+        green.bg = egui::Color32::from_rgb(0x00, 0x40, 0x00);
+        std::fs::write(tmp.themes().join("my-red.json"), green.to_json()).unwrap();
+        app.reload_and_restyle(&ctx, Some(tmp.themes()));
+        assert_eq!(
+            ctx.global_style().visuals.panel_fill,
+            egui::Color32::from_rgb(0x00, 0x40, 0x00),
+            "Reload must rebuild the egui Visuals from the edited active theme"
+        );
+        store::set_test_config(None);
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
+    /// A malformed file never reaches the palette: the app stays on the default
+    /// and the pane names the file and the problem. Missing key and bad hex are
+    /// both rejected whole, not defaulted colour by colour.
+    #[test]
+    fn theme_pane_reports_a_bad_file_and_stays_on_the_default() {
+        let tmp = ThemeDir::new("bad");
+        store::set_test_config(Some(tmp.config()));
+        std::fs::create_dir_all(tmp.themes()).unwrap();
+        std::fs::write(tmp.themes().join("truncated.json"), "{\"bg\": \"#101216\"").unwrap();
+        let mut missing = crate::theme::DARK.to_json();
+        // Drop one key: the file must be refused, not filled in.
+        missing = missing.replace("  \"accent\": \"#5fb3e6\",\n", "");
+        missing = missing.replace("  \"accent\": \"#5fb3e6\"\n", "");
+        std::fs::write(tmp.themes().join("missing-key.json"), &missing).unwrap();
+        std::fs::write(
+            tmp.themes().join("bad-hex.json"),
+            crate::theme::DARK.to_json().replace("#5fb3e6", "#5fb3zz"),
+        )
+        .unwrap();
+
+        crate::theme::set_active(crate::theme::DARK, false);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(app.theme_errors.len(), 3, "{:?}", app.theme_errors);
+        assert_eq!(
+            app.themes.len(),
+            crate::theme::BUILTIN.len(),
+            "a broken file adds no theme"
+        );
+        assert_eq!(
+            crate::theme::active().bg,
+            crate::theme::DARK.bg,
+            "a broken file must leave the app on the default palette"
+        );
+
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        let t = render(&mut app, 960.0, 1000.0);
+        for name in ["truncated.json", "missing-key.json", "bad-hex.json"] {
+            assert!(
+                t.iter().any(|x| x.contains(name)),
+                "{name} must be named in the pane: {t:?}"
+            );
+        }
+        assert!(
+            t.iter().any(|x| x.contains("accent")),
+            "the missing key must be named: {t:?}"
+        );
+        store::set_test_config(None);
     }
 
     #[test]
@@ -7292,6 +7812,29 @@ mod tests {
             app.pair_new = Some(Pairing::for_address("k-server", "ws://10.0.0.164:45976/ws"));
             shot(&dir, "ebbtop-960x1040-settings-pair.png", app);
         }
+
+        // ---- Themes (issue #40): one dashboard frame per shipped scheme ---
+        // The palette is set before `shot` builds the harness, and `style()` in
+        // the closure reads the active one, so each PNG is the real scheme.
+        for b in crate::theme::BUILTIN {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            fake_state(&app, client::now_ms());
+            // `App::with` seeds the palette from config (dark); switch to the
+            // scheme this shot is for.
+            crate::theme::set_active(b.palette, b.id == "light");
+            shot(&dir, &format!("ebbtop-960x1040-theme-{}.png", b.id), app);
+        }
+        // The Theme pane itself, back on the default palette.
+        {
+            crate::theme::set_active(crate::theme::DARK, false);
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            fake_state(&app, client::now_ms());
+            app.settings_open = true;
+            app.settings_tab = SettingsTab::Theme;
+            shot(&dir, "ebbtop-960x1040-settings-theme.png", app);
+        }
     }
 
     /// Microsoft Store listing screenshots, 1366x768 (the Store's desktop
@@ -7653,6 +8196,286 @@ mod tests {
             !t2.iter().any(|x| x.contains("hindsight-api")),
             "unrelated row still listed: {t2:?}"
         );
+    }
+
+    /// Three groups whose memory, PID-count, CPU and label orders all differ,
+    /// so a sort by the wrong field cannot pass by accident.
+    ///
+    /// | key | pids | cpu | mem |
+    /// |---|---|---|---|
+    /// | alpha | 2 | 1.0 | 300 MiB |
+    /// | bravo | 3 | 9.0 | 100 MiB |
+    /// | charlie | 1 | 5.0 | 200 MiB |
+    fn sortable_workloads(app: &App, now: u64) {
+        const ID: &str = "65326a2caf20c491810c381f5b09e81c74c0fef5819e05ddd4205ec0335d25d7";
+        let base = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let mk = |pid: u32, name: &str, cg: String, cpu: f32, mem: u64| Process {
+            pid,
+            name: name.into(),
+            cpu_usage: cpu,
+            mem_bytes: mem,
+            user: "kyler".into(),
+            state: "Sleeping".into(),
+            start_time_ms: 1_700_000_000_000 + pid as u64,
+            cgroup: cg,
+        };
+        let rows = vec![
+            mk(
+                1001,
+                "p-alpha-1",
+                format!("{base}/alpha.service"),
+                1.0,
+                300 << 20,
+            ),
+            mk(
+                1002,
+                "p-alpha-2",
+                format!("{base}/alpha.service/runtime"),
+                0.0,
+                0,
+            ),
+            mk(
+                9001,
+                "p-bravo-1",
+                format!("{base}/bravo.service/libpod-payload-{ID}"),
+                9.0,
+                100 << 20,
+            ),
+            mk(9002, "p-bravo-2", format!("{base}/bravo.service"), 0.0, 0),
+            mk(9003, "p-bravo-3", format!("{base}/bravo.service"), 0.0, 0),
+            mk(
+                7001,
+                "p-charlie-1",
+                format!("{base}/charlie.service"),
+                5.0,
+                200 << 20,
+            ),
+        ];
+        let shared = app.shared();
+        let mut s = shared.lock().unwrap();
+        s.apply(Event::Connected, now);
+        s.apply(
+            Event::Processes {
+                p: Processes {
+                    process_count: rows.len() as u64,
+                    rows,
+                    sampled_at_ms: now,
+                },
+                recv_ms: now,
+            },
+            now,
+        );
+    }
+
+    /// The three workload labels in draw order with their rects. The workloads
+    /// pane is drawn above the process table, so the first three are its rows
+    /// and the rest are the table's Workload cells.
+    fn workload_cells(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text().to_string();
+                    if matches!(txt.as_str(), "alpha" | "bravo" | "charlie") {
+                        out.push((txt, t.visual_bounding_rect()));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out.sort_by(|a, b| {
+            a.1.top()
+                .total_cmp(&b.1.top())
+                .then_with(|| a.1.left().total_cmp(&b.1.left()))
+        });
+        out
+    }
+
+    fn pane_order(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        workload_cells(shapes)
+            .into_iter()
+            .take(3)
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    fn proc_workload_column(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        workload_cells(shapes)
+            .into_iter()
+            .skip(3)
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// Click the header whose text starts with `prefix` (`nth` occurrence, so
+    /// the workloads pane's Workload header and the table's can be aimed at
+    /// separately) and return the frame after the click lands.
+    fn click_header(
+        ctx: &egui::Context,
+        app: &mut App,
+        w: f32,
+        h: f32,
+        prefix: &str,
+        nth: usize,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let shapes = frame(ctx, app, w, h, vec![]);
+        let centre = text_rects(&shapes)
+            .into_iter()
+            .filter(|(s, _)| s.starts_with(prefix))
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no {prefix:?} header: {:?}", texts(&shapes)))
+            .1
+            .center();
+        let btn = |pressed: bool| egui::Event::PointerButton {
+            pos: centre,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(ctx, app, w, h, vec![egui::Event::PointerMoved(centre)]);
+        frame(ctx, app, w, h, vec![btn(true)]);
+        frame(ctx, app, w, h, vec![btn(false)]);
+        // The click lands on the release frame, which still draws the old
+        // order; read the frame after it.
+        frame(ctx, app, w, h, vec![])
+    }
+
+    /// Issue #42: every Workloads header sorts the pane, a second click on the
+    /// active header reverses it, and the glyph/accent follow the active key.
+    /// The order is read from rendered text, and the click must not touch
+    /// `workload_filter` (row clicks still filter; header clicks only sort).
+    #[test]
+    fn workload_headers_sort_the_pane_and_leave_the_filter_alone() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        let now = client::now_ms();
+        app.onboard = None;
+        sortable_workloads(&app, now);
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (1200.0f32, 1000.0f32);
+
+        // Fresh launch: memory descending, exactly the order
+        // `group_by_workload` produces, with the glyph on the active headers.
+        let first = frame(&ctx, &mut app, w, h, vec![]);
+        assert_eq!(pane_order(&first), ["alpha", "charlie", "bravo"]);
+        let t = texts(&first);
+        assert!(t.iter().any(|x| x == "MEM%▼"), "active MEM% header: {t:?}");
+        assert!(t.iter().any(|x| x == "MEM▼"), "active MEM header: {t:?}");
+        assert!(t.iter().any(|x| x == "Workload"), "inactive header: {t:?}");
+
+        // Workload header: text defaults A-Z, second click reverses.
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 0);
+        assert_eq!(pane_order(&after), ["alpha", "bravo", "charlie"]);
+        assert!(texts(&after).iter().any(|x| x == "Workload▲"));
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 0);
+        assert_eq!(pane_order(&after), ["charlie", "bravo", "alpha"]);
+        assert!(texts(&after).iter().any(|x| x == "Workload▼"));
+
+        // PIDs: numbers default high-first.
+        let after = click_header(&ctx, &mut app, w, h, "PIDs", 0);
+        assert_eq!(pane_order(&after), ["bravo", "alpha", "charlie"]);
+        assert!(texts(&after).iter().any(|x| x == "PIDs▼"));
+
+        // CPU%: high-first, then reversed.
+        let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
+        assert_eq!(pane_order(&after), ["bravo", "charlie", "alpha"]);
+        let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
+        assert_eq!(pane_order(&after), ["alpha", "charlie", "bravo"]);
+        assert!(texts(&after).iter().any(|x| x == "CPU%▲"));
+
+        // MEM% and MEM are one key: clicking either sorts on memory, both
+        // headers carry the glyph, and the CPU header goes plain again.
+        let after = click_header(&ctx, &mut app, w, h, "MEM", 0);
+        assert_eq!(pane_order(&after), ["alpha", "charlie", "bravo"]);
+        let t = texts(&after);
+        assert!(t.iter().any(|x| x == "MEM%▼"), "MEM% follows MEM: {t:?}");
+        assert!(t.iter().any(|x| x == "MEM▼"), "MEM header: {t:?}");
+        // The pane's CPU header is the first CPU% text and must be plain.
+        let cpu_header = t
+            .iter()
+            .find(|x| x.starts_with("CPU%"))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(cpu_header, "CPU%", "the workloads CPU header must be plain");
+
+        assert_eq!(
+            app.workload_filter, None,
+            "a header click must not filter the table"
+        );
+        assert_eq!(app.wl_sort, view::WorkloadSortKey::Mem);
+        assert!(app.wl_desc, "memory sorts high-first");
+    }
+
+    /// The process table's Workload column sorts too (issue #42, item 5):
+    /// text A-Z by `workload_label`, reversed on a second click, with the
+    /// table's own sort state.
+    #[test]
+    fn process_workload_column_sorts_by_label() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        let now = client::now_ms();
+        app.onboard = None;
+        sortable_workloads(&app, now);
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (1200.0f32, 1000.0f32);
+        frame(&ctx, &mut app, w, h, vec![]);
+
+        // The workloads pane draws its own Workload header first, so the
+        // table's is the second occurrence of that text.
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 1);
+        assert_eq!(app.sort, SortKey::Workload);
+        assert!(!app.desc, "text defaults A-Z");
+        assert_eq!(
+            proc_workload_column(&after),
+            ["alpha", "alpha", "bravo", "bravo", "bravo", "charlie"],
+            "the table must order by workload label, pid tiebreak inside a group"
+        );
+
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 1);
+        assert!(app.desc, "second click reverses");
+        assert_eq!(
+            proc_workload_column(&after),
+            ["charlie", "bravo", "bravo", "bravo", "alpha", "alpha"]
+        );
+    }
+
+    /// Issue #42, narrow layout: below 640 px the Mem column is hidden, and the
+    /// visible headers still sort. Nothing is pinned to the missing column, so
+    /// the pane keeps working with four columns.
+    #[test]
+    fn workload_sort_works_in_the_narrow_layout() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        let now = client::now_ms();
+        app.onboard = None;
+        sortable_workloads(&app, now);
+        let ctx = egui::Context::default();
+        style(&ctx);
+        // Narrow but tall: width under the 640 px breakpoint, height above the
+        // 240 px bail so the pane is drawn at all.
+        let (w, h) = (520.0f32, 1000.0f32);
+
+        let first = frame(&ctx, &mut app, w, h, vec![]);
+        let t = texts(&first);
+        assert!(
+            !t.iter().any(|x| x == "MEM" || x == "MEM▼" || x == "MEM▲"),
+            "the Mem column must be hidden at 520 px: {t:?}"
+        );
+        assert_eq!(pane_order(&first), ["alpha", "charlie", "bravo"]);
+
+        // The default key is Mem, whose own column is hidden here; MEM% shares
+        // that key, so it carries the glyph and the order still reads as
+        // memory-descending.
+        assert!(
+            t.iter().any(|x| x == "MEM%▼"),
+            "the memory key must still show on MEM%: {t:?}"
+        );
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 0);
+        assert_eq!(pane_order(&after), ["alpha", "bravo", "charlie"]);
+        let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
+        assert_eq!(pane_order(&after), ["bravo", "charlie", "alpha"]);
+        assert_eq!(app.workload_filter, None);
     }
 
     // ---- Linked tables: group scroll, independent inner scrolls, hover ----
