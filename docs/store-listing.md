@@ -241,7 +241,7 @@ Linux 代理程式現在可安裝在較舊的主機上：glibc 2.31 或更新版
 ## What's new in this version
 
 Applies to the 0.4.1 submission (the Store still serves 0.3.2). Partner
-Center's What's new field takes 1500 characters; the block below is 1483. The
+Center's What's new field takes 1500 characters; the block below is 1497. The
 0.3.2 first-release summary is kept under "Previous releases" so a
 reviewer can see what the live Store build carries. The block lists the
 0.4.0 and 0.4.1 client features a Store user gains; it is not a full
@@ -251,7 +251,7 @@ changelog, because the field has room for the highlights only.
 Themes, sortable workloads with container names, a Settings shortcut, a host and its token in one place, and quieter read-only pairing.
 
 - Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved. Add your own as JSON files in the themes folder; a broken file is never applied and is reported in one line. User themes are not contrast-checked.
-- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, and Mem in a wide window) to sort, and again to reverse; the process table's Workload column sorts too, and header clicks sort both. Workloads still opens biggest memory first.
+- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, and Mem in a wide window) to sort, and again to reverse; the process table's Workload column sorts too (wide window), and header clicks sort both. Workloads still opens biggest memory first.
 - Container names. A rootless podman container shows its name, not libpod-<id>, in Workloads and the process table, and both sort by it.
 - Ctrl+, (Cmd+, on macOS) opens Settings, works while a text field has focus, types no comma, and the hover text names it.
 - A host and its token in one place: the Sources add row takes both. If the credential store refuses the token, the app keeps it for the session or says so.
@@ -285,7 +285,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 1483, zh-CN 667, zh-TW 696 characters against the 1500 limit,
+Measured: en-US 1497, zh-CN 667, zh-TW 696 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
