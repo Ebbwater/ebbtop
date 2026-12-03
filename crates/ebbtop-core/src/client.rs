@@ -1023,6 +1023,7 @@ mod tests {
             Event::Connecting { .. } => "connecting".into(),
             Event::Connected => "connected".into(),
             Event::Disks { .. } => "disks".into(),
+            Event::ContainerLabels { .. } => "labels".into(),
         });
     }
 
