@@ -1504,7 +1504,7 @@ fn a11y_token_fields_are_named_and_the_gate_is_reflected() {
     assert!(
         f.texts
             .iter()
-            .any(|t| t.contains("the token field unlocks once a source has a stored credential")),
+            .any(|t| t.contains("the token field unlocks once there is a source")),
         "the gate's reason is not drawn: {:?}",
         f.texts
     );

@@ -346,8 +346,8 @@ pub struct App {
     /// Sources tab: normalized URL of every source whose own `Test` came back
     /// green this session. Session-only by design (issue 39 comment): a
     /// persisted "verified" flag would survive a token rotation on the agent.
-    /// The Connection tab's credential gate reads this together with the
-    /// active source's stored credential.
+    /// Shown as the per-source "tested" mark; it no longer gates the Connection
+    /// tab, which opens as soon as a source exists.
     source_test_ok: HashSet<String>,
     /// Last failed Test for a saved source (Sources tab), classified.
     source_failure: Option<client::Diagnosis>,
@@ -2884,23 +2884,25 @@ impl App {
     }
 
     /// The Connection tab's credential gate, derived and never persisted
-    /// (issue 39 + its comment). Satisfied when
+    /// (issue 39 + its comment, corrected for review finding 2). Satisfied
+    /// whenever at least one source exists.
     ///
-    /// * the active source already resolves a credential — `TokenSource` is not
-    ///   `Missing` (`Env`/`Keyring` hold a value; `Error` means the store is
-    ///   broken, and the field is that user's only way to re-enter one), **or**
-    /// * some source has had a green `Test` this session (recorded per URL, so
-    ///   a later failure elsewhere cannot close it again).
+    /// The first cut gated on "the active source resolves a credential, or some
+    /// source passed a `Test` this session". That read well but walled off the
+    /// only path to a first credential: a host added with a blank token has no
+    /// stored credential, the Connection field was disabled, and a `Test`
+    /// cannot pass without a token — so the source was stuck with nothing to
+    /// connect with. The gate also protected nothing: it hid the field exactly
+    /// in the state where the credential exists (the only state where it can be
+    /// overwritten), and showed it where there is nothing to overwrite.
     ///
-    /// With **no source at all** the gate is closed unconditionally: that is the
-    /// fresh-install state the issue is about, and adding a host is the Sources
-    /// tab's job. An existing working install therefore unlocks on launch with
-    /// no Test, which is the upgrade-safety half of the rule.
+    /// What it is for is the fresh install: with zero sources there is no
+    /// target to save onto, and adding the first host is the Sources pane's
+    /// job. So the rule is closed with zero sources and open otherwise — a
+    /// source that has never had a credential needs its first one entered, and
+    /// there is nothing there to lose.
     fn connection_token_gate(&self) -> bool {
-        if self.cfg.active_source().is_none() {
-            return false;
-        }
-        self.token_src != TokenSource::Missing || !self.source_test_ok.is_empty()
+        !self.cfg.sources.is_empty()
     }
 
     /// Wizard connection test: validates the fields, then probes once.
@@ -4297,10 +4299,11 @@ impl App {
             });
             ui.add_space(4.0);
         }
-        // The credential gate (issue 39): derived, never persisted. It is
-        // satisfied when the active source already has a stored credential or
-        // when a source has had a green Test this session, so an existing
-        // install unlocks on launch with no Test and a fresh one does not.
+        // The credential gate (issue 39, corrected for review finding 2): it is
+        // closed only with zero sources, where Save has nothing to write onto
+        // and adding the first host is the Sources pane's job. Any source opens
+        // it, because a source that has never had a credential needs its first
+        // one entered here and there is nothing to overwrite.
         let gate = self.connection_token_gate();
         egui::Grid::new("conn")
             .num_columns(2)
@@ -6890,7 +6893,7 @@ mod tests {
             "the empty state must still say where to add a host:\n{j}"
         );
         assert!(
-            j.contains("the token field unlocks once a source has a stored credential"),
+            j.contains("the token field unlocks once there is a source"),
             "the gate has no one-line reason:\n{j}"
         );
 
@@ -6936,29 +6939,61 @@ mod tests {
         app.settings_tab = SettingsTab::Connection;
         let j = joined(&render(&mut app, 960.0, 1000.0));
         assert!(
-            !j.contains("the token field unlocks once a source has a stored credential"),
+            !j.contains("the token field unlocks once there is a source"),
             "the reason must be gone when the gate is open:\n{j}"
         );
         assert!(creds.borrow().iter().any(|(u, _)| u == "k-server"));
         clear_isolated_state(&dir);
     }
 
-    /// A source that exists but has no credential, with no green Test, keeps
-    /// the gate closed: it is not "zero sources" that locks the field but "no
-    /// credential anywhere".
+    /// Review finding 2: a host added with a blank token used to be a dead
+    /// end — no credential stored, the Connection field gated shut, and a Test
+    /// that cannot pass without a token. The field is open for a source that
+    /// exists, so its first credential can still be entered, and Save stores it
+    /// under that source's name.
     #[test]
-    fn a_sourceless_credential_keeps_the_gate_closed() {
-        let (_creds, dir) = isolated_state("gate-nocred");
-        let mut app = App::with(two_source_cfg(), None, TokenSource::Missing, None);
+    fn a_blank_token_source_is_given_its_first_credential_in_the_connection_tab() {
+        let (creds, dir) = isolated_state("gate-nocred");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
         app.onboard = None;
         app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 1, "the host was added");
+        assert_eq!(
+            store::load_token_for("lab").0,
+            None,
+            "a blank token must store nothing"
+        );
+
+        // A source that has never had a credential needs its first one: the
+        // field is open, not gated, because there is nothing to overwrite.
+        assert!(
+            app.connection_token_gate(),
+            "a source with no credential must still be able to receive one"
+        );
         app.settings_tab = SettingsTab::Connection;
-        assert!(!app.connection_token_gate());
         let j = joined(&render(&mut app, 960.0, 1000.0));
         assert!(
-            j.contains("the token field unlocks once a source has a stored credential"),
-            "the gate has no reason with a source but no credential:\n{j}"
+            !j.contains("the token field unlocks once there is a source"),
+            "the field must not show the add-a-source reason with one source:\n{j}"
         );
+
+        app.token_edit = issued_token();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the first credential must land under the source's name"
+        );
+        assert_eq!(app.token_src, TokenSource::Keyring);
+        assert!(
+            app.token.as_deref() == Some(issued_token().as_str()),
+            "the session must use the token it just stored"
+        );
+        assert!(creds.borrow().iter().any(|(u, _)| u == "lab"));
         clear_isolated_state(&dir);
     }
 
@@ -7048,9 +7083,10 @@ mod tests {
     }
 
     /// A blank token is allowed: add now, paste later. The source is added
-    /// with no credential and the gate stays closed (no Test either).
+    /// with no credential, and the Connection field stays open so that "paste
+    /// later" is actually reachable (review finding 2).
     #[test]
-    fn sources_add_row_accepts_a_blank_token_and_leaves_the_gate_closed() {
+    fn sources_add_row_accepts_a_blank_token_and_keeps_the_field_open() {
         let (_creds, dir) = isolated_state("add-no-token");
         let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
         app.onboard = None;
@@ -7066,8 +7102,8 @@ mod tests {
             "a blank token must store nothing"
         );
         assert!(
-            !app.connection_token_gate(),
-            "an un-credentialed source with no Test keeps the gate closed"
+            app.connection_token_gate(),
+            "a source that exists must be able to receive its first credential"
         );
         clear_isolated_state(&dir);
     }
@@ -7355,6 +7391,15 @@ mod tests {
         assert!(
             env.connection_token_gate(),
             "an env token is a credential the client reads"
+        );
+
+        // A source with no credential is open too (review finding 2): the field
+        // is how the first one gets entered.
+        let mut bare = App::with(two_source_cfg(), None, TokenSource::Missing, None);
+        bare.onboard = None;
+        assert!(
+            bare.connection_token_gate(),
+            "a source with no credential must be able to receive its first one"
         );
 
         // Zero sources never opens the field, even with a green Test record:
