@@ -324,9 +324,11 @@ A separate workflow's conclusion cannot affect it:
    windows-build run whose `head_branch` is a `vX.Y.Z` tag, and only when
    `vars.STORE_PUBLISH_ENABLED == 'true'`. It re-reads the run object: a run
    that was not a tag push (a manual dispatch) or whose ref is not a `vX.Y.Z`
-   tag is skipped with a notice; a run from another repository or fork, a
-   failed run, or a tag that no longer resolves to the run's `head_sha` is
-   refused (a red `store-publish` run, never a publish).
+   tag is skipped with a notice; a run from another repository or fork, or a
+   tag that no longer resolves to the run's `head_sha`, is refused (a red
+   `store-publish` run, never a publish). A failed windows-build never starts
+   the automatic job (its condition requires success); dispatching
+   `store-publish.yml` by hand with a failed run's id is refused.
 3. **Credential preflight.** If the variable is set but a required secret is
    empty, the first step names each missing key (by name, never a value) in the
    run summary and ends the publish path with success.
