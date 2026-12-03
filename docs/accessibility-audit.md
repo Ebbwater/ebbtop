@@ -355,7 +355,7 @@ reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
 | What | Evidence |
 |---|---|
 | Every screen builds a complete tree; every named control has an accessible name | `a11y_every_screen_exposes_named_controls` |
-| Text fields are named — the wizard's Name/URL/token, Settings' source (Name/URL/Token) and connection fields, the filter, the pairing code, `Top height` | same test (this slice added the labels; before it the ten text fields were named only by hint text that disappears on typing, and the `Top height` slider had no name) |
+| Text fields are named — the wizard's Name/URL/token, Settings' source (Name/URL/Token) and connection fields, the filter, the pairing code, `Top height` | same test (this slice added the labels; before it the ten text fields of the time were named only by hint text that disappears on typing, and the `Top height` slider had no name) |
 | The Connection tab's token field is disabled only while there is no source, and the tree says so (`disabled`) with a one-line reason drawn beside it | `a11y_token_fields_are_named_and_the_gate_is_reflected` |
 | The Sources add row's token field is a `PasswordInput` reached by Tab with its own accessible name, and its value never reaches the tree | `a11y_token_fields_are_named_and_the_gate_is_reflected` |
 | Buttons, check boxes, combo boxes, sliders, windows expose role + name | same test; window titles (`Welcome to EbbTop`, `Settings`, `Kill process`, `Update available`) are in the tree |

@@ -1510,7 +1510,7 @@ fn a11y_token_fields_are_named_and_the_gate_is_reflected() {
         f.texts
     );
 
-    // Connection, stored credential: enabled, same name and role.
+    // Connection, one source exists: enabled, same name and role.
     let mut w = Walk::new();
     let mut app = App::with(
         two_source_cfg(),

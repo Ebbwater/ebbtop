@@ -2946,7 +2946,8 @@ impl App {
         }
     }
 
-    /// A normalized URL the Sources tab has connected to successfully. The gate
+    /// Whether the Sources tab has connected to this normalized URL
+    /// successfully this session (drives the row's green "tested" mark).
     fn is_probe_green(&self, url: &str) -> bool {
         self.source_test_ok.contains(url)
     }
@@ -4022,9 +4023,8 @@ impl App {
                         .on_hover_text(l10n::text(loc, Key::LabelAgentVersion));
                 }
                 // A green Test this session is a per-source fact, so the row
-                // that passed says so — the same record the Connection gate
-                // reads, and proof the gate is measurable per source (the
-                // shared source_msg could not show this).
+                // that passed says so (the shared source_msg could not show
+                // which source it was about).
                 if self.is_probe_green(&url) {
                     ui.label(
                         RichText::new(l10n::text(loc, Key::TestPassed))
@@ -7602,7 +7602,8 @@ mod tests {
     }
 
     /// The enabled field still overwrites the active source's token, and a
-    /// store refusal keeps it for the session through `TokenSessionOnly`.
+    /// store refusal keeps it for the session (`TokenSource::Error`, with the
+    /// `TokenSessionOnly` note).
     #[test]
     fn an_open_gate_still_overwrites_the_active_token() {
         let (creds, dir) = isolated_state("gate-overwrite");
