@@ -1,6 +1,7 @@
 //! The window. Reads shared `State`, which the client task updates.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -304,11 +305,23 @@ pub struct App {
     settings_msg: Option<String>,
     source_name_edit: String,
     source_url_edit: String,
+    /// Token typed in the Sources add row. Never rendered, never logged: it
+    /// goes to the OS credential store under the new source's name and is
+    /// cleared either way once `Add` has run.
+    source_token_edit: String,
     source_msg: Option<String>,
+    /// Sources tab: normalized URL of every source whose own `Test` came back
+    /// green this session. Session-only by design (issue 39 comment): a
+    /// persisted "verified" flag would survive a token rotation on the agent.
+    /// The Connection tab's credential gate reads this together with the
+    /// active source's stored credential.
+    source_test_ok: HashSet<String>,
     /// Last failed Test for a saved source (Sources tab), classified.
     source_failure: Option<client::Diagnosis>,
-    /// In-flight connection test (Settings Sources tab).
+    /// In-flight connection test (Settings Sources tab) and the normalized URL
+    /// it was started for, so a green result can be recorded per source.
     test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    test_for: Option<String>,
     testing: bool,
     onboard: Option<Onboard>,
     kill_confirm: Option<KillConfirm>,
@@ -533,9 +546,12 @@ impl App {
             settings_msg: None,
             source_name_edit: String::new(),
             source_url_edit: String::new(),
+            source_token_edit: String::new(),
             source_msg: None,
+            source_test_ok: HashSet::new(),
             source_failure: None,
             test_rx: None,
+            test_for: None,
             testing: false,
             onboard: if first_run {
                 Some(Onboard::default())
@@ -2714,6 +2730,7 @@ impl App {
         let url = s.url.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.test_rx = Some(rx);
+        self.test_for = Some(url.clone());
         self.testing = true;
         self.source_msg = None;
         self.source_failure = None;
@@ -2721,6 +2738,26 @@ impl App {
             let r = client::probe_once(&url, token.as_deref(), Duration::from_secs(5)).await;
             let _ = tx.send(r.map(|ok| ok.hostname));
         });
+    }
+
+    /// A normalized URL the Sources tab has connected to successfully. The gate
+    /// reads this per source, so a later failed Test on another source cannot
+    /// erase a green one.
+    fn is_probe_green(&self, url: &str) -> bool {
+        self.source_test_ok.contains(url)
+    }
+
+    /// The Connection tab's credential gate, derived and never persisted
+    /// (issue 39 comment): satisfied when the active source already has a
+    /// stored credential, or when some source has had a green `Test` this
+    /// session. A fresh install and an un-credentialed source therefore keep
+    /// the token field locked, while an existing working install unlocks it on
+    /// launch with no Test needed.
+    fn connection_token_gate(&self) -> bool {
+        if self.token_src != TokenSource::Missing {
+            return true;
+        }
+        !self.source_test_ok.is_empty()
     }
 
     /// Wizard connection test: validates the fields, then probes once.
@@ -2843,6 +2880,46 @@ impl App {
         self.onboard = None;
         self.start_client(ctx);
         self.update_title(ctx);
+    }
+
+    /// The Sources add row's `Add`: store the source, then its credential under
+    /// that name, so one pane finishes the job (issue 39). A blank token is
+    /// allowed — the host is added and the credential can be pasted later in the
+    /// Connection tab once the gate is satisfied by a green Test. The token is
+    /// never rendered: it goes to the OS store and the field is cleared either
+    /// way. A store refusal keeps it for this session through the existing
+    /// `TokenSessionOnly` path rather than dropping it silently.
+    fn commit_new_source(&mut self, ctx: &egui::Context) {
+        let loc = self.loc();
+        let name = self.source_name_edit.trim().to_string();
+        let url = self.source_url_edit.clone();
+        let token = client::clean_token(&self.source_token_edit);
+        if let Err(e) = self.add_source(&name, &url) {
+            // The typed values stay so the user fixes one field instead of
+            // retyping all three.
+            self.source_msg = Some(e);
+            return;
+        }
+        self.source_name_edit.clear();
+        self.source_url_edit.clear();
+        self.source_token_edit.clear();
+        self.source_msg = Some(l10n::fmt(loc, Key::AddedSource, &[&name]));
+        if !token.is_empty() {
+            match store::save_token_for(&name, &token) {
+                Ok(()) => {}
+                Err(e) => {
+                    self.source_msg =
+                        Some(l10n::fmt(loc, Key::TokenSessionOnly, &[&e.to_string()]));
+                    store::append_log("source add: token kept for this session only");
+                }
+            }
+        }
+        let _ = store::save_config(&self.cfg);
+        // A first source becomes active: connect to it now. A second host must
+        // not bounce the client that is already live.
+        if self.cfg.sources.len() == 1 {
+            self.use_active_source(ctx);
+        }
     }
 
     /// Write an issued token to the existing per-host credential store under
@@ -3402,13 +3479,23 @@ impl App {
                 Some(r) => {
                     self.testing = false;
                     self.test_rx = None;
+                    // The URL this test was started for, not whatever the
+                    // active source is now: a switch mid-test must not mark
+                    // the wrong source green.
+                    let tested = self.test_for.take();
                     match r {
                         Ok(host) => {
+                            if let Some(u) = tested {
+                                self.source_test_ok.insert(u);
+                            }
                             self.source_failure = None;
                             self.source_msg =
                                 Some(l10n::fmt(self.loc(), Key::ConnectedTo, &[&host]));
                         }
                         Err(e) => {
+                            if let Some(u) = tested {
+                                self.source_test_ok.remove(&u);
+                            }
                             let d = client::Diagnosis::from_error(&client::redact(
                                 e,
                                 self.token.as_deref(),
@@ -3549,6 +3636,11 @@ impl App {
             self.source_msg = Some(open_logs_note(loc, e));
         }
         ui.separator();
+        // Two rows, not one: Name + URL + Add already fill the 620 px content
+        // width, so the token gets its own row under them (issue 39). Enter in
+        // the token field submits, so a keyboard user who pastes a token does
+        // not have to walk back up to `Add`.
+        let mut add_now = false;
         ui.horizontal(|ui| {
             ui.label(l10n::text(loc, Key::LabelName));
             ui.add(
@@ -3565,19 +3657,35 @@ impl App {
             )
             .accessible_name(l10n::text(loc, Key::AccessNewSourceUrl));
             if ui.button(l10n::text(loc, Key::BtnAdd)).clicked() {
-                let name = self.source_name_edit.clone();
-                let url = self.source_url_edit.clone();
-                match self.add_source(&name, &url) {
-                    Ok(()) => {
-                        self.source_name_edit.clear();
-                        self.source_url_edit.clear();
-                        self.source_msg = Some(l10n::fmt(loc, Key::AddedSource, &[&name]));
-                        let _ = store::save_config(&self.cfg);
-                    }
-                    Err(e) => self.source_msg = Some(e),
-                }
+                add_now = true;
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(l10n::text(loc, Key::LabelToken));
+            let tok = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.source_token_edit)
+                        .password(true)
+                        .desired_width(220.0)
+                        .hint_text(l10n::text(loc, Key::HintAddToken)),
+                )
+                .accessible_name(l10n::text(loc, Key::AccessNewSourceToken));
+            if tok.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                add_now = true;
+            }
+            // Advisory only, and unchanged from the wizard's: an unusual shape
+            // never blocks the add (old and test tokens still connect).
+            if client::token_warning(&client::clean_token(&self.source_token_edit)).is_some() {
+                ui.label(
+                    RichText::new(l10n::text(loc, Key::TokenUnusual))
+                        .small()
+                        .color(w::WARN),
+                );
+            }
+        });
+        if add_now {
+            self.commit_new_source(ctx);
+        }
 
         // ---- Pair a new host (the wizard's flow, from Settings) ----------
         ui.add_space(6.0);
@@ -3879,6 +3987,11 @@ impl App {
             });
             ui.add_space(4.0);
         }
+        // The credential gate (issue 39): derived, never persisted. It is
+        // satisfied when the active source already has a stored credential or
+        // when a source has had a green Test this session, so an existing
+        // install unlocks on launch with no Test and a fresh one does not.
+        let gate = self.connection_token_gate();
         egui::Grid::new("conn")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -3892,7 +4005,12 @@ impl App {
                 .accessible_name(l10n::text(loc, Key::LabelAgentUrl));
                 ui.end_row();
                 ui.label(l10n::text(loc, Key::LabelToken));
-                ui.add(
+                // Disabled, not hidden: the field stays where it will be, and
+                // the reason below says what to do first. `ui.add_enabled`
+                // keeps the label visually and semantically disabled, and the
+                // value still never renders (password field either way).
+                ui.add_enabled(
+                    gate,
                     egui::TextEdit::singleline(&mut self.token_edit)
                         .password(true)
                         .desired_width(300.0)
@@ -3916,6 +4034,17 @@ impl App {
                 ui.label(RichText::new(v).monospace().small().color(w::DIM));
                 ui.end_row();
             });
+        // One line, not a bare grey box: the gate's reason names the action.
+        if !gate {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::text(loc, Key::TokenGateNoCredential))
+                        .small()
+                        .color(w::WARN),
+                )
+                .wrap(),
+            );
+        }
         ui.add_space(6.0);
         if let Some(p) = store::config_path() {
             ui.label(
@@ -3948,7 +4077,16 @@ impl App {
         if let Some(m) = &self.settings_msg {
             ui.label(RichText::new(m).color(w::WARN));
         }
-        if ui.button(l10n::text(loc, Key::BtnSaveReconnect)).clicked() {
+        // Save only means something for an existing source: with the gate
+        // closed there is nothing to save onto, so the button is disabled and
+        // the reason above says where to add the host.
+        if ui
+            .add_enabled(
+                self.cfg.active_source().is_some(),
+                egui::Button::new(l10n::text(loc, Key::BtnSaveReconnect)),
+            )
+            .clicked()
+        {
             save = true;
         }
         save
@@ -3958,43 +4096,42 @@ impl App {
         let loc = self.loc();
         self.settings_msg = None;
         let url = self.url_edit.trim().to_string();
+        // Taken up front: the field must not keep a typed secret across a
+        // refused Save, and the value lives in exactly one place afterwards.
+        let typed = std::mem::take(&mut self.token_edit);
+        let t = typed.trim().to_string();
         if let Err(e) = client::connect_url(&url, None) {
             self.settings_msg = Some(l10n::fmt(loc, Key::BadUrl, &[&e.to_string()]));
             return;
         }
-        match self.cfg.sources.get_mut(self.cfg.active) {
-            Some(s) => {
-                s.url = url;
-                // A token typed here is the operator's manual token: it is
-                // full scope again. A read-only token pasted by mistake is
-                // caught by the first refusal, which downgrades the session.
-                if !self.token_edit.trim().is_empty() {
-                    s.scope = client::Scope::Full;
-                }
-            }
-            None => {
-                let name = store::name_from_url(&url);
-                self.cfg.sources.push(store::Source {
-                    name,
-                    url,
-                    scope: client::Scope::Full,
-                });
-                self.cfg.active = self.cfg.sources.len() - 1;
+        // The Connection tab edits an existing source; adding one is the
+        // Sources tab's job (issue 39). With no source there is nothing to
+        // save, so say so instead of inventing a source from the URL — that
+        // path used to be able to create the first source silently.
+        if self.cfg.active_source().is_none() {
+            self.settings_msg = Some(l10n::text(loc, Key::NoSourcesAddUnder).to_string());
+            return;
+        }
+        if let Some(s) = self.cfg.sources.get_mut(self.cfg.active) {
+            s.url = url;
+            // A token typed here is the operator's manual token: it is
+            // full scope again. A read-only token pasted by mistake is
+            // caught by the first refusal, which downgrades the session.
+            if !self.token_edit.trim().is_empty() {
+                s.scope = client::Scope::Full;
             }
         }
         if let Err(e) = store::save_config(&self.cfg) {
             self.settings_msg = Some(l10n::fmt(loc, Key::ConfigNotSaved, &[&e.to_string()]));
         }
-        let t = std::mem::take(&mut self.token_edit);
-        let t = t.trim();
         if !t.is_empty() {
-            self.token = Some(t.to_string());
+            self.token = Some(t.clone());
             let user = self
                 .cfg
                 .active_source()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            match store::save_token_for(&user, t) {
+            match store::save_token_for(&user, &t) {
                 Ok(()) => self.token_src = TokenSource::Keyring,
                 Err(e) => {
                     // Keep it for this session; say so instead of failing silently.
