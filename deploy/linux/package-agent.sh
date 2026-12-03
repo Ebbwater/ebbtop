@@ -55,8 +55,13 @@ EPOCH="$(git log -1 --format=%ct)"
 [ -d deploy/linux ] || die "deploy/linux is missing"
 
 # --- binary ----------------------------------------------------------------
-if [[ ! -f "$BIN" ]]; then
-  [[ -n "${EBBTOP_AGENT_BIN:-}" ]] && die "EBBTOP_AGENT_BIN=$BIN does not exist"
+# Always (re)build unless a binary is named explicitly: a floor binary left in
+# target/ from an earlier commit would otherwise be packaged under this
+# commit's BUILD stamp. The container build is incremental, so a rebuild of an
+# unchanged tree is quick.
+if [[ -n "${EBBTOP_AGENT_BIN:-}" ]]; then
+  [[ -f "$BIN" ]] || die "EBBTOP_AGENT_BIN=$BIN does not exist"
+else
   log "building the low-glibc-floor artifact"
   bash "$ROOT/deploy/linux/build-agent-glibc-floor.sh" >&2
   [[ -x "$BIN" ]] || die "the floor build did not produce $BIN"
@@ -104,6 +109,9 @@ fi
 
 VERSION="$("$BIN" --version | awk '{print $2}')"
 [[ -n "$VERSION" ]] || die "refusing to package $BIN: --version printed no version"
+WANT_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+[[ "$VERSION" == "$WANT_VERSION" ]] \
+  || die "refusing to package $BIN: it reports version $VERSION, but this tree is $WANT_VERSION (a stale build?)"
 
 # --- stage ----------------------------------------------------------------
 mkdir -p "$DIST"
