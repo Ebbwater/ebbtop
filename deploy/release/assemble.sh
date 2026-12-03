@@ -108,8 +108,9 @@ PY
 # --- the Linux agent archive, built here ------------------------------------
 AGENT="$OUT/ebbtop-agent-linux-x86_64.tar.gz"
 if [[ "${SKIP_AGENT:-0}" != "1" ]]; then
-  log "building the agent archive"
-  cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu >&2
+  log "building the agent archive (low-glibc-floor artifact)"
+  # NOT a host `cargo build`: that links this host's glibc and refuses Debian 12
+  # and Ubuntu 22.04. package-agent.sh builds and gates the floor itself.
   bash deploy/linux/package-agent.sh >&2
   mkdir -p "$OUT"
   cp dist/ebbtop-agent-linux-x86_64.tar.gz "$AGENT"

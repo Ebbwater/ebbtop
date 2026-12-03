@@ -16,7 +16,7 @@ and token-file path for the desktop client. Preserve existing state.
 
 ## Install
 
-Requires x86_64 Linux, glibc >= 2.39, systemd user manager. Fresh install needs
+Requires x86_64 Linux, glibc >= 2.31, systemd user manager. Fresh install needs
 `EBBTOP_ADDR=<this host tailnet/LAN IP>`. `EBBTOP_PORT` is ignored by the
 bootstrap; packaged unit uses port 45976.
 

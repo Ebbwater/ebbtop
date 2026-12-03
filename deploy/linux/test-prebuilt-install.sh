@@ -16,7 +16,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 NOTICES_SRC="$ROOT/THIRD-PARTY-NOTICES"
 ARCHIVE="${EBBTOP_ARCHIVE:-$ROOT/dist/ebbtop-agent-linux-x86_64.tar.gz}"
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/ebbtop-agent"
+# The release artifact's source binary: the low-glibc-floor build, matching
+# package-agent.sh. A host `cargo build --release` is a different binary with a
+# higher floor and package-agent.sh refuses to package it.
+BIN="${EBBTOP_AGENT_FLOOR_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/linux-glibc-floor/release/ebbtop-agent}"
 MODE=all
 
 case "${1:-}" in
@@ -870,14 +873,34 @@ case_packaging() {
   grep -q 'wrong ELF machine' "$out" || fail "$name" "wrong-machine refusal unclear: $(cat "$out")"
   note "wrong ELF machine refused: $(grep 'wrong ELF machine' "$out")"
 
+  # a GLIBC floor above the promised one is refused: the floor is a shipped
+  # claim (the installer gate and the README advertise it), and a host-built
+  # binary is exactly the artifact that produced the 2.39 refusal this release
+  # fixes. The control is the real host build, so the refusal is measured
+  # against a genuine high-floor ELF rather than a patched fixture.
+  local hostbin="$WORK/host-build-ebbtop-agent"
+  if [ -x "$ROOT/target/release/ebbtop-agent" ]; then
+    cp "$ROOT/target/release/ebbtop-agent" "$hostbin"
+  else
+    note "no host target/release/ebbtop-agent to test the high-floor refusal with; skipping"
+  fi
+  if [ -x "$hostbin" ]; then
+    if EBBTOP_AGENT_BIN="$hostbin" bash "$ROOT/deploy/linux/package-agent.sh" > "$out" 2>&1; then
+      fail "$name" "packager accepted a host build above the 2.31 floor (floor $(objdump -T "$hostbin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1))"
+    fi
+    grep -q 'above the 2.31 floor' "$out" || fail "$name" "high-floor refusal unclear: $(cat "$out")"
+    note "host build refused: $(grep 'refusing to package' "$out" | head -1)"
+  fi
+
   # a clean package twice must produce the same tarball sha256
   bash "$ROOT/deploy/linux/package-agent.sh" > "$out" 2>&1 || fail "$name" "clean packaging failed: $(cat "$out")"
   sha_a="$(sed -n 's/^package-agent: sha256 //p' "$out")"
+  grep -q 'package-agent: glibc floor GLIBC_' "$out" || fail "$name" "the packager did not report the measured floor: $(cat "$out")"
   bash "$ROOT/deploy/linux/package-agent.sh" > "$out" 2>&1 || fail "$name" "second clean packaging failed: $(cat "$out")"
   sha_b="$(sed -n 's/^package-agent: sha256 //p' "$out")"
   [[ -n "$sha_a" && "$sha_a" == "$sha_b" ]] || fail "$name" "tarball is not reproducible: $sha_a vs $sha_b"
   note "two clean runs produced the same tarball sha256 $sha_a"
-  pass "$name" "dirty tree, non-ELF and wrong-ELF-machine binaries refused; two clean packaging runs produced the same sha256"
+  pass "$name" "dirty tree, non-ELF, wrong-ELF-machine and above-floor binaries refused; two clean packaging runs produced the same sha256"
 }
 
 # ===========================================================================

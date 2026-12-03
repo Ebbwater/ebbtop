@@ -18,7 +18,7 @@ It resolves the release (`--version <tag>` pins one, `--archive <file>` uses a
 local tarball with no network), refuses the download unless its sha256 equals
 the digest the release reports for that asset, extracts it under `TMPDIR` and
 re-checks the inner manifest with `sha256sum --strict -c SHA256SUMS`, preflights
-x86-64, glibc 2.39 and a systemd user manager, chooses the bind address (an
+x86-64, glibc 2.31 and a systemd user manager, chooses the bind address (an
 existing `agent.env` wins, then `EBBTOP_ADDR`, then a prompt defaulting to this
 host's tailnet/LAN address) and then runs the packaged
 `install-agent.sh --prebuilt` from the extracted directory. It installs nothing
@@ -222,12 +222,42 @@ objdump -T dist-unpacked/ebbtop-agent | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tai
 ```
 
 is recorded in the archive's `BUILD` as `glibc_floor=`. For the current build
-that is **GLIBC_2.39**, i.e. the host needs glibc 2.39 or newer (Ubuntu 24.04+,
-Debian trixie+, Fedora 40+). Nothing lower is advertised: the binary was built
-on a glibc 2.43 host, and a smoke run in `debian:bullseye-slim` (glibc 2.31)
-fails at load time with a `GLIBC_2.39 not found` error. Lowering the floor needs
-a build on an older glibc, which is a build-pipeline decision, not an installer
-one.
+that is **GLIBC_2.30**, i.e. the host needs glibc 2.31 or newer (Debian 11+,
+Ubuntu 20.04+, Raspberry Pi OS bookworm, Fedora 32+). The measured symbol
+version is 2.30; the gate is written as 2.31 because that is the glibc release
+of the build image and the older of the two is the safe claim.
+
+That floor is not the build host's. `cargo build --release` on a modern
+distribution imports that distribution's libc and produced `GLIBC_2.39`
+symbols here, which refused Debian 12 (2.36), Ubuntu 22.04 (2.35) and
+Raspberry Pi OS bookworm (2.36) before anything was installed. The release
+artifact is therefore built by `deploy/linux/build-agent-glibc-floor.sh` inside
+a pinned `rust:1-slim-bullseye` image (Debian 11, glibc 2.31, image digest
+pinned in the script), and `package-agent.sh` refuses to package any binary
+whose measured floor is above `EBBTOP_MAX_GLIBC_FLOOR` (default 2.31). Build it
+with:
+
+```sh
+bash deploy/linux/build-agent-glibc-floor.sh     # -> target/linux-glibc-floor/release/ebbtop-agent
+bash deploy/linux/package-agent.sh
+```
+
+A static `x86_64-unknown-linux-musl` build is **not** the alternative, and the
+build script says so rather than shipping one. A fully static musl binary has no
+dynamic loader, so `dlopen` fails with "Dynamic loading not supported"; NVML is
+reached through `dlopen("libnvidia-ml.so.1")`, so such an agent starts, serves
+CPU/memory/process data and reports **no GPU at all** on a host whose driver
+works. Measured on a GTX 1650 host: the musl binary's `get_metrics` frame
+carries `"gpus": null` while the same tree's glibc build reports the card. The
+low-glibc glibc build is what makes GPU collection work on an old host.
+
+`deploy/linux/smoke-glibc-floor.sh <binary>` proves the artifact on an old C
+library: it runs the candidate inside `debian:12` (glibc 2.36) and `ubuntu:22.04`
+(glibc 2.35), binds loopback inside each container so no host port is used,
+and checks `--version`, an authenticated `get_metrics` frame, a non-empty
+process table decoded from the protobuf reply, and one process-detail frame.
+Containers have no driver, so a GPU count there is not evidence; the script's
+optional `EBBTOP_SMOKE_HOST_GPU=1` stage checks GPU collection on the host.
 
 ## Integrity is not authenticity — known gap
 
@@ -243,13 +273,16 @@ that is **not** solved here; until it is, treat the archive as unauthenticated.
 ## Building and testing the package
 
 ```sh
-cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu
-bash deploy/linux/package-agent.sh
+bash deploy/linux/build-agent-glibc-floor.sh      # pinned bullseye image, glibc 2.31
+bash deploy/linux/package-agent.sh                # -> dist/ebbtop-agent-linux-x86_64.tar.gz
+bash deploy/linux/smoke-glibc-floor.sh target/linux-glibc-floor/release/ebbtop-agent
 bash deploy/linux/test-prebuilt-install.sh
 ```
 
-`package-agent.sh` refuses a dirty tree, a non-ELF binary, a wrong ELF machine
-or a non-x86-64 target, writes the five members with a fixed order and mtime
+`package-agent.sh` refuses a dirty tree, a non-ELF binary, a wrong ELF machine,
+a non-x86-64 target or a binary whose measured `GLIBC_*` floor is above
+`EBBTOP_MAX_GLIBC_FLOOR` (default 2.31), writes the five members with a fixed
+order and mtime
 (the tarball is reproducible), verifies the member set it just wrote and prints
 the member list, the size and the tarball **sha256**.
 

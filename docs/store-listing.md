@@ -81,7 +81,7 @@ WHAT IT DOES NOT DO
 WHAT YOU NEED
 
 - Windows 10 version 1809 (build 17763) or newer, or Windows 11, x64.
-- The EbbTop agent on each Linux host you want to monitor (x86-64, glibc 2.39 or newer, systemd user session), or on each Apple Silicon Mac (macOS 13 or newer, per-user LaunchAgent). One published one-line script installs either package; it chooses from `uname` before downloading. No root or administrator rights are needed for the per-user service. The agent writes a token only you can read.
+- The EbbTop agent on each Linux host you want to monitor (x86-64, glibc 2.31 or newer, systemd user session), or on each Apple Silicon Mac (macOS 13 or newer, per-user LaunchAgent). One published one-line script installs either package; it chooses from `uname` before downloading. No root or administrator rights are needed for the per-user service. The agent writes a token only you can read.
 - A private path between the PC and the hosts: the same LAN, a VPN, or a tailnet. EbbTop is not a public relay and needs no port forwarding. The macOS agent requires a token and refuses a public bind address.
 
 Free and open source (MIT). The GitHub Releases page stays available for the Windows ZIP (the same app, without the Store's automatic updates), the Linux agent, the macOS agent and the macOS desktop build.
@@ -124,7 +124,7 @@ EbbTop 是一款原生的类 btop 监控工具，用于监控你自己运行的 
 你需要准备
 
 - Windows 10 版本 1809（内部版本 17763）或更新版本，或 Windows 11，x64。
-- 每台要监控的 Linux 主机（x86-64、glibc 2.39 或更新版本、systemd 用户会话），或每台 Apple Silicon Mac（macOS 13 或更新版本，按用户的 LaunchAgent）。同一个一行安装脚本会根据系统选择对应安装包，无需 root 或管理员权限；代理写出的令牌只有你能读取。
+- 每台要监控的 Linux 主机（x86-64、glibc 2.31 或更新版本、systemd 用户会話），或每台 Apple Silicon Mac（macOS 13 或更新版本，按用户的 LaunchAgent）。同一个一行安装脚本会根据系统选择对应安装包，无需 root 或管理员权限；代理写出的令牌只有你能读取。
 - 电脑与主机之间的私有网络通路：同一局域网、VPN 或 tailnet。EbbTop 不是公共中继，也不需要端口转发。macOS 代理要求令牌，并拒绝公网绑定地址。
 
 免费且开源（MIT 许可证）。GitHub Releases 页面继续提供 Windows ZIP（同一个应用，但没有 Store 的自动更新）、Linux 代理、macOS 代理和 macOS 桌面版本。
@@ -198,7 +198,7 @@ EbbTop 是一款原生的類 btop 監控工具，用來監控你自己執行的 
 你需要準備
 
 - Windows 10 版本 1809（組建 17763）或更新版本，或 Windows 11，x64。
-- 每台要監控的 Linux 主機（x86-64、glibc 2.39 或更新版本、systemd 使用者工作階段），或每台 Apple Silicon Mac（macOS 13 或更新版本，每位使用者的 LaunchAgent）。同一個一行安裝指令會依系統選擇對應套件，不需要 root 或系統管理員權限；代理程式寫出的權杖只有你能讀取。
+- 每台要監控的 Linux 主機（x86-64、glibc 2.31 或更新版本、systemd 使用者工作階段），或每台 Apple Silicon Mac（macOS 13 或更新版本，每位使用者的 LaunchAgent）。同一個一行安裝指令會依系統選擇對應套件，不需要 root 或系統管理員權限；代理程式寫出的權杖只有你能讀取。
 - 電腦與主機之間的私有網路通路：同一個區域網路、VPN 或 tailnet。EbbTop 不是公共中繼，也不需要連接埠轉送。macOS 代理程式要求權杖，並拒絕公用綁定位址。
 
 免費且開源（MIT 授權）。GitHub Releases 頁面繼續提供 Windows ZIP（同一個應用程式，但沒有 Store 的自動更新）、Linux 代理程式、macOS 代理程式和 macOS 桌面版本。
@@ -573,7 +573,7 @@ resource monitor
 | Privacy policy | `https://ebbwater.net/ebbtop/privacy.html` |
 | License | MIT (`LICENSE` in the repository) |
 | Source code | `https://github.com/Ebbwater/ebbtop` |
-| System requirements | Windows 10 1809+ / Windows 11, x64; for each machine monitored, a Linux x86-64 host (glibc 2.39+, systemd user) or an Apple Silicon Mac (macOS 13+, per-user LaunchAgent) running the EbbTop agent |
+| System requirements | Windows 10 1809+ / Windows 11, x64; for each machine monitored, a Linux x86-64 host (glibc 2.31+, systemd user) or an Apple Silicon Mac (macOS 13+, per-user LaunchAgent) running the EbbTop agent |
 | Age rating | Lowest tier; see the questionnaire guidance above |
 
 ## Pricing and availability
