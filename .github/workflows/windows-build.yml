@@ -16,6 +16,15 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run preflight only; no Store calls"
+        type: boolean
+        default: true
+      tag:
+        description: "Release tag to simulate, for example v0.3.3; required for manual dispatch"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -200,17 +209,16 @@ jobs:
   # the copy, runs appcert, and discards the certificate with the runner. The
   # released artifact is still the unsigned package from store-package.
   #
-  # continue-on-error: a headless runner can produce incidental FAILs (no
-  # interactive session for some UI checks). The report XML is the evidence and
-  # is uploaded even then; a real deployability FAIL still fails this job's
-  # "Parse the WACK report" step once it is read.
+  # A blocking (non-optional) WACK FAIL fails this job. The report XML is the
+  # evidence and is uploaded by an if: always() step even when a check fails,
+  # and the "Parse the WACK report" step surfaces the result. The package still
+  # has to pass the kit before the Store publish job is allowed to run.
   # ---------------------------------------------------------------------------
   wack-gate:
     name: WACK (Windows App Certification Kit)
     needs: store-package
     runs-on: windows-latest
     timeout-minutes: 60
-    continue-on-error: true
     env:
       # Must be byte-identical to Package/Identity/@Publisher in the manifest;
       # a mismatch means Add-AppxPackage refuses the package.
@@ -328,13 +336,12 @@ jobs:
       - name: Parse the WACK report
         shell: pwsh
         run: |
-          # A blocking (non-optional) FAIL fails the job. The job itself is
-          # continue-on-error so the report always uploads; read the summary
-          # above and the artifact to see what failed.
+          # A blocking (non-optional) FAIL fails this step and the job. The
+          # report is still uploaded by the if: always() step below; read the
+          # summary above and the artifact to see what failed.
           pwsh -NoProfile -File deploy/windows/msix/parse-wack-report.ps1 `
             -ReportPath wack-report.xml
           exit $LASTEXITCODE
-        continue-on-error: true
 
       - name: Uninstall the test package
         if: always()
@@ -350,3 +357,141 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
           path: wack-report.xml
+
+  # ---------------------------------------------------------------------------
+  # Automatic Store publishing, OFF unless the owner opts in.
+  #
+  # The repository has no `store-publish` environment and no Store credentials
+  # until the owner provisions them (see docs/SIGNING.md). A release must never
+  # fail because that provisioning has not happened yet, so this whole job is
+  # gated on the repository variable STORE_PUBLISH_ENABLED:
+  #
+  #   vars.STORE_PUBLISH_ENABLED == 'true'   -> the job is created and runs
+  #   anything else (unset, 'false', typo)   -> the job is SKIPPED, and a skipped
+  #                                             job does not affect the run's
+  #                                             conclusion
+  #
+  # The job-level `if:` is also what keeps a nonexistent `store-publish`
+  # environment from being an error: an environment is only resolved when the
+  # job actually starts.
+  #
+  # Second guard, for the half-provisioned case: if the variable is set but a
+  # required secret is empty, the preflight step reports exactly what is missing
+  # in the run summary and ends the publish path with success instead of a red
+  # run. Publishing is an opt-in convenience; it must never gate a release.
+  # ---------------------------------------------------------------------------
+  store-publish:
+    name: Publish unsigned MSIX to Microsoft Store
+    needs: [store-package, wack-gate]
+    if: vars.STORE_PUBLISH_ENABLED == 'true' && (github.event_name == 'push' || inputs.tag != '')
+    environment: store-publish
+    runs-on: windows-latest
+    timeout-minutes: 45
+    concurrency:
+      group: ebbtop-store-publish
+      cancel-in-progress: false
+    env:
+      AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+      SELLER_ID: ${{ secrets.SELLER_ID }}
+      AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+      AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+      AZURE_AD_APPLICATION_CERT_B64: ${{ secrets.AZURE_AD_APPLICATION_CERT_B64 }}
+      AZURE_AD_APPLICATION_CERT_PASSWORD: ${{ secrets.AZURE_AD_APPLICATION_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight the Store credentials
+        id: preflight
+        shell: pwsh
+        # Reports which credential keys are empty, by NAME only, and never a
+        # value. Missing credentials stop the publish path here with success.
+        run: |
+          $required = @(
+            'AZURE_AD_TENANT_ID',
+            'SELLER_ID',
+            'AZURE_AD_APPLICATION_CLIENT_ID'
+          )
+          $credential = @(
+            @('AZURE_AD_APPLICATION_CERT_B64', 'AZURE_AD_APPLICATION_CERT_PASSWORD'),
+            @('AZURE_AD_APPLICATION_SECRET')
+          )
+          $missing = @()
+          foreach ($name in $required) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              $missing += $name
+            }
+          }
+          $hasCredential = $false
+          foreach ($pair in $credential) {
+            $allSet = $true
+            foreach ($name in $pair) {
+              if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+                $allSet = $false
+              }
+            }
+            if ($allSet) { $hasCredential = $true }
+          }
+          if (-not $hasCredential) {
+            $missing += 'AZURE_AD_APPLICATION_CERT_B64 + AZURE_AD_APPLICATION_CERT_PASSWORD'
+            $missing += '(or) AZURE_AD_APPLICATION_SECRET'
+          }
+          if ($missing.Count -gt 0) {
+            $notice = @(
+              '### Store publish skipped: credentials are not provisioned',
+              '',
+              'STORE_PUBLISH_ENABLED is set, but these are empty:',
+              ''
+            ) + ($missing | ForEach-Object { "- ``$_``" }) + @(
+              '',
+              'Nothing was published and no Store call was made. This is not a',
+              'release failure: the artifacts above are complete and valid.',
+              'Provision the `store-publish` environment and its secrets',
+              '(docs/SIGNING.md, "Automatic Store publishing"), then re-run this',
+              'workflow for the tag.'
+            )
+            $notice | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host 'store publish preflight: credentials missing; skipping publish'
+            foreach ($name in $missing) { Write-Host "  missing: $name" }
+            "ready=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          Write-Host 'store publish preflight: all required credentials present'
+          "ready=true" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-python@v5
+        if: steps.preflight.outputs.ready == 'true'
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        if: steps.preflight.outputs.ready == 'true'
+        with:
+          name: EbbTop-Store-msix-${{ github.ref_type == 'tag' && github.ref_name || github.run_number }}
+          path: msix
+          if-no-files-found: error
+
+      - uses: microsoft/microsoft-store-apppublisher@v1.1
+        if: steps.preflight.outputs.ready == 'true'
+
+      - name: Materialize certificate
+        if: steps.preflight.outputs.ready == 'true' && env.AZURE_AD_APPLICATION_CERT_B64 != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes(
+            (Join-Path $env:RUNNER_TEMP 'ebbtop-store-cert.pfx'),
+            [Convert]::FromBase64String($env.AZURE_AD_APPLICATION_CERT_B64))
+          "AZURE_AD_APPLICATION_CERT_PATH=$(Join-Path $env:RUNNER_TEMP 'ebbtop-store-cert.pfx')" >> $env:GITHUB_ENV
+
+      - name: Publish to Store
+        if: steps.preflight.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          STORE_PUBLISH_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          STORE_PUBLISH_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $tag = $env:STORE_PUBLISH_TAG
+          $extra = @()
+          if ($env:STORE_PUBLISH_DRY_RUN -eq 'true') { $extra += '--dry-run' }
+          python deploy/windows/msix/store_publish.py `
+            --artifact-dir msix --tag $tag --product-id 9PJJXH1SBQ23 `
+            --cli msstore --poll-timeout-s 1200 @extra
