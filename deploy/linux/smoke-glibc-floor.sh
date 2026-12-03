@@ -21,7 +21,7 @@
 #   4. it serves a non-empty process table over the WebSocket, decoded with the
 #      protocol's own field numbers (crates/ebbtop-agent/proto/processes.proto),
 #      and that table names the agent process itself;
-#   5. it serves one process-detail frame for a pid taken from that table.
+#   5. it serves one process-detail frame for the agent's own pid.
 #
 # A container has no NVIDIA driver, so these PASS lines say nothing about GPU
 # collection. That is measured on the host by the optional last stage below,
