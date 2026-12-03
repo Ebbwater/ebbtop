@@ -427,19 +427,27 @@ Store copy of it is a new submission. See
 [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
 
 **Automatic Store publishing is built but off.** A `v*` tag can hand the
-unsigned MSIX to Store product `9PJJXH1SBQ23` and poll it to PUBLISHED, and a
-`workflow_dispatch` with `tag` set can do the same or run a dry run. Nothing
-publishes until the owner opts in: create the `store-publish` environment with
-its credential secrets **and** set the repository variable
-`STORE_PUBLISH_ENABLED=true`. With the variable unset the job is skipped, and a
-missing secret ends it with a notice instead of a red run, so an ordinary
-release cannot fail on this. Prerequisites and rollback:
+unsigned MSIX to Store product `9PJJXH1SBQ23`. Nothing publishes until the
+owner opts in: create the `store-publish` environment with its credential
+secrets **and** set the repository variable `STORE_PUBLISH_ENABLED=true`.
+
+Publishing runs in its own workflow, `.github/workflows/store-publish.yml`,
+triggered when `windows-build` finishes for a release tag, so a Store problem
+can never make the build run red or block `deploy/release/assemble.sh`. Success
+there means the submission was **accepted and committed into certification**,
+not that the package is live: Microsoft's certification takes up to three
+business days, so the job reads the status once and reports it rather than
+waiting for `Published`. Rejected, failed, canceled and unreadable statuses
+fail the publish job only. With `STORE_PUBLISH_ENABLED` unset the job is
+skipped, and a missing secret ends it with a notice instead of a red run.
+Prerequisites, the status table and rollback:
 [docs/SIGNING.md](docs/SIGNING.md), "Automatic Store publishing".
 
 Both Windows executables already carry the metadata a package needs
 (`ProductName` EbbTop, file and product version from the crate version) and
 the cross-build refuses to package an exe whose PE version block is missing or
-wrong. Two workflows exist, so they cannot drift:
+wrong. The build jobs live in one workflow and the Store publish in another, so
+neither the recipe nor the Store can drift:
 
 - `.github/workflows/windows-build.yml` `windows-x64` builds the GitHub ZIP
   with `deploy/cross-build-windows.sh` on hosted `ubuntu-latest` with a pinned
@@ -449,5 +457,7 @@ wrong. Two workflows exist, so they cannot drift:
   updates), and `wack-gate` runs Microsoft's Windows App Certification Kit
   against it on `windows-latest`, uploading the report as an artifact.
 
-Both trigger on `v*` tags or manual dispatch only, so neither runs for an
-ordinary push.
+`windows-build.yml` triggers on `v*` tags or manual dispatch only, so it never
+runs for an ordinary push. `store-publish.yml` triggers on that workflow's
+completion (or a manual dispatch naming its run id), so a red Store run is
+never a red build run.

@@ -13,8 +13,10 @@ provisions credentials and the Partner Center role before the first live run.
 ## 1. Outcome and non-goals
 
 Outcome: a pushed `v*` tag that passes the existing build and WACK gates
-produces a committed Store submission for product `9PJJXH1SBQ23`, then reaches
-status PUBLISHED without a human click.
+produces a committed Store submission for product `9PJJXH1SBQ23` without a
+human click. **Amended (§10): the run does not wait for PUBLISHED** — being
+accepted into certification is the success condition, because certification
+takes up to three business days.
 
 Non-goals:
 
@@ -83,13 +85,16 @@ Non-goals:
    owner chose automatic publish. `msstore publish` recreates the draft from
    the last published submission, so it must run before any metadata edit.
    This design has no metadata edit.
-2. `msstore submission poll 9PJJXH1SBQ23` with a bounded timeout. Require
-   exit code 0 and a final status equal to PUBLISHED. Status FAILED,
-   timeout, or any unreadable status fails the job. No automatic retry,
-   because a retry can duplicate a submission.
-3. Log the submission identifier and final status. No secret value appears
-   in any log line. GitHub masks secret expressions in workflow logs; never
-   echo them or write them to artifacts.
+2. Read the status once, no poll. **Amended (§10):** `msstore submission
+   poll` is not used. `msstore publish` already commits and returns when the
+   commit leaves `CommitStarted`; the wrapper then reads
+   `msstore submission status` once and maps it through the status table in
+   §10. Any status meaning accepted-or-later is success; rejected, failed,
+   canceled or unreadable is failure. No automatic retry, because a retry can
+   duplicate a submission.
+3. Log the submission identifier, the status and the package digest. No secret
+   value appears in any log line. GitHub masks secret expressions in workflow
+   logs; never echo them or write them to artifacts.
 
 ## 3. WACK gate hardening
 
@@ -158,10 +163,12 @@ Canonical files only:
 - The wrapper is `deploy/windows/msix/store_publish.py`, with tests in
   `deploy/windows/msix/test_store_publish.py`. It takes an injectable CLI
   executable, so offline tests use a fake `msstore`.
-- Offline cases: missing credential, version mismatch, corrupt or missing
-  MSIX artifact, non-PUBLISHED preflight status, WACK FAIL blocking the
-  job through `needs`, publish failure, poll FAILED, poll timeout, and the
-  success path with PUBLISHED readback.
+- Offline cases: missing credential, version mismatch, commit or BUILD
+  mismatch, corrupt or missing MSIX artifact, non-PUBLISHED preflight status,
+  publish failure, every mapped failure status, unreadable output, and the
+  success path for every accepted status including `Certification`. **Amended
+  (§10):** each Partner Center status is a test case, and the tests assert
+  `submission poll` is never invoked.
 - A dry-run dispatch exercises the same preflight with no Store calls.
 - No test submission or republish against Partner Center. The first live
   exercise is the next real `v*` tag after credentials are installed.
@@ -169,10 +176,11 @@ Canonical files only:
 ## 7. Failure handling and rollback
 
 - Any preflight failure leaves the Store untouched.
-- After `msstore publish`, a failure or poll FAILED leaves a submission in
-  Partner Center. The workflow fails loudly; the owner inspects the draft
-  and can delete it in Partner Center or with `msstore submission delete
-  <productId> --no-confirm`. No automatic retry.
+- After `msstore publish`, a failed or canceled status leaves a submission in
+  Partner Center. The publish workflow fails loudly — and only that workflow;
+  a release is unaffected (§10). The owner inspects the draft and can delete it
+  in Partner Center or with `msstore submission delete <productId>
+  --no-confirm`. No automatic retry.
 - If a bad version reaches customers, the owner can halt a rollout only if
   one was enabled; this design enables no rollout. Recovery is a corrected
   tag and a normal publish, or a manual Partner Center release.
@@ -184,15 +192,17 @@ Canonical files only:
 | Criterion | Check |
 |---|---|
 | No ordinary push publishes | Workflow trigger contains only `v*` tags and dispatch |
-| Unprovisioned Store leaves releases green | `vars.STORE_PUBLISH_ENABLED` unset: `store-publish` is skipped; with it set and a secret empty the preflight exits 0 and every later step is skipped (tested on a Linux pwsh against the workflow's own step script) |
+| Unprovisioned Store leaves releases green | `vars.STORE_PUBLISH_ENABLED` unset: the `store-publish` job is skipped; with it set and a secret empty the preflight exits 0 and every later step is skipped (tested on a Linux pwsh against the workflow's own step script). Either way it is a different workflow from the build |
 | Unsigned MSIX identity and version | `verify-msix.py --expect-version` passes on artifact |
-| Blocking WACK FAIL blocks publish | `store-publish` needs a failed `wack-gate` and is skipped |
+| Blocking WACK FAIL blocks publish | `store-publish.yml` triggers on `workflow_run` completion and its gate requires `conclusion == 'success'`; a red windows-build run skips it |
 | Concurrent tags serialize | Concurrency group with no cancel-in-progress |
 | Pending submission refuses new publish | Fake CLI returns pending; wrapper exits nonzero, no publish call |
 | Missing secrets refuse | Fake environment with one secret unset; no Store call |
 | Dry run makes no Store call | Fake CLI records zero calls |
-| Auto publish reaches PUBLISHED | Fake CLI returns PUBLISHED; wrapper exits zero and logs status |
-| FAILED or timeout is nonzero | Fake CLI returns FAILED and hangs; wrapper exits nonzero |
+| Accepted-into-certification is success | Fake CLI returns each accepted status; wrapper exits zero and logs status, submission id and digest |
+| FAILED or unreadable is nonzero | Fake CLI returns each failure status and an unreadable line; wrapper exits nonzero |
+| No wait for certification | The wrapper never calls `submission poll`; tests assert the CLI log has no `poll` |
+| Store cannot redden the build | `store-publish` is a separate workflow; `windows-build.yml` has no Store job, and YAML-parse confirms it |
 | No secret in logs | Workflow and tests grep logs for secret values |
 | Docs match behavior | No "manual upload" or "nothing published automatically" remains in EbbTop docs |
 
@@ -201,5 +211,70 @@ Canonical files only:
 - Certificate flags are fixed as `--certificateFilePath` and
   `--certificatePassword`; changing them needs a spec amendment.
 - The wrapper stays Python and is testable without .NET or Store access.
-- Poll readback requires exit 0 and final status PUBLISHED; loosening it
-  needs a spec amendment.
+- ~~Poll readback requires exit 0 and final status PUBLISHED~~ — **superseded
+  by §10:** the status read requires exit 0 and an accepted status. Requiring
+  PUBLISHED is what broke the first real tag.
+
+## 10. Amendment: success is acceptance, and the Store is out of the build workflow
+
+Two defects in the first implementation would have broken the first real tag.
+
+### 10.1 Success is "accepted and committed into certification"
+
+The first cut ran `msstore submission poll` with a 1200 s timeout and required
+status `PUBLISHED`. Microsoft's certification step takes up to three business
+days
+(<https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/app-certification-process>),
+so the first tag would have timed out, exited 1, turned the run red and made
+`deploy/release/assemble.sh` refuse it.
+
+Rule now: after `msstore publish` (which stages, commits, and returns once the
+commit leaves `CommitStarted`), read the status once and map it explicitly. The
+vocabulary is the Partner Center submission API's
+(<https://learn.microsoft.com/en-us/windows/uwp/monetize/get-status-for-an-app-submission>):
+
+| Status | Outcome |
+|---|---|
+| `CommitStarted`, `PreProcessing`, `Certification`, `PendingPublication`, `Release`, `Publishing`, `Published` | accepted -> success |
+| `CommitFailed`, `PreProcessingFailed`, `CertificationFailed`, `ReleaseFailed`, `PublishFailed`, `Canceled` (and `Cancelled`) | failed -> job fails |
+| `None`, `PendingCommit` | not submitted -> job fails |
+| anything else, or no status line | unreadable -> job fails |
+
+`deploy/windows/msix/store_publish.py` holds the table as `STATUS_OUTCOMES` and
+`test_store_publish.py` has a case per row, plus one that asserts the mapping
+is exactly the documented list (no undocumented token silently accepted).
+
+### 10.2 Status parsing tolerates the CLI's own markup
+
+`Submission/StatusCommand.cs` prints
+`Submission Status = [green]{status}[/]` through Spectre.Console, and
+`PollSubmissionStatusAsync` prints `Submission Status - [green]{status}[/]`.
+The wrapper strips Spectre markup and ANSI sequences before matching, accepts
+both separators (`=` and `-`) and the `Submission Committed with status X` /
+`Submission Committed - Status=X` lines `publish` emits, and takes the last
+matching line (the status-details tables repeat the word "status").
+
+### 10.3 The Store lives in its own workflow
+
+Compliant publish was still unsafe inside `windows-build.yml`: `assemble.sh`
+refuses a windows-build run whose conclusion is not `success`, and GitHub
+records a failed job as a failed *run* conclusion — a job-level
+`continue-on-error` shows the job green but still fails the run. Every Store
+problem would therefore have blocked release assembly.
+
+Chosen: `.github/workflows/store-publish.yml`, triggered by `workflow_run` on
+`windows-build` completion plus `workflow_dispatch`. It is the smaller safe
+design — the build workflow keeps its three jobs and its manual `dry_run`
+input disappears with the Store job — and a separate workflow's conclusion
+cannot affect another workflow's. The trigger is bound to the run object, not
+the payload alone: the gate re-reads the run (must be `event == push`,
+`conclusion == success`), requires a `vX.Y.Z` head_branch, and checks that the
+tag still resolves to the run's `head_sha`.
+
+The MSIX is downloaded from that run with `run-id` + `github-token`, and
+`store_publish.py --expect-commit` plus its digest, `BUILD` version and
+`verify-msix.py --expect-version` checks prove the bytes are that run's.
+
+Rejected alternative: `release: published`. It fires after publication, which
+is later than needed here (the MSIX exists as soon as `store-package` is green)
+and couples Store submission to the release-note step.

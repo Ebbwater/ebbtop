@@ -600,10 +600,15 @@ in-app purchases, no subscriptions, no ads.
       is the same reader the job runs; `OPTIONAL="TRUE"` failures are findings,
       not blockers).
 - [ ] Screenshots re-rendered at 1366x768 from the same commit.
-- [ ] Unsigned MSIX uploaded by the `store-publish` job; the Store re-signs it.
-      That job is off until the owner sets `STORE_PUBLISH_ENABLED=true` and
-      provisions the `store-publish` environment (see
-      [SIGNING.md](SIGNING.md), "Automatic Store publishing"), so a manual
-      Partner Center upload is still the fallback. `verify-msix.py` and
-      `wack-gate` must pass, and the final submission status must be PUBLISHED.
+- [ ] Unsigned MSIX submitted by the `store-publish` workflow
+      (`store-publish.yml`, which runs after a green `windows-build` for the
+      tag); the Store re-signs it. That workflow is off until the owner sets
+      `STORE_PUBLISH_ENABLED=true` and provisions the `store-publish`
+      environment (see [SIGNING.md](SIGNING.md), "Automatic Store publishing"),
+      so a manual Partner Center upload is still the fallback.
+      `verify-msix.py` and `wack-gate` must pass, and the submission summary
+      must report an accepted status (`PreProcessing`, `Certification`,
+      `Release`, `Publishing` or `Published`) with its submission id. Being in
+      certification is a successful submission; the listing appears up to
+      three business days later.
 - [ ] Listing text above pasted; age rating questionnaire answered as above.
