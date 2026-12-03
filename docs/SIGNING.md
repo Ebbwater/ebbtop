@@ -322,9 +322,11 @@ A separate workflow's conclusion cannot affect it:
    Its own red run is a red run in `store-publish.yml` only.
 2. **Tag and conclusion gate.** The job runs only for a successful
    windows-build run whose `head_branch` is a `vX.Y.Z` tag, and only when
-   `vars.STORE_PUBLISH_ENABLED == 'true'`. It re-reads the run object, requires
-   `event == push`, and requires the tag to still resolve to the run's
-   `head_sha`. Anything else is skipped with a notice.
+   `vars.STORE_PUBLISH_ENABLED == 'true'`. It re-reads the run object: a run
+   that was not a tag push (a manual dispatch) or whose ref is not a `vX.Y.Z`
+   tag is skipped with a notice; a run from another repository or fork, a
+   failed run, or a tag that no longer resolves to the run's `head_sha` is
+   refused (a red `store-publish` run, never a publish).
 3. **Credential preflight.** If the variable is set but a required secret is
    empty, the first step names each missing key (by name, never a value) in the
    run summary and ends the publish path with success.
