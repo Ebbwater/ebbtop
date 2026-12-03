@@ -7830,7 +7830,7 @@ mod tests {
         app.settings_tab = SettingsTab::Sources;
         app.source_name_edit = "lab".into();
         app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
-        app.source_token_edit = issued_token().into();
+        app.source_token_edit = issued_token();
 
         let mut w = Walk::new();
         let screen = (960.0, 1000.0);
