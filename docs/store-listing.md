@@ -485,11 +485,16 @@ tree (AccessKit). Connection state is shown as a word ("LIVE", "STALE",
 "CONNECTING", "DOWN"), never by colour alone.
 
 Display: the interface scales with Ctrl/Cmd + and -, and the chosen scale is
-remembered between launches. Body text, headings, buttons, warnings, the
-connection badges and the selected row meet WCAG 2.2 AA contrast on the dark
-theme panels and dialogs: the selection fill (#2a6d8f) is 3.09:1 against a
-panel, above the 3:1 non-text minimum, and its cell text is white at 5.70:1.
-Two pairs of secondary grey text sit just under the bar (4.3-4.4:1).
+remembered between launches. Three colour themes ship — dark (the default),
+light and a high-contrast dark scheme — and each is measured separately: body
+text, headings, buttons, warnings, the connection badges and the selected row
+meet WCAG 2.2 AA contrast on all three. On the default dark theme the selection
+fill (#2a6d8f) is 3.09:1 against a panel, above the 3:1 non-text minimum, and
+its cell text is white at 5.70:1 (light: 6.69:1 and 6.69:1; high contrast:
+3.48:1 and 5.57:1). Also on the default dark theme, two pairs of secondary grey
+text sit just under the bar (4.3-4.4:1); the light and high-contrast themes
+clear them. A theme file can be edited by hand for anything else, and it is not
+contrast-checked — the app says so where the theme is chosen.
 
 Language: the interface is available in English, Simplified Chinese and
 Traditional Chinese, chosen in Settings > Display and remembered between

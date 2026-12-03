@@ -120,8 +120,9 @@ first control) when the confirm opens; the test's pinned 78 then becomes 1.
 ### Resolved — the selected-row palette failed AA where it mattered most (A-4)
 
 Measured with WCAG 2.2 relative luminance (`cargo test -p ebbtop-gui --locked
-wcag_aa_contrast_gaps_are_pinned`). The old failing pairs and the current
-numbers:
+wcag_aa_contrast_gaps_are_pinned_per_theme`). The old failing pairs and the
+current numbers, for the default `dark` theme (the other shipped themes carry
+their own table in the themed-palettes section below):
 
 | Pair | Was | Now | Required |
 |---|---|---|---|
@@ -188,7 +189,76 @@ without discovering the inner scroll area or owning a pointer.
 
 Both are within a few percent of the bar; lightening `DIM` by one step clears
 both without touching the look of the app. Pinned in
-`wcag_aa_contrast_gaps_are_pinned`.
+`wcag_aa_contrast_gaps_are_pinned_per_theme`, for the default `dark` theme only:
+the `light` and `contrast` themes clear both pairs (see the themed-palettes
+section below).
+
+### Themed palettes: the same gate, re-derived for every shipped theme (themes, #40)
+
+The window now draws from a runtime palette: three schemes ship (`dark`, the
+default and the one every number above was measured on; `light`; and `contrast`,
+a high-contrast dark scheme), plus any user theme file in the `themes` folder
+beside `config.json`. The WCAG gate therefore runs **per theme**, with a pinned
+table each:
+
+```
+cargo test -p ebbtop-gui --locked wcag_               # the gate, all three themes
+cargo test -p ebbtop-gui --locked theme_contrast_report -- --ignored --nocapture
+```
+
+The `dark` table is the pre-theme audit verbatim (13.62, 12.79, … below), so the
+default scheme is proven unchanged, not merely claimed to be. `light` and
+`contrast` are new measurements; a scheme that cannot be pinned there does not
+ship. **User themes are not gated** — a hand-edited file cannot be policed — and
+the Theme pane says so in one line.
+
+| Pair | AA | `dark` (default) | `light` | `contrast` |
+|---|---|---|---|---|
+| body text on the page | 4.5 | 13.62 | 16.75 | 21.00 |
+| body text in a panel | 4.5 | 12.79 | 18.15 | 19.34 |
+| body text in the status bar | 4.5 | 11.70 | 15.47 | 15.99 |
+| body text in a table row | 4.5 | 12.01 | 15.43 | 17.48 |
+| secondary text on the page | 4.5 | 5.03 | 6.49 | 10.93 |
+| secondary text in a panel | 4.5 | 4.72 | 7.03 | 10.07 |
+| pane titles / wordmark in panels | 3.0 | 7.61 | 6.92 | 11.20 |
+| pane titles in the status bar | 3.0 | 6.96 | 5.90 | 9.27 |
+| LIVE badge | 4.5 | 7.63 | 5.66 | 11.47 |
+| STALE / CONNECTING badge | 4.5 | 8.45 | 5.90 | 10.60 |
+| DOWN badge | 4.5 | 4.64 | 6.46 | 7.01 |
+| warnings in a panel | 4.5 | 9.23 | 6.92 | 12.82 |
+| errors in a panel | 4.5 | 5.07 | 7.58 | 8.47 |
+| errors on the page | 4.5 | 5.40 | 7.00 | 9.20 |
+| selected-row cell text | 4.5 | 5.70 | 6.69 | 5.57 |
+| selection fill vs a panel (1.4.11) | 3.0 | 3.09 | 6.69 | 3.48 |
+| button label | 4.5 | 8.91 | 8.84 | 8.91 |
+| hovered button label | 4.5 | 9.51 | 15.31 | 9.51 |
+| focused/active button label | 4.5 | 14.74 | 8.53 | 14.74 |
+| non-interactive label in a window | 4.5 | 5.23 | 8.06 | 5.75 |
+| disabled label (exempt, measured) | — | 2.28 | 2.38 | 2.29 |
+
+Gaps and the pairs that are deliberately *not* gaps:
+
+| Pair | `dark` | `light` | `contrast` |
+|---|---|---|---|
+| `DIM` on the status bar (A-6) | **4.32 (gap)** | 5.99 | 8.33 |
+| `DIM` on a striped row (A-6) | **4.43 (gap)** | 5.98 | 9.10 |
+| `DIM` on the selection fill | 1.53 (gap) | 1.05 (gap) | 2.90 (gap) |
+| `ACCENT` on the selection fill | 2.46 (gap) | 1.03 (gap) | 3.22 (gap) |
+| `heat()` stops vs page / panel (1.4.11) | 5.07–9.83 | 6.13–7.72 | 8.47–15.05 |
+| panel border vs page (decorative) | 1.44 | 1.49 | 2.20 |
+
+So A-6 is a **default-theme** finding, not a product-wide one: both secondary
+grey pairs clear AA on `light` (5.99 / 5.98) and `contrast` (8.33 / 9.10), and
+the pinned gap table lists them only under `dark`. The selected-row story is the
+same in every theme: the fill is light enough for the 1.4.11 component minimum
+(3.09 / 6.69 / 3.48), but `DIM` and `ACCENT` do not reach AA on it, so every cell
+of a selected row paints `SELECTION_TEXT` instead (5.70 / 6.69 / 5.57) and the
+two hue pairs stay pinned as gaps in each theme's table.
+
+Every `heat()` stop (green, green-amber, amber, amber-red, red) clears 3:1
+against both the page and a panel in all three themes, and the CPU cell's value
+text keeps AA over its 42/255 wash of any stop. Panel borders stay under 3:1 on
+purpose (they are decorative separators, exempt from 1.4.11).
 
 ### Minor — focus indication is missing on rows and the splitter, colour-only on titles (A-7)
 
@@ -414,11 +484,16 @@ Automation tree (AccessKit). Connection state is shown as a word ("LIVE",
 "STALE", "CONNECTING", "DOWN"), never by colour alone.
 
 Display: the interface scales with Ctrl/Cmd + and -, and the chosen scale is
-remembered between launches. Body text, headings, buttons, warnings and the
-connection badges meet WCAG 2.2 AA contrast on the dark theme panels and
-dialogs; two pairs of secondary grey text sit just under the bar (4.3-4.4:1).
-The selected row uses a lighter fill (#2a6d8f, 3.09:1 against a panel) and
-white cell text (5.70:1), both above the AA minimums.
+remembered between launches. Three colour themes ship — dark (the default),
+light, and a high-contrast dark scheme — and each one is measured separately:
+body text, headings, buttons, warnings and the connection badges meet WCAG 2.2
+AA contrast on all three. On the default dark theme two pairs of secondary grey
+text sit just under the bar (4.3-4.4:1); the light and high-contrast themes
+clear them. On the default dark theme the selected row uses a lighter fill
+(#2a6d8f, 3.09:1 against a panel) and white cell text (5.70:1), both above the
+AA minimums (light: 6.69:1 and 6.69:1; high contrast: 3.48:1 and 5.57:1).
+A theme file can be edited by hand for anything else, and it is not
+contrast-checked — the app says so where the theme is chosen.
 
 Known limitations, stated rather than glossed over: the process table's rows are
 not yet announced individually by screen readers (the row data is read cell by
