@@ -3614,8 +3614,14 @@ impl App {
                 None => t.literal_name().unwrap_or(&t.id).to_string(),
             };
             // A user file that shadows a built-in keeps the built-in's place in
-            // the list; the rule is stated below rather than in the row.
-            if ui.selectable_label(i == active, label).clicked() {
+            // the list; the row says so on hover, and the rule is stated below.
+            let row = ui.selectable_label(i == active, label);
+            let row = if t.shadows_builtin {
+                row.on_hover_text(l10n::text(loc, Key::ThemeShadowRule))
+            } else {
+                row
+            };
+            if row.clicked() {
                 pick = Some(i);
             }
         }

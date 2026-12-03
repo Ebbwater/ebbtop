@@ -122,7 +122,7 @@ impl Palette {
     /// The palette as a theme file's JSON text, with a trailing newline. Used
     /// by "write the active theme as a file", which is also the documented
     /// worked example of the schema.
-    pub fn to_json(&self) -> String {
+    pub fn to_json(self) -> String {
         let keys = self.file_keys();
         let body: Vec<String> = keys
             .iter()
