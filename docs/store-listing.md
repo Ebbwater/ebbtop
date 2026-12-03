@@ -600,7 +600,10 @@ in-app purchases, no subscriptions, no ads.
       is the same reader the job runs; `OPTIONAL="TRUE"` failures are findings,
       not blockers).
 - [ ] Screenshots re-rendered at 1366x768 from the same commit.
-- [ ] Unsigned MSIX uploaded automatically by the `store-publish` job; the
-      Store re-signs it. `deploy/windows/msix/verify-msix.py` and `wack-gate`
-      must pass, and the final submission status must be PUBLISHED.
+- [ ] Unsigned MSIX uploaded by the `store-publish` job; the Store re-signs it.
+      That job is off until the owner sets `STORE_PUBLISH_ENABLED=true` and
+      provisions the `store-publish` environment (see
+      [SIGNING.md](SIGNING.md), "Automatic Store publishing"), so a manual
+      Partner Center upload is still the fallback. `verify-msix.py` and
+      `wack-gate` must pass, and the final submission status must be PUBLISHED.
 - [ ] Listing text above pasted; age rating questionnaire answered as above.
