@@ -350,6 +350,12 @@ pub fn load_token_for(user: &str) -> (Option<String>, TokenSource) {
 
 pub fn save_token_for(user: &str, token: &str) -> anyhow::Result<()> {
     #[cfg(test)]
+    if let Some(e) = test_store_error() {
+        // A test can make the store refuse so the caller's "kept for this
+        // session" path is exercised without a real keyring.
+        return Err(anyhow::anyhow!(e));
+    }
+    #[cfg(test)]
     if let Some(sink) = test_credentials() {
         sink.borrow_mut()
             .push((user.to_string(), token.to_string()));
@@ -384,6 +390,14 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// Test-only: a message makes `save_token_for` refuse, so a caller's
+    /// "kept for this session" no-store path is reachable without a keyring.
+    static TEST_STORE_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     static TEST_CONFIG: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -399,6 +413,18 @@ pub fn set_test_config(p: Option<PathBuf>) {
 #[cfg(test)]
 pub fn set_test_credentials(sink: Option<TestCredentials>) {
     TEST_CREDS.with(|c| *c.borrow_mut() = sink);
+}
+
+/// Test-only: make `save_token_for` refuse with this message, or pass `None`
+/// to restore the in-memory sink.
+#[cfg(test)]
+pub fn set_test_store_error(msg: Option<String>) {
+    TEST_STORE_ERROR.with(|c| *c.borrow_mut() = msg);
+}
+
+#[cfg(test)]
+fn test_store_error() -> Option<String> {
+    TEST_STORE_ERROR.with(|c| c.borrow().clone())
 }
 
 #[cfg(test)]

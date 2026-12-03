@@ -372,6 +372,11 @@ strings! {
         "令牌仅在本次会话中使用，存储失败：{}",
         "權杖僅在本次工作階段中使用，儲存失敗：{}"
     ),
+    TokenNotStored => (
+        "the credential store refused the token, so it was NOT saved: {} — enter it again in Connection once this source is active",
+        "凭据存储拒绝了该令牌，因此未保存：{} — 待此来源设为当前后，请在“连接”中重新输入",
+        "認證存放區拒絕了該權杖，因此未儲存：{} — 待此來源設為目前後，請在「連線」中重新輸入"
+    ),
     UpdatesNeverChecked => ("never checked", "从未检查", "從未檢查"),
     UpdatesChecking => ("checking…", "正在检查…", "正在檢查…"),
     UpdatesAvailable => ("{} available", "{} 可用", "{} 可用"),
