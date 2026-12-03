@@ -15,7 +15,7 @@ name: windows-build
 #
 # Store publishing is NOT a job here: .github/workflows/store-publish.yml runs
 # after a tag-push run of this workflow succeeds. A manual dispatch builds and
-# certifies only and cannot be published (it has no release tag).
+# certifies only; store-publish.yml skips any run that was not a tag push.
 on:
   push:
     tags: ["v*"]

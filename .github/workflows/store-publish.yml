@@ -106,7 +106,17 @@ jobs:
             throw "run $runId concluded '$($run.conclusion)', not success"
           }
           if ($run.event -ne 'push') {
-            throw "run $runId was a '$($run.event)' run, not a tag push"
+            # A manual windows-build dispatch also fires workflow_run. It is not
+            # a release, so skip with a notice (green), never publish it.
+            "ready=false" >> $env:GITHUB_OUTPUT
+            @(
+              '### Store publish skipped',
+              '',
+              "Run $runId was a ``$($run.event)`` run, not a tag push; only a tag-push windows-build run is published.",
+              ''
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host "store publish: run $runId was a '$($run.event)' run, not a tag push; nothing to publish"
+            exit 0
           }
           # The run object is authoritative for the ref name; the payload's
           # head_branch is only a fallback for an older API shape.

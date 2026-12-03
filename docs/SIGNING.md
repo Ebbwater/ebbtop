@@ -385,8 +385,8 @@ and ANSI colour codes first, because msstore-cli colourises those lines.
 `store-publish.yml` (`workflow_run`, which GitHub only delivers when the file
 exists on the default branch — so merging this workflow is what arms the
 chain). `workflow_dispatch` on `windows-build.yml` builds and certifies only, and such a
-run can **not** be published: it carries no release tag, so `store-publish.yml`
-refuses any run that was not a tag push. The manual fallback, when a chained run
+run is **not** published: `store-publish.yml` skips, with a notice, any run
+that was not a tag push (even one dispatched on a tag ref). The manual fallback, when a chained run
 does not appear, is to dispatch `store-publish.yml` with the id of the **tag
 push** `windows-build` run. `dry_run` defaults to true
 there, which prints the planned commands with every credential redacted and
