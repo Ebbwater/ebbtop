@@ -6350,6 +6350,226 @@ mod tests {
         assert_eq!(app.cfg.agent_update_dismissed, "v0.2.8");
     }
 
+    // ------------------------------------------------------------ themes ---
+
+    /// A temp dir standing in for `%APPDATA%/ebbtop`, removed on drop.
+    struct ThemeDir(std::path::PathBuf);
+
+    impl ThemeDir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!(
+                "ebbtop-theme-pane-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).expect("temp dir");
+            Self(d)
+        }
+        fn dir(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn themes(&self) -> std::path::PathBuf {
+            self.0.join("themes")
+        }
+        fn config(&self) -> std::path::PathBuf {
+            self.0.join("config.json")
+        }
+    }
+
+    impl Drop for ThemeDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The pane applies a pick on the next frame, persists only the id, and a
+    /// restart reads it back: the round trip an upgrade has to survive.
+    #[test]
+    fn theme_pane_pick_applies_persists_and_survives_a_restart() {
+        let tmp = ThemeDir::new("pick");
+        store::set_test_config(Some(tmp.config()));
+        crate::theme::set_active(crate::theme::DARK, false);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        fake_state(&app, client::now_ms());
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (960.0f32, 1000.0f32);
+        frame(&ctx, &mut app, w, h, vec![]);
+        let mut shapes = frame(&ctx, &mut app, w, h, vec![]);
+        // The Settings window auto-sizes from wrapped content, so the row can
+        // still be settling: move, re-read the row from that very frame, and
+        // only then press. A click aimed at a stale rect misses the widget.
+        let mut target = egui::Pos2::ZERO;
+        for _ in 0..4 {
+            target = text_rects(&shapes)
+                .into_iter()
+                .find(|(s, _)| s == "Light")
+                .unwrap_or_else(|| panic!("no Light row: {:?}", texts(&shapes)))
+                .1
+                .center();
+            shapes = frame(
+                &ctx,
+                &mut app,
+                w,
+                h,
+                vec![egui::Event::PointerMoved(target)],
+            );
+        }
+        let btn = |pressed: bool| egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut app, w, h, vec![btn(true)]);
+        frame(&ctx, &mut app, w, h, vec![btn(false)]);
+        let after = frame(&ctx, &mut app, w, h, vec![]);
+
+        assert_eq!(
+            app.cfg.theme, "light",
+            "the pick must be recorded in config"
+        );
+        // The palette is live, not deferred: what the next frame draws is the
+        // light scheme's page colour.
+        assert_eq!(
+            crate::theme::active().bg,
+            crate::theme::LIGHT.bg,
+            "the active palette must be the picked theme"
+        );
+        // The window is repainted in it, not just the stored id.
+        let panel = fill_rects(&after)
+            .into_iter()
+            .find(|(r, c)| *c == crate::theme::LIGHT.bg && r.width() > 100.0);
+        assert!(
+            panel.is_some(),
+            "the frame after the pick must paint the light page fill"
+        );
+        // Only the id is written: no colour ever enters config.json.
+        let saved = std::fs::read_to_string(tmp.config()).expect("config written");
+        assert!(saved.contains("\"theme\": \"light\""), "{saved}");
+        assert!(!saved.contains('#'), "no colour in config.json: {saved}");
+
+        // A restart: a fresh App reads the stored id and comes up light.
+        crate::theme::set_active(crate::theme::DARK, false);
+        let app = App::with(
+            store::load_config(),
+            Some("t".into()),
+            TokenSource::Env,
+            None,
+        );
+        assert_eq!(app.cfg.theme, "light");
+        assert_eq!(
+            crate::theme::active().bg,
+            crate::theme::LIGHT.bg,
+            "a restart must come up in the stored theme"
+        );
+        store::set_test_config(None);
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
+    /// A hand-written theme file is listed without a rebuild, `Reload` picks up
+    /// an edit to a file already loaded, and both survive in the pane's list.
+    #[test]
+    fn theme_pane_lists_a_user_file_and_reload_sees_an_edit() {
+        let tmp = ThemeDir::new("user");
+        store::set_test_config(Some(tmp.config()));
+        std::fs::create_dir_all(tmp.themes()).unwrap();
+        // A theme whose page is unmistakably not the default: pure red.
+        let mut red = crate::theme::DARK;
+        red.bg = egui::Color32::from_rgb(0x40, 0x00, 0x00);
+        std::fs::write(tmp.themes().join("my-red.json"), red.to_json()).unwrap();
+
+        // `App::with` seeds from config; `reload_themes` is what the pane's
+        // Reload button calls, and what `App::new` calls at launch.
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(app.theme_errors.len(), 0, "{:?}", app.theme_errors);
+        let listed = app.themes.iter().any(|t| t.id == "my-red");
+        assert!(listed, "a user theme must be listed without a rebuild");
+
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            t.iter().any(|x| x.contains("my-red")),
+            "the user theme name must be drawn: {t:?}"
+        );
+
+        // Edit the file, then reload: the new colour is what the pick applies.
+        let mut blue = crate::theme::DARK;
+        blue.bg = egui::Color32::from_rgb(0x00, 0x00, 0x40);
+        std::fs::write(tmp.themes().join("my-red.json"), blue.to_json()).unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        let i = crate::theme::resolve(&app.themes, "my-red");
+        app.apply_theme(&egui::Context::default(), i);
+        assert_eq!(
+            crate::theme::active().bg,
+            egui::Color32::from_rgb(0x00, 0x00, 0x40),
+            "reload must pick up an edit to an already-loaded file"
+        );
+        assert_eq!(app.cfg.theme, "my-red");
+        store::set_test_config(None);
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
+    /// A malformed file never reaches the palette: the app stays on the default
+    /// and the pane names the file and the problem. Missing key and bad hex are
+    /// both rejected whole, not defaulted colour by colour.
+    #[test]
+    fn theme_pane_reports_a_bad_file_and_stays_on_the_default() {
+        let tmp = ThemeDir::new("bad");
+        store::set_test_config(Some(tmp.config()));
+        std::fs::create_dir_all(tmp.themes()).unwrap();
+        std::fs::write(tmp.themes().join("truncated.json"), "{\"bg\": \"#101216\"").unwrap();
+        let mut missing = crate::theme::DARK.to_json();
+        // Drop one key: the file must be refused, not filled in.
+        missing = missing.replace("  \"accent\": \"#5fb3e6\",\n", "");
+        missing = missing.replace("  \"accent\": \"#5fb3e6\"\n", "");
+        std::fs::write(tmp.themes().join("missing-key.json"), &missing).unwrap();
+        std::fs::write(
+            tmp.themes().join("bad-hex.json"),
+            crate::theme::DARK.to_json().replace("#5fb3e6", "#5fb3zz"),
+        )
+        .unwrap();
+
+        crate::theme::set_active(crate::theme::DARK, false);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(app.theme_errors.len(), 3, "{:?}", app.theme_errors);
+        assert_eq!(
+            app.themes.len(),
+            crate::theme::BUILTIN.len(),
+            "a broken file adds no theme"
+        );
+        assert_eq!(
+            crate::theme::active().bg,
+            crate::theme::DARK.bg,
+            "a broken file must leave the app on the default palette"
+        );
+
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        let t = render(&mut app, 960.0, 1000.0);
+        for name in ["truncated.json", "missing-key.json", "bad-hex.json"] {
+            assert!(
+                t.iter().any(|x| x.contains(name)),
+                "{name} must be named in the pane: {t:?}"
+            );
+        }
+        assert!(
+            t.iter().any(|x| x.contains("accent")),
+            "the missing key must be named: {t:?}"
+        );
+        store::set_test_config(None);
+    }
+
     #[test]
     fn display_tab_has_display_controls() {
         let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);

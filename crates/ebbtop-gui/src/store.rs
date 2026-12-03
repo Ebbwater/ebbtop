@@ -802,6 +802,50 @@ mod tests {
         assert_eq!(Config::default().language, "en");
     }
 
+    /// The theme is an id like `language`: missing resolves to the default,
+    /// an unknown id resolves to the default, and the raw value is kept.
+    #[test]
+    fn theme_is_an_id_with_a_default_and_no_colours() {
+        let c = parse_config(r#"{"sources":[]}"#);
+        assert_eq!(c.theme, "dark");
+        assert_eq!(Config::default().theme, "dark");
+
+        let c = parse_config(r#"{"sources":[],"theme":"light"}"#);
+        assert_eq!(c.theme, "light");
+
+        // An id this build does not know is never rewritten, and it must not
+        // make the rest of the config unparseable.
+        let c = parse_config(
+            r#"{"sources":[{"name":"a","url":"ws://h:1/ws"}],"theme":"solarized-future"}"#,
+        );
+        assert_eq!(c.theme, "solarized-future");
+        assert_eq!(c.sources.len(), 1);
+
+        // Only the id lives in the file: no colour, no hex triple.
+        let c = Config {
+            theme: "light".into(),
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).expect("serialize");
+        assert!(json.contains("\"theme\":\"light\""));
+        assert!(!json.contains('#'), "no colour may enter config.json");
+
+        // Round trip.
+        let back = parse_config(&json);
+        assert_eq!(back.theme, "light");
+        assert_eq!(back, c);
+    }
+
+    /// The themes folder sits beside `config.json`, in the same directory, and
+    /// is a directory (not a file) one level down.
+    #[test]
+    fn themes_dir_sits_beside_config() {
+        let cfg = config_path().expect("config dir");
+        let dir = themes_dir().expect("themes dir");
+        assert_eq!(dir.parent(), cfg.parent());
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("themes"));
+    }
+
     #[test]
     fn known_and_unknown_language_values() {
         let c = parse_config(r#"{"sources":[],"language":"zh-Hant-TW"}"#);
