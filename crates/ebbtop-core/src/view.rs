@@ -749,4 +749,71 @@ mod tests {
         };
         assert_eq!(pids(false), vec![2, 9, 7, 4]);
     }
+
+    /// `select_rows_by`/`sort_workloads_by` order by the DISPLAYED label, so a
+    /// container the GUI resolved to a name sorts under that name rather than
+    /// under its `libpod-<id>` key. This is the property the merge with the
+    /// sortable workloads pane depends on: without it the pane would sort
+    /// "zulu" above "web" depending on ids, and the user would read a list
+    /// that looks unsorted.
+    #[test]
+    fn display_resolver_decides_the_workload_order() {
+        let base = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let za = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let zb = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        // `zulu` has the SMALLER id, `web` the larger one: id order and name
+        // order disagree, which is what makes the assertion meaningful.
+        let display = |key: &str| -> String {
+            match key.strip_prefix("libpod-") {
+                Some(id) if id == za => "zulu".to_string(),
+                Some(id) if id == zb => "web".to_string(),
+                _ => workload_label(key),
+            }
+        };
+        let mut groups = vec![
+            WorkloadGroup {
+                key: format!("libpod-{zb}"),
+                pids: 1,
+                cpu_usage: 0.0,
+                mem_bytes: 0,
+            },
+            WorkloadGroup {
+                key: format!("libpod-{za}"),
+                pids: 1,
+                cpu_usage: 0.0,
+                mem_bytes: 0,
+            },
+        ];
+        sort_workloads_by(&mut groups, WorkloadSortKey::Name, false, &display);
+        assert_eq!(
+            groups.iter().map(|g| display(&g.key)).collect::<Vec<_>>(),
+            ["web", "zulu"],
+            "name order must follow the drawn label, not the id"
+        );
+        // The key-only helper still orders by the id label, which is what a
+        // host with no container runtime draws anyway.
+        sort_workloads(&mut groups, WorkloadSortKey::Name, false);
+        assert_eq!(
+            groups.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(),
+            [format!("libpod-{za}"), format!("libpod-{zb}")]
+        );
+
+        let mut rows = vec![
+            p(1, "a", "kyler", 0.0, 0),
+            p(2, "b", "kyler", 0.0, 0),
+            p(3, "c", "kyler", 0.0, 0),
+        ];
+        rows[0].cgroup = format!("{base}/libpod-{zb}.scope");
+        rows[1].cgroup = format!("{base}/libpod-{za}.scope");
+        let pids = |desc| -> Vec<u32> {
+            select_rows_by(&rows, "", SortKey::Workload, desc, &display)
+                .iter()
+                .map(|&i| rows[i].pid)
+                .collect()
+        };
+        // `(host)` sorts first: `(` precedes any letter, and that is the
+        // label the pane draws for the empty key.
+        assert_eq!(pids(false), vec![3, 1, 2]);
+        assert_eq!(pids(true), vec![2, 1, 3]);
+    }
 }
