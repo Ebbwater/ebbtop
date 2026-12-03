@@ -233,6 +233,24 @@ field does **not** steal the character or the focus — the wizard walkthrough
 types `t0/ken` into the token field and asserts both. Fix: honour the shortcut
 only when no text field has focus, or add a Settings toggle.
 
+### Passing — the Settings chord is a modifier shortcut, and 2.1.4 excludes it
+
+Settings opens from `Ctrl+,` on Windows and Linux and `⌘,` on macOS: one
+`Modifiers::COMMAND` shortcut covers both platforms, and the Settings button's
+hover text names the chord in the platform's own spelling, so the keyboard path
+is discoverable from the pointer path. WCAG 2.1.4 (Character Key Shortcuts)
+covers single-character keys; a modified chord is outside its scope, and the
+chord is not remappable by design (out of scope for this slice, like the rest of
+the key set).
+
+The chord is consumed at the top of `draw()` with `consume_shortcut`, so it
+fires with the process filter or any Settings text field holding the keyboard
+and never types a comma into the field, while a plain `,` with no modifier still
+types. A second press while Settings is open is a no-op, so an accidental press
+cannot discard the window's unsaved edits. Measured and pinned by
+`a11y_key_command_comma_opens_settings` (unfocused, filter-focused, already-open
+and bare-comma cases in one walk).
+
 ### Minor — no language hint reaches the screen reader (A-11)
 
 The client ships three UI languages, but egui 0.37's AccessKit adapter never
@@ -258,6 +276,7 @@ reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
 | Text contrast on page/panel/bar, badges, warnings/errors, buttons (normal, hover, focused) | `wcag_aa_text_contrast_holds_for_every_passing_pair` (19 pairs, 4.64:1 … 14.74:1) |
 | Load bars and CPU cells: 3:1 for the graphic, 4.5:1 for the text over the wash | `wcag_non_text_contrast_for_load_bars` |
 | Zoom works from the keyboard (Ctrl/Cmd + `=`/`+`/`-`/`0`) and persists | `a11y_keyboard_zoom_works_and_persists` |
+| Settings opens from the keyboard (Ctrl `,` / ⌘ `,`), works with a text field focused without typing the comma, and a second press is a no-op | `a11y_key_command_comma_opens_settings` |
 | No visible text overlaps at 100/150/200 % zoom | `a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable` |
 | Disabled text is exempt from 1.4.3 and measured at 2.28:1 (recorded, not relied on) | `wcag_disabled_text_is_exempt_but_measured` |
 | The global `/` shortcut never swallows a character or focus from a field being typed into | `a11y_keyboard_operates_the_pairing_wizard` (types `t0/ken`) |
@@ -293,20 +312,22 @@ app, and no claim is made about them:
 
 ```
 $ cargo test -p ebbtop-gui --locked a11y:: -- --test-threads=1
-running 12 tests
+running 14 tests
 a11y_every_screen_exposes_named_controls ... ok
 a11y_focus_visual_on_buttons_but_not_on_titles_or_rows ... ok
+a11y_key_command_comma_opens_settings ... ok
 a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent ... ok
 a11y_keyboard_operates_the_pairing_wizard ... ok
 a11y_keyboard_selects_a_row_and_reaches_kill ... ok
 a11y_keyboard_zoom_works_and_persists ... ok
+a11y_p_typed_into_the_filter_is_not_the_pin_shortcut ... ok
 a11y_painted_metrics_are_not_in_the_tree ... ok
 a11y_status_changes_are_not_announced ... ok
 a11y_status_state_is_not_colour_only ... ok
 a11y_tab_order_starts_in_the_status_bar_and_wraps ... ok
 a11y_table_rows_and_splitter_have_no_role_or_name ... ok
 a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable ... ok
-test result: ok. 12 passed; 0 failed
+test result: ok. 14 passed; 0 failed
 
 $ cargo test -p ebbtop-gui --locked wcag
 running 4 tests
@@ -381,7 +402,11 @@ while a text field has the keyboard). The selected process opens a detail pane
 whose Kill action is reachable with Tab and opened with Space. In the kill
 confirmation, Tab and Space choose the signal and run it. Every step of the
 first-run wizard (host name, address, token, pairing code) can be reached and
-activated from the keyboard.
+activated from the keyboard. Settings also opens with the standard keyboard
+chord (Ctrl+, on Windows and Linux, ⌘, on macOS) from anywhere in the window,
+with the same chord named in the Settings button's hover text; it does not type
+the comma into a field that has the keyboard, and pressing it again with
+Settings open leaves the window (and its unsaved edits) alone.
 
 Screen readers: buttons, text fields, check boxes, drop-downs, sliders and
 dialog titles are exposed with their names and roles through the Windows UI
