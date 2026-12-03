@@ -1306,6 +1306,84 @@ fn a11y_keyboard_operates_the_pairing_wizard() {
     assert!(save.disabled, "Save must stay disabled until a green Test");
 }
 
+/// Issue 39: the Sources add row's token field is a named password input that
+/// Tab reaches, and the Connection tab's field is a named input that is
+/// disabled (visibly and in the tree) while the credential gate is closed and
+/// enabled once it opens. Both are read from the AccessKit tree a platform
+/// adapter would actually receive.
+#[test]
+fn a11y_token_fields_are_named_and_the_gate_is_reflected() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+
+    // Sources: the add row's three fields and Add are all reachable with a
+    // name, and the token field is a PasswordInput.
+    let mut w = Walk::new();
+    let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+    app.onboard = None;
+    app.settings_open = true;
+    app.settings_tab = SettingsTab::Sources;
+    w.settle(&mut app, SCREEN);
+
+    let mut seen: Vec<&'static str> = vec![];
+    for want in ["New source name", "New source URL", "New source token"] {
+        let found = w
+            .focus_matching(&mut app, SCREEN, 40, |n| n.name() == Some(want))
+            .unwrap_or_else(|| panic!("{want:?} must be reachable with Tab"));
+        let node = found
+            .1
+            .by_name(want)
+            .expect("the field is in the tree after focus");
+        seen.push(want);
+        if want == "New source token" {
+            assert_eq!(
+                node.role_name(),
+                "PasswordInput",
+                "the add row's token field must not expose its value as text"
+            );
+        }
+    }
+    assert_eq!(seen.len(), 3, "all three add-row fields are Tab stops");
+    // The password field never renders the typed value.
+    app.source_token_edit = SENTINEL.into();
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert!(
+        !f.tree_text().iter().any(|t| t.contains(SENTINEL)),
+        "the add-row token reached the accessibility tree"
+    );
+
+    // Connection, fresh install: the field is present, named, and disabled.
+    let mut w = Walk::new();
+    let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+    app.onboard = None;
+    app.settings_open = true;
+    app.settings_tab = SettingsTab::Connection;
+    let f = w.settle(&mut app, SCREEN);
+    let tok = f
+        .by_name("Agent token")
+        .expect("the Connection token field must stay in the tree, just disabled");
+    assert!(tok.disabled, "a fresh install must disable the token field");
+    assert!(
+        f.texts
+            .iter()
+            .any(|t| t.contains("the token field unlocks once a source has a stored credential")),
+        "the gate's reason is not drawn: {:?}",
+        f.texts
+    );
+
+    // Connection, stored credential: enabled, same name and role.
+    let mut w = Walk::new();
+    let mut app = App::with(two_source_cfg(), None, TokenSource::Keyring, None);
+    app.onboard = None;
+    app.settings_open = true;
+    app.settings_tab = SettingsTab::Connection;
+    let f = w.settle(&mut app, SCREEN);
+    let tok = f.by_name("Agent token").expect("token field in the tree");
+    assert!(
+        !tok.disabled,
+        "a stored credential must enable the token field on launch"
+    );
+}
+
 /// Finding A-9 (pinned gap): state changes are drawn, not announced. The
 /// connection badge, the kill result and the update prompt all appear as plain
 /// static text; the tree carries no `Alert`/live node and focus never moves to
