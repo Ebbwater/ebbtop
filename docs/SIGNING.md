@@ -356,9 +356,11 @@ and ANSI colour codes first, because msstore-cli colourises those lines.
 **Triggers, both workflows.** A `v*` tag runs `windows-build.yml` and then
 `store-publish.yml` (`workflow_run`, which GitHub only delivers when the file
 exists on the default branch — so merging this workflow is what arms the
-chain). `workflow_dispatch` on `windows-build.yml` builds and certifies only; to
-publish from such a run, dispatch `store-publish.yml` with that run id, which is
-also the fallback if a chained run does not appear. `dry_run` defaults to true
+chain). `workflow_dispatch` on `windows-build.yml` builds and certifies only, and such a
+run can **not** be published: it carries no release tag, so `store-publish.yml`
+refuses any run that was not a tag push. The manual fallback, when a chained run
+does not appear, is to dispatch `store-publish.yml` with the id of the **tag
+push** `windows-build` run. `dry_run` defaults to true
 there, which prints the planned commands with every credential redacted and
 makes no Store call.
 

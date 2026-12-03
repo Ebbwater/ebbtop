@@ -608,7 +608,9 @@ in-app purchases, no subscriptions, no ads.
       so a manual Partner Center upload is still the fallback.
       `verify-msix.py` and `wack-gate` must pass, and the submission summary
       must report an accepted status (`PreProcessing`, `Certification`,
-      `Release`, `Publishing` or `Published`) with its submission id. Being in
+      `Release`, `Publishing` or `Published`). The CLI prints a submission id
+      only when a submission fails, so on success read the id from Partner
+      Center. Being in
       certification is a successful submission; the listing appears up to
       three business days later.
 - [ ] Listing text above pasted; age rating questionnaire answered as above.

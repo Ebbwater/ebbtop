@@ -14,8 +14,8 @@ name: windows-build
 # tests are not part of a signing request, and hosted minutes are billed.
 #
 # Store publishing is NOT a job here: .github/workflows/store-publish.yml runs
-# after this workflow succeeds. A manual dispatch builds and certifies only;
-# publish from store-publish.yml with this run's id.
+# after a tag-push run of this workflow succeeds. A manual dispatch builds and
+# certifies only and cannot be published (it has no release tag).
 on:
   push:
     tags: ["v*"]

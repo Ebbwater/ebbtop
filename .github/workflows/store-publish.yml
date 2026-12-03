@@ -73,8 +73,10 @@ jobs:
         id: target
         shell: pwsh
         env:
-          # Read-only token, scoped to this step: the gate reads the run and
-          # the tag ref. Download-artifact gets its own token below.
+          # Read-only GITHUB_TOKEN for this step's run and tag-ref reads
+          # (download-artifact gets its own below). Note the Store credentials
+          # are job-level env, so they are present here too; this step only
+          # calls `gh api` on this repository and prints none of them.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -94,6 +96,12 @@ jobs:
           # payload alone: the run must be a successful push of a tag, and the
           # tag must still point at the run's commit.
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$runId" | ConvertFrom-Json
+          if ($run.repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw "run $runId belongs to '$($run.repository.full_name)', not $env:GITHUB_REPOSITORY"
+          }
+          if ($run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw "run $runId built code from '$($run.head_repository.full_name)', not $env:GITHUB_REPOSITORY"
+          }
           if ($run.conclusion -ne 'success') {
             throw "run $runId concluded '$($run.conclusion)', not success"
           }

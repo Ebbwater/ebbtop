@@ -459,5 +459,5 @@ neither the recipe nor the Store can drift:
 
 `windows-build.yml` triggers on `v*` tags or manual dispatch only, so it never
 runs for an ordinary push. `store-publish.yml` triggers on that workflow's
-completion (or a manual dispatch naming its run id), so a red Store run is
+completion (or a manual dispatch naming the tag-push run id), so a red Store run is
 never a red build run.
