@@ -576,7 +576,7 @@ case_source_parity() {
           <(sed -E 's/[0-9a-f]{64}/<token>/g; s#repo-(base|cand)#<repo>#g; s#home-parity-(base|cand)#<home>#g' "$cand_out") \
     || fail "$name" "installer output differs from base"
   local cargo_args; cargo_args="$(sort -u "$STATE/cargo.log")"
-  [[ "$cargo_args" == "build --release --locked -p ebbtop-agent --no-default-features --features gpu" ]] \
+  [[ "$cargo_args" == "build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db" ]] \
     || fail "$name" "cargo was not called with the base build line: $cargo_args"
   [[ "$(wc -l < "$STATE/cargo.log")" == 2 ]] || fail "$name" "expected one cargo build per script, saw $(wc -l < "$STATE/cargo.log")"
   note "both scripts called: cargo $cargo_args"

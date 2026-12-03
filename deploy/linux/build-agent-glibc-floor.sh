@@ -42,7 +42,9 @@ MAX_FLOOR="${EBBTOP_MAX_GLIBC_FLOOR:-2.31}"
 TARGET_DIR="$ROOT/target/linux-glibc-floor"
 BIN="$TARGET_DIR/release/ebbtop-agent"
 CARGO_HOME_VOLUME="ebbtop-glibc-floor-cargo"
-CARGO_LINE=(cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu)
+# podman-db: name rootless containers from podman's storage db (read-only) when
+# the hardened unit stops `podman ps`; --no-default-features would drop it.
+CARGO_LINE=(cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db)
 
 MODE=container
 while [[ $# -gt 0 ]]; do
