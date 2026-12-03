@@ -136,7 +136,7 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 670 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 668 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
 主题、可排序且显示容器名称的工作负载、设置快捷键、在同一处添加主机与令牌，以及更安静的只读配对。
@@ -148,7 +148,7 @@ EbbTop 由汐度（Ebbwater）开发。
 - 在同一处添加主机和令牌：来源页的添加行同时接受两者。若凭据存储拒绝该令牌，应用会为本次会话保留它，或如实说明。
 - 只读配对更安静：进程详情与日志的拒绝每条连接只记录一次，不再每秒记录一次；只读客户端不请求详情，终止操作也以相同原因被禁用。
 
-较旧的 Linux 主机同样可用：代理可安装在 glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）上。用 ebbtop-install.sh --update 升级；旧版代理令牌不变，但容器名称需要 0.4.1 版的代理。
+Linux 代理现在可安装在较旧的主机上：glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）。容器名称和更安静的日志属于代理端改动，请运行 ebbtop-install.sh --update；旧版代理的令牌仍然有效。
 ```
 
 ### zh-CN Previous releases
@@ -210,7 +210,7 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 699 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 698 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
 主題、可排序且顯示容器名稱的工作負載、設定快速鍵、在同一處新增主機與權杖，以及更安靜的唯讀配對。
@@ -222,7 +222,7 @@ EbbTop 由汐度（Ebbwater）開發。
 - 在同一處新增主機和權杖：來源頁的新增列同時接受兩者。若認證存放區拒絕該權杖，應用程式會為本次工作階段保留它，或如實說明。
 - 唯讀配對更安靜：處理程序詳細資料與記錄檔的拒絕每條連線只記錄一次，不再每秒記錄一次；唯讀用戶端不要求詳細資料，終止動作也以相同原因停用。
 
-較舊的 Linux 主機同樣可用：代理程式可安裝在 glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）上。用 ebbtop-install.sh --update 升級；舊版代理程式權杖不變，但容器名稱需要 0.4.1 版的代理程式。
+Linux 代理程式現在可安裝在較舊的主機上：glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）。容器名稱與更安靜的記錄檔屬於代理程式端變更，請執行 ebbtop-install.sh --update；舊版代理程式的權杖仍然有效。
 ```
 
 ### zh-TW Previous releases
@@ -241,9 +241,11 @@ EbbTop 由汐度（Ebbwater）開發。
 ## What's new in this version
 
 Applies to the 0.4.1 submission (the Store still serves 0.3.2). Partner
-Center's What's new field takes 1500 characters; the block below is 1496. The
+Center's What's new field takes 1500 characters; the block below is 1497. The
 0.3.2 first-release summary is kept under "Previous releases" so a
-reviewer can see what the live Store build carries.
+reviewer can see what the live Store build carries. The block lists the
+0.4.0 and 0.4.1 client features a Store user gains; it is not a full
+changelog, because the field has room for the highlights only.
 
 ```
 Themes, sortable workloads with container names, a Settings shortcut, a host and its token in one place, and quieter read-only pairing.
@@ -255,33 +257,35 @@ Themes, sortable workloads with container names, a Settings shortcut, a host and
 - A host and its token in one place: the Sources add row takes both. If the credential store refuses the token, the app keeps it for the session or says so.
 - Read-only pairing is quieter: process detail and journal refusals are logged once per connection, not once a second; a read-only client asks for no detail, and Kill is disabled for that reason.
 
-Older Linux hosts work too: the agent installs on glibc 2.31+ (Debian 11+, Ubuntu 20.04+). Upgrade with ebbtop-install.sh --update; an older agent keeps its tokens but needs 0.4.1 for container names.
+The Linux agent installs on older hosts: glibc 2.31+ (Debian 11+, Ubuntu 20.04+). Container names and the quieter journal are agent-side: run ebbtop-install.sh --update. Older agents keep their tokens.
 ```
 
 ## How these lengths were measured
 
 Partner Center counts characters, not bytes, and a count recorded here that
 disagrees with the field limit is a false claim even when the text fits. Every
-number above was produced by decoding the shipped block and calling `len()` on
-it, so CJK text counts per character:
+number below was produced by decoding the shipped block and calling `len()` on
+it, so CJK text counts per character (`FENCE` is three backticks):
 
 ```sh
 python3 - <<'PY'
-import re
+FENCE = chr(96) * 3
 t = open('docs/store-listing.md', encoding='utf-8').read()
-for head in ('### zh-CN What\'s new', '### zh-TW What\'s new',
+for head in ("### zh-CN What's new", "### zh-TW What's new",
              "## What's new in this version"):
     i = t.index(head)
-    s = t.index('```\n', i) + 4
-    print(head, len(t[s:t.index('\n```', s)]))
-kw = re.search(r'```\n(linux, macos.*?)\n```', t, re.S).group(1)
-e = [k.strip() for k in kw.split(',')]
+    s = t.index(FENCE + '\n', i) + len(FENCE) + 1
+    print(head, len(t[s:t.index('\n' + FENCE, s)]))
+h = t.rindex('keywords / search terms')      # the section, not this script
+s = t.index(FENCE + '\n', h) + len(FENCE) + 1
+block = t[s:t.index('\n' + FENCE, s)].replace('\n', ' ')
+e = [k.strip() for k in block.split(',') if k.strip()]
 print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
-      max(map(len, e)), 'longest', max(e, key=len))
+      max(map(len, e)), 'longest', repr(max(e, key=len)))
 PY
 ```
 
-Measured: en-US 1496, zh-CN 670, zh-TW 699 characters against the 1500 limit,
+Measured: en-US 1497, zh-CN 668, zh-TW 698 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
