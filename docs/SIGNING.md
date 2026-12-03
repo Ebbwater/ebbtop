@@ -293,19 +293,53 @@ A release is the maintainer's decision: the owner approves by creating the `v*`
 tag. The `store-package` and `wack-gate` jobs gate a `store-publish` job that
 commits the unsigned MSIX to Store product `9PJJXH1SBQ23` and polls to
 PUBLISHED. No listing or metadata changes are made. A manual `workflow_dispatch`
-with `tag` set and `dry_run` false also publishes. The job declares the
-`store-publish` GitHub environment with no required reviewers and no wait timer.
+with `tag` set and `dry_run` false also publishes.
 
-Publishing needs an owner-provisioned credential: a dedicated Entra application
-with the Partner Center Manager role. Its certificate or secret is held in
-GitHub secrets (`AZURE_AD_APPLICATION_CERT_B64` with
-`AZURE_AD_APPLICATION_CERT_PASSWORD`, or `AZURE_AD_APPLICATION_SECRET`, plus
-`AZURE_AD_TENANT_ID`, `AZURE_AD_APPLICATION_CLIENT_ID` and `SELLER_ID`). The
-k-server Arc identity is not used for Store publishing.
+### Automatic Store publishing
 
-To roll back a published release, delete the pending submission in Partner
-Center or with `msstore submission delete 9PJJXH1SBQ23 --no-confirm`. Removing
-the GitHub secrets stops future publishes.
+**Off by default. Publishing happens only after the owner opts in twice:** the
+`store-publish` environment with its secrets must exist **and** the repository
+variable `STORE_PUBLISH_ENABLED` must be `true`. Until both are done the job is
+skipped and nothing is published, which is the state today: the repository has
+no `store-publish` environment, so no Store credential exists.
+
+A release cannot break on this. `windows-build.yml` fails a tag whose
+`store-package`, `windows-x64` or `macos-*` job fails, and
+`deploy/release/assemble.sh` refuses a windows-build run whose conclusion is not
+`success`, so the publish path is built to be invisible when it is not
+configured:
+
+1. **Job-level gate.** `if: vars.STORE_PUBLISH_ENABLED == 'true' && (...)`. With
+   the variable unset the job is `skipped`, not failed, and a skipped job does
+   not change a run's conclusion. An `environment:` only resolves when a job
+   starts, so a missing `store-publish` environment is not an error either.
+2. **Credential preflight.** If the variable is set but a required secret is
+   empty, the first step names each missing key (by name, never a value) in the
+   run summary and ends the publish path with success. The release artifacts
+   above it are already complete at that point.
+
+To turn it on, in this order:
+
+1. Create the Entra application with the Partner Center **Manager** role, and
+   register it in Partner Center under Account settings, User management,
+   Microsoft Entra applications.
+2. Create the `store-publish` GitHub environment (no required reviewers, no wait
+   timer) and add its secrets: `AZURE_AD_TENANT_ID`, `SELLER_ID`,
+   `AZURE_AD_APPLICATION_CLIENT_ID`, and either
+   `AZURE_AD_APPLICATION_CERT_B64` **with**
+   `AZURE_AD_APPLICATION_CERT_PASSWORD`, or `AZURE_AD_APPLICATION_SECRET`.
+   Certificate auth wins when both are present.
+3. Set the repository variable `STORE_PUBLISH_ENABLED` to `true`
+   (`gh variable set STORE_PUBLISH_ENABLED --body true`).
+4. Dispatch `windows-build.yml` for a tag with `dry_run` on (the default) to see
+   the planned commands with every credential redacted. A dry run makes no Store
+   call and uploads nothing. Then cut the next real `v*` tag.
+
+The k-server Arc identity is not used for Store publishing. Rollback: delete the
+pending submission in Partner Center or with
+`msstore submission delete 9PJJXH1SBQ23 --no-confirm`. Setting
+`STORE_PUBLISH_ENABLED` to anything other than `true`, or removing the
+environment secrets, stops future publishes without touching the build jobs.
 
 ## Artifact metadata
 
