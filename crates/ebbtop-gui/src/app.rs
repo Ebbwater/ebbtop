@@ -4516,7 +4516,10 @@ impl App {
             // A token typed here is the operator's manual token: it is
             // full scope again. A read-only token pasted by mistake is
             // caught by the first refusal, which downgrades the session.
-            if !self.token_edit.trim().is_empty() {
+            // Read the value taken at the top, never `token_edit`: the take
+            // above empties the field, so a read here always saw nothing and
+            // the reset never fired (#39 review finding 1).
+            if !t.is_empty() {
                 s.scope = client::Scope::Full;
             }
         }
@@ -7541,6 +7544,47 @@ mod tests {
             "the field must be cleared after a successful save"
         );
         let _ = creds;
+        clear_isolated_state(&dir);
+    }
+
+    /// Issue 39 review finding 1: `save_settings()` takes `token_edit` up front,
+    /// so a later read of the field always saw an empty string and the #29
+    /// scope reset never fired. A typed token must put the source back to full
+    /// scope; a blank one must keep the read-only scope it came with.
+    #[test]
+    fn connection_save_with_a_typed_token_resets_a_read_only_source() {
+        let (_creds, dir) = isolated_state("save-scope-reset");
+        store::save_token_for("lab", &seed_token()).expect("seed a credential");
+        let mut cfg = two_source_cfg();
+        cfg.sources[1].scope = client::Scope::ReadOnly;
+        let mut app = App::with(cfg, Some(seed_token()), TokenSource::Keyring, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+
+        // A typed token is the operator's manual token: full scope again.
+        app.token_edit = issued_token();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            app.cfg.sources[1].scope,
+            client::Scope::Full,
+            "a typed token must reset the source's scope to full"
+        );
+        assert!(
+            app.token_edit.is_empty(),
+            "the field must be emptied once the token is taken"
+        );
+
+        // A blank token keeps the read-only scope: nothing was typed, so there
+        // is nothing that could have widened it.
+        app.cfg.sources[1].scope = client::Scope::ReadOnly;
+        app.token_edit.clear();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            app.cfg.sources[1].scope,
+            client::Scope::ReadOnly,
+            "a blank Save must not widen a read-only source"
+        );
         clear_isolated_state(&dir);
     }
 
