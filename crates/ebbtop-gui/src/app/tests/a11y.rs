@@ -1372,7 +1372,12 @@ fn a11y_token_fields_are_named_and_the_gate_is_reflected() {
 
     // Connection, stored credential: enabled, same name and role.
     let mut w = Walk::new();
-    let mut app = App::with(two_source_cfg(), None, TokenSource::Keyring, None);
+    let mut app = App::with(
+        two_source_cfg(),
+        Some("t".into()),
+        TokenSource::Keyring,
+        None,
+    );
     app.onboard = None;
     app.settings_open = true;
     app.settings_tab = SettingsTab::Connection;

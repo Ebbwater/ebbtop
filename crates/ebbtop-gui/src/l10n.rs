@@ -164,6 +164,7 @@ strings! {
     HintPasteToken => ("paste the agent token", "粘贴代理令牌", "貼上代理程式權杖"),
     AccessAgentToken => ("Agent token", "代理令牌", "代理程式權杖"),
     BtnTest => ("Test", "测试", "測試"),
+    TestPassed => ("tested", "已测试", "已測試"),
     BtnSaveConnect => ("Save and connect", "保存并连接", "儲存並連線"),
     BtnUsePairingCode => ("Use a pairing code", "使用配对码", "使用配對碼"),
     HoverUsePairingCode => (
