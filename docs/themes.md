@@ -82,6 +82,15 @@ bar: the top bar is `box` lifted 35% toward `line`, and its one-pixel rule is
 `line` pulled 30% toward `accent`. The striped-row shade is derived the same way,
 `box` lifted 20% toward `line`, so it follows the panel it sits on.
 
+The graph **value polyline** is derived too: each graph's series colour (`cpu`,
+`mem`, `gpu`, `disk`, `rx`, `tx` or a `heat()` stop) is blended toward `text`
+when the page is lighter than its text and toward white otherwise. That is what
+keeps the line readable — 10.19:1 against the `light` page where the
+always-toward-white blend measured 2.38:1, while `dark` and `contrast` keep
+their exact previous bytes. The direction is not a file key, so a theme file is
+still the 17 colours below and a file written before this existed loads
+unchanged; the blend follows the file's own `bg` and `text`.
+
 The default `dark` theme keeps the exact 19 values it shipped with before
 themes existed (including a striped-row shade of `#1b1f26`, pinned by
 `theme::tests::default_palette_is_the_shipped_dark_literals`), which is why an
