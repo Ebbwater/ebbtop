@@ -110,6 +110,10 @@ pub struct ClientConfig {
     /// Shared, so the GUI can explain the empty detail pane; the session
     /// reads it every tick, so the loop stops asking after one refusal.
     pub session_read_only: Arc<AtomicBool>,
+    /// Set once this client has asked an agent for container labels and got
+    /// no reply in time. Shared across reconnects (like `session_read_only`),
+    /// so the client never asks that agent again for its lifetime.
+    pub labels_unsupported: Arc<AtomicBool>,
     /// Poll period. 1000 ms is the design target.
     pub tick: Duration,
     /// Request disks every N ticks.
@@ -144,6 +148,7 @@ impl ClientConfig {
             token,
             scope: Scope::Full,
             session_read_only: Arc::new(AtomicBool::new(false)),
+            labels_unsupported: Arc::new(AtomicBool::new(false)),
             tick: Duration::from_millis(1000),
             disks_every: 5,
             reply_timeout: Duration::from_millis(3000),
@@ -625,10 +630,10 @@ async fn session<F: FnMut(Event)>(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut n: u32 = 0;
     // Container labels are an 0.4.1 agent call. An older agent ignores the
-    // text it does not know and never replies, so asking it would hit the
-    // reply deadline and drop the whole session. Ask only an agent that says
-    // it is new enough, and stop for the session after one unanswered try.
-    let mut labels_supported = true;
+    // text it does not know and never replies. Ask only an agent that does not
+    // report an older version, and after one unanswered try never ask this
+    // agent again (the flag outlives the session; see the timeout arm below).
+    let mut labels_supported = !cfg.labels_unsupported.load(Ordering::Relaxed);
     let mut kill_rx = kill_rx;
     // A stored read-only scope is announced up front so the UI can explain the
     // detail pane before the first tick, and a scope discovered from a refusal
@@ -793,9 +798,19 @@ async fn session<F: FnMut(Event)>(
                     labels,
                     recv_ms: now_ms(),
                 }),
-                // No reply: an agent without the call. Keep the session and
-                // never ask again on it.
-                None => labels_supported = false,
+                // No reply in time. Either an agent without the call, or one
+                // that will answer late; a late frame would be read as the
+                // next request's reply, so this connection can no longer be
+                // trusted to stay in step. Remember the agent does not answer
+                // (for this client's lifetime) and reconnect once.
+                None => {
+                    cfg.labels_unsupported.store(true, Ordering::Relaxed);
+                    anyhow::bail!(
+                        "get_container_labels: no reply within {} ms; \
+                         not asking this agent again",
+                        cfg.reply_timeout.as_millis()
+                    );
+                }
             }
         }
         n = n.wrapping_add(1);
@@ -841,8 +856,9 @@ pub fn agent_lacks_container_labels(agent_version: Option<&str>) -> bool {
 }
 
 /// Like [`request`], but a missing reply within the deadline is `Ok(None)`
-/// instead of an error, for optional calls an older agent may not know. A
-/// closed connection or a bad frame is still an error.
+/// instead of an error, so the caller can record that the agent does not
+/// answer this optional call before it drops the connection. A closed
+/// connection or a bad frame is still an error.
 async fn request_or_silence<T>(
     ws: &mut Ws,
     send: &str,
@@ -1008,7 +1024,7 @@ mod tests {
         std::net::SocketAddr,
         std::sync::Arc<std::sync::Mutex<AgentSaw>>,
     ) {
-        fake_agent_with(refuse_detail, true, None).await
+        fake_agent_with(refuse_detail, true, None, 0).await
     }
 
     /// `answer_labels: false` is a pre-0.4.1 agent: it ignores
@@ -1018,6 +1034,7 @@ mod tests {
         refuse_detail: bool,
         answer_labels: bool,
         agent_version: Option<&'static str>,
+        labels_delay_ms: u64,
     ) -> (
         std::net::SocketAddr,
         std::sync::Arc<std::sync::Mutex<AgentSaw>>,
@@ -1078,6 +1095,9 @@ mod tests {
                         Some(Message::text("[]"))
                     } else if req == "get_container_labels" {
                         seen.lock().unwrap().labels += 1;
+                        if labels_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(labels_delay_ms)).await;
+                        }
                         answer_labels
                             .then(|| Message::text(r#"{"labels":{},"cached_at":1,"source":""}"#))
                     } else {
@@ -1142,7 +1162,7 @@ mod tests {
     /// the 0.4.1 client must not ask it, and must stay on one connection.
     #[tokio::test]
     async fn an_0_4_0_agent_is_never_asked_for_container_labels() {
-        let (addr, saw) = fake_agent_with(false, false, Some("0.4.0")).await;
+        let (addr, saw) = fake_agent_with(false, false, Some("0.4.0"), 0).await;
         let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
         cfg.tick = Duration::from_millis(10);
         cfg.reply_timeout = Duration::from_millis(300);
@@ -1160,26 +1180,70 @@ mod tests {
     }
 
     /// An agent with no readable version that ignores the call (an old build
-    /// without the field): asked once, then never again, on one connection.
+    /// without the field): asked once, one reconnect, then never asked again.
     #[tokio::test]
-    async fn a_silent_agent_is_asked_for_labels_once_and_the_session_survives() {
-        let (addr, saw) = fake_agent_with(false, false, None).await;
+    async fn a_silent_agent_is_asked_for_labels_once_and_then_left_alone() {
+        let (addr, saw) = fake_agent_with(false, false, None, 0).await;
         let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
         cfg.tick = Duration::from_millis(10);
         cfg.reply_timeout = Duration::from_millis(300);
+        cfg.backoff_min = Duration::from_millis(10);
         let task = tokio::spawn(run_with_kill(cfg, None, |_| {}));
         let count = saw.clone();
         wait_for(|| count.lock().unwrap().metrics >= 70).await;
         task.abort();
         let agent = saw.lock().unwrap();
-        assert_eq!(agent.labels, 1, "one unanswered try, then stop");
-        assert_eq!(agent.connections, 1, "silence must not drop the session");
+        assert_eq!(agent.labels, 1, "one unanswered try, then never again");
+        assert!(
+            agent.connections <= 2,
+            "at most one reconnect: saw {}",
+            agent.connections
+        );
+    }
+
+    /// A 0.4.1 agent that answers the labels call after the deadline: the late
+    /// frame must never be read as the next request's reply. One reconnect,
+    /// then the client stops asking, and metrics keep flowing.
+    #[tokio::test]
+    async fn a_late_labels_reply_is_never_read_as_the_next_reply() {
+        use tokio::sync::mpsc::unbounded_channel;
+        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 400).await;
+        let mut cfg = ClientConfig::new(
+            format!("ws://{addr}/ws"),
+            Some("late-reply-test-token".into()),
+        );
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.backoff_min = Duration::from_millis(10);
+        let (tx, mut rx) = unbounded_channel::<String>();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            if let Event::Disconnected { reason, .. } = ev {
+                let _ = tx.send(reason);
+            }
+        }));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 70).await;
+        task.abort();
+        let mut reasons = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            reasons.push(r);
+        }
+        assert!(
+            reasons.iter().all(|r| r.contains("get_container_labels")),
+            "a late labels frame was misread as another reply: {reasons:?}"
+        );
+        assert!(reasons.len() <= 1, "at most one reconnect: {reasons:?}");
+        assert_eq!(
+            saw.lock().unwrap().labels,
+            1,
+            "asked once, then never again"
+        );
     }
 
     /// An 0.4.1 agent answers, so labels keep flowing every 30 ticks.
     #[tokio::test]
     async fn an_0_4_1_agent_is_asked_for_labels_on_the_cadence() {
-        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1")).await;
+        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 0).await;
         let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
         cfg.tick = Duration::from_millis(10);
         cfg.reply_timeout = Duration::from_millis(300);

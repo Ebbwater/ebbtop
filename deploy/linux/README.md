@@ -280,8 +280,12 @@ bash deploy/linux/test-prebuilt-install.sh
 ```
 
 `package-agent.sh` refuses a dirty tree, a non-ELF binary, a wrong ELF machine,
-a non-x86-64 target or a binary whose measured `GLIBC_*` floor is above
-`EBBTOP_MAX_GLIBC_FLOOR` (default 2.31), writes the five members with a fixed
+a non-x86-64 target, a binary whose measured `GLIBC_*` floor is above
+`EBBTOP_MAX_GLIBC_FLOOR` (default 2.31), a binary built without the `podman-db`
+feature (no container-name reader inside; `EBBTOP_ALLOW_NO_PODMAN_DB=1` skips
+this check for a deliberate local build) or a binary whose `--version` is not
+the workspace version in `Cargo.toml` (a stale build). Unless `EBBTOP_AGENT_BIN`
+names a binary, it always rebuilds the floor agent first. It writes the five members with a fixed
 order and mtime
 (the tarball is reproducible), verifies the member set it just wrote and prints
 the member list, the size and the tarball **sha256**.
