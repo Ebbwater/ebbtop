@@ -250,6 +250,7 @@ Agent updating, a sharper live view, and a tighter read-only scope.
 - Graphs hatch the exact interval where samples are missing instead of drawing a straight line across an outage.
 - The selected row is now readable: a lighter highlight and white text, meeting WCAG 2.2 AA contrast.
 - A discovery scan that finds nothing explains the three real causes and shows the pair command with a Copy button.
+- Adding a host is one step: Settings > Sources takes the name, address and token together and stores the credential with the host. The Connection tab's token field now waits until a host has a stored credential or has passed a Test, and says so when it is disabled.
 - A paired (read-only) token can no longer request process detail or journal text, and secret-shaped values are redacted from command lines before they leave the host.
 - The interface remains in English, Simplified Chinese and Traditional Chinese, and the app still updates through the Microsoft Store.
 ```

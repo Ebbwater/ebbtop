@@ -2899,9 +2899,50 @@ impl App {
         });
     }
 
+    /// Poll the Sources tab's in-flight Test. A green result records the
+    /// normalized URL it was started for, so a later failed Test on another
+    /// source cannot erase it; a failure clears only its own URL. Split from
+    /// `settings()` so tests can drive it without a frame.
+    fn poll_source_test(&mut self) {
+        if !self.testing {
+            return;
+        }
+        match self.test_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            Some(r) => {
+                self.testing = false;
+                self.test_rx = None;
+                // The URL this test was started for, not whatever the active
+                // source is now: a switch mid-test must not mark the wrong
+                // source green.
+                let tested = self.test_for.take();
+                match r {
+                    Ok(host) => {
+                        if let Some(u) = tested {
+                            self.source_test_ok.insert(u);
+                        }
+                        self.source_failure = None;
+                        self.source_msg = Some(l10n::fmt(self.loc(), Key::ConnectedTo, &[&host]));
+                    }
+                    Err(e) => {
+                        if let Some(u) = tested {
+                            self.source_test_ok.remove(&u);
+                        }
+                        let d = client::Diagnosis::from_error(&client::redact(
+                            e,
+                            self.token.as_deref(),
+                        ));
+                        store::append_log(&format!("source test {}", d.log_line()));
+                        self.source_msg = None;
+                        self.source_failure = Some(d);
+                    }
+                }
+            }
+            None if self.test_rx.is_none() => self.testing = false,
+            None => {}
+        }
+    }
+
     /// A normalized URL the Sources tab has connected to successfully. The gate
-    /// reads this per source, so a later failed Test on another source cannot
-    /// erase a green one.
     fn is_probe_green(&self, url: &str) -> bool {
         self.source_test_ok.contains(url)
     }
@@ -3633,42 +3674,7 @@ impl App {
             self.settings_paired(ctx, &url, out);
         }
         // Poll the in-flight connection test, if any.
-        if self.testing {
-            match self.test_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                Some(r) => {
-                    self.testing = false;
-                    self.test_rx = None;
-                    // The URL this test was started for, not whatever the
-                    // active source is now: a switch mid-test must not mark
-                    // the wrong source green.
-                    let tested = self.test_for.take();
-                    match r {
-                        Ok(host) => {
-                            if let Some(u) = tested {
-                                self.source_test_ok.insert(u);
-                            }
-                            self.source_failure = None;
-                            self.source_msg =
-                                Some(l10n::fmt(self.loc(), Key::ConnectedTo, &[&host]));
-                        }
-                        Err(e) => {
-                            if let Some(u) = tested {
-                                self.source_test_ok.remove(&u);
-                            }
-                            let d = client::Diagnosis::from_error(&client::redact(
-                                e,
-                                self.token.as_deref(),
-                            ));
-                            store::append_log(&format!("source test {}", d.log_line()));
-                            self.source_msg = None;
-                            self.source_failure = Some(d);
-                        }
-                    }
-                }
-                None if self.test_rx.is_none() => self.testing = false,
-                None => {}
-            }
-        }
+        self.poll_source_test();
         let loc = self.loc();
         egui::Window::new(l10n::text(loc, Key::SettingsTitle))
             .id(egui::Id::unique("settings-window"))
@@ -7179,6 +7185,422 @@ mod tests {
         );
     }
 
+    // ---- Issue 39: token beside the add row, gated Connection field --------
+
+    /// Profile (a) of the issue: a fresh install with zero sources. The
+    /// Connection tab's token field is disabled and carries a one-line reason
+    /// naming what to do first, and Save cannot create a source from the URL.
+    #[test]
+    fn fresh_install_gates_the_connection_token_field() {
+        let (_creds, dir) = isolated_state("gate-fresh");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        assert!(
+            !app.connection_token_gate(),
+            "a fresh install must not open the credential gate"
+        );
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            j.contains("no sources yet; add one under Sources"),
+            "the empty state must still say where to add a host:\n{j}"
+        );
+        assert!(
+            j.contains("the token field unlocks once a source has a stored credential"),
+            "the gate has no one-line reason:\n{j}"
+        );
+
+        // Save with a URL typed cannot invent the first source.
+        app.url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.token_edit = "t".into();
+        app.save_settings(&egui::Context::default());
+        assert!(
+            app.cfg.sources.is_empty(),
+            "save_settings invented a source from the URL: {:?}",
+            app.cfg.sources
+        );
+        assert_eq!(
+            app.settings_msg.as_deref(),
+            Some("no sources yet; add one under Sources")
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// Profile (b) of the issue: an existing install with a working source and
+    /// a stored credential unlocks on launch with no Test this session, so no
+    /// upgrade regression.
+    #[test]
+    fn existing_install_unlocks_the_gate_without_a_test() {
+        let (creds, dir) = isolated_state("gate-existing");
+        store::save_token_for("k-server", &seed_token()).expect("store a credential");
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        // token_src is what App::new reads from the store at launch.
+        app.token_src = TokenSource::Keyring;
+        assert!(
+            app.source_test_ok.is_empty(),
+            "no Test has run this session"
+        );
+        assert!(
+            app.connection_token_gate(),
+            "a stored credential must satisfy the gate on launch"
+        );
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            !j.contains("the token field unlocks once a source has a stored credential"),
+            "the reason must be gone when the gate is open:\n{j}"
+        );
+        assert!(creds.borrow().iter().any(|(u, _)| u == "k-server"));
+        clear_isolated_state(&dir);
+    }
+
+    /// A source that exists but has no credential, with no green Test, keeps
+    /// the gate closed: it is not "zero sources" that locks the field but "no
+    /// credential anywhere".
+    #[test]
+    fn a_sourceless_credential_keeps_the_gate_closed() {
+        let (_creds, dir) = isolated_state("gate-nocred");
+        let mut app = App::with(two_source_cfg(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        assert!(!app.connection_token_gate());
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            j.contains("the token field unlocks once a source has a stored credential"),
+            "the gate has no reason with a source but no credential:\n{j}"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// A green Test on any source opens the gate, recorded per source URL so a
+    /// later failed Test on a different source cannot close it again.
+    #[test]
+    fn a_green_test_opens_the_gate_and_survives_a_failed_test_elsewhere() {
+        let (_creds, dir) = isolated_state("gate-test");
+        let mut app = App::with(two_source_cfg(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+
+        // Test source 0 to green, through the real poll path.
+        app.start_probe(0);
+        let url0 = app.cfg.sources[0].url.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok("fakehost".into())).expect("queue the result");
+        app.test_rx = Some(rx);
+        app.testing = true;
+        app.poll_source_test();
+        assert!(
+            app.is_probe_green(&url0),
+            "a green Test must be recorded for its own source URL"
+        );
+        assert!(
+            app.connection_token_gate(),
+            "a green Test must satisfy the gate"
+        );
+
+        // A failed Test on source 1 must not erase source 0's green record
+        // (the shared source_msg/source_failure could not express this).
+        app.start_probe(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("connect timed out".into()))
+            .expect("queue the failure");
+        app.test_rx = Some(rx);
+        app.testing = true;
+        app.poll_source_test();
+        assert!(
+            app.is_probe_green(&url0),
+            "source 0's green Test was erased by a failure on source 1"
+        );
+        assert!(
+            !app.is_probe_green(&app.cfg.sources[1].url),
+            "source 1 must not be marked green by its failure"
+        );
+        assert!(
+            app.connection_token_gate(),
+            "the gate must stay open on source 0's Test"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// One pane finishes the job: Name + URL + token + Add stores the source
+    /// AND its credential under the source name, so the source connects with
+    /// no trip to the Connection tab.
+    #[test]
+    fn sources_add_row_stores_the_credential_under_the_source_name() {
+        let (creds, dir) = isolated_state("add-with-token");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = issued_token();
+        app.commit_new_source(&egui::Context::default());
+
+        assert_eq!(app.cfg.sources.len(), 1, "the host was added");
+        assert_eq!(app.cfg.sources[0].name, "lab");
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the token must land in the OS store under the source name"
+        );
+        assert!(
+            app.source_token_edit.is_empty(),
+            "the field must not keep the secret after Add"
+        );
+        assert_eq!(app.cfg.active, 0, "the first source becomes active");
+        assert!(creds.borrow().iter().any(|(u, _)| u == "lab"));
+        clear_isolated_state(&dir);
+    }
+
+    /// A blank token is allowed: add now, paste later. The source is added
+    /// with no credential and the gate stays closed (no Test either).
+    #[test]
+    fn sources_add_row_accepts_a_blank_token_and_leaves_the_gate_closed() {
+        let (_creds, dir) = isolated_state("add-no-token");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 1);
+        assert_eq!(
+            store::load_token_for("lab").0,
+            None,
+            "a blank token must store nothing"
+        );
+        assert!(
+            !app.connection_token_gate(),
+            "an un-credentialed source with no Test keeps the gate closed"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// The add row's rejections are the same ones `validate_source()` states:
+    /// empty name, duplicate name, bad URL. The typed values survive so one
+    /// field can be fixed.
+    #[test]
+    fn sources_add_row_rejects_the_same_inputs_as_validate_source() {
+        let (_creds, dir) = isolated_state("add-reject");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        let ctx = egui::Context::default();
+
+        // Empty name.
+        app.source_name_edit = "  ".into();
+        app.source_url_edit = "ws://10.0.0.9/ws".into();
+        app.commit_new_source(&ctx);
+        assert!(app.cfg.sources.is_empty());
+        assert!(
+            app.source_msg.clone().unwrap_or_default().contains("name"),
+            "empty name not rejected: {:?}",
+            app.source_msg
+        );
+
+        // Bad URL.
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "http://not-ws/ws".into();
+        app.commit_new_source(&ctx);
+        assert!(app.cfg.sources.is_empty());
+        assert!(
+            app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains("bad URL"),
+            "bad URL not rejected: {:?}",
+            app.source_msg
+        );
+
+        // Duplicate name.
+        app.source_url_edit = "ws://10.0.0.9/ws".into();
+        app.commit_new_source(&ctx);
+        assert_eq!(app.cfg.sources.len(), 1);
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.10/ws".into();
+        app.commit_new_source(&ctx);
+        assert_eq!(app.cfg.sources.len(), 1, "duplicate name was added");
+        assert!(
+            app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains("already"),
+            "duplicate not rejected: {:?}",
+            app.source_msg
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// A token typed into the Sources add row never reaches a rendered frame,
+    /// a log line or the support summary.
+    #[test]
+    fn the_add_row_token_is_never_rendered_logged_or_summarised() {
+        let (creds, dir) = isolated_state("add-secret");
+        let log = dir.join("ebbtop.log");
+        store::set_test_log(Some(log.clone()));
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = SENTINEL.into();
+
+        // Rendered while the secret is in the field...
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            !t.iter().any(|x| x.contains(SENTINEL)),
+            "the add row rendered the token: {t:?}"
+        );
+
+        // ...and after Add, where the field is cleared.
+        app.commit_new_source(&egui::Context::default());
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            !t.iter().any(|x| x.contains(SENTINEL)),
+            "the add row rendered the token after Add: {t:?}"
+        );
+        assert!(
+            !app.support_summary_text().contains(SENTINEL),
+            "the support summary carried the token"
+        );
+
+        store::set_test_log(None);
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !written.contains(SENTINEL),
+            "the log carried the token:\n{written}"
+        );
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(SENTINEL),
+            "the credential must be the one that was stored"
+        );
+        let _ = creds;
+        clear_isolated_state(&dir);
+    }
+
+    /// The enabled field still overwrites the active source's token, and a
+    /// store refusal keeps it for the session through `TokenSessionOnly`.
+    #[test]
+    fn an_open_gate_still_overwrites_the_active_token() {
+        let (creds, dir) = isolated_state("gate-overwrite");
+        store::save_token_for("lab", &seed_token()).expect("seed a credential");
+        let mut app = App::with(
+            two_source_cfg(),
+            Some("t".into()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        assert!(app.connection_token_gate());
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        app.token_edit = issued_token();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the active source's credential must be overwritten"
+        );
+        assert_eq!(app.token_src, TokenSource::Keyring);
+        assert!(
+            app.token_edit.is_empty(),
+            "the field must be cleared after a successful save"
+        );
+        let _ = creds;
+        clear_isolated_state(&dir);
+    }
+
+    /// The Settings window keeps the content inside `set_max_width(620)` at
+    /// 480x420 and at 200% zoom, and the token row added by issue 39 fits in
+    /// that width. The window itself is anchored centre and is allowed to be
+    /// wider than a 480 pt viewport (pre-existing: the pairing hint measures
+    /// 615 pt on the Sources tab, measured on the base commit too), so this
+    /// pins the *content* width, which is what the layout rule names.
+    #[test]
+    fn settings_content_fits_set_max_width_at_minimum_size_and_200_percent() {
+        use crate::app::tests::a11y::Walk;
+        for zoom in [1.0f32, 2.0] {
+            for (w, h) in [(480.0f32, 420.0f32), (960.0, 1000.0), (1400.0, 1000.0)] {
+                for tab in [SettingsTab::Sources, SettingsTab::Connection] {
+                    let mut app =
+                        App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+                    app.onboard = None;
+                    app.settings_open = true;
+                    app.settings_tab = tab;
+                    let mut walk = Walk::at_zoom(zoom);
+                    let f = walk.settle(&mut app, (w, h));
+                    let (pw, _ph) = (w / zoom, h / zoom);
+                    let win = f
+                        .nodes
+                        .iter()
+                        .find(|n| n.role == egui::Role::Window)
+                        .unwrap_or_else(|| {
+                            panic!("{tab:?} at {w}x{h} zoom {zoom}: no Settings window in the tree")
+                        });
+                    let [x0, _, x1, _] = win.rect.expect("the window has bounds");
+                    let win_w = x1 - x0;
+                    // 620 content + the window's own frame padding.
+                    assert!(
+                        win_w <= 620.0 + 16.0,
+                        "{tab:?} at {w}x{h} zoom {zoom}: content exceeded set_max_width(620): \
+                         window is {win_w} pt wide"
+                    );
+                    // Every token-row label is inside the window, not clipped
+                    // out of it sideways.
+                    for label in ["Token", "Agent token"] {
+                        if let Some(n) = f.by_name(label)
+                            && let Some([lx0, _, lx1, _]) = n.rect
+                        {
+                            assert!(
+                                lx0 >= x0 - 1.0 && lx1 <= x1 + 1.0,
+                                "{tab:?} at {w}x{h} zoom {zoom}: {label:?} sits outside the \
+                                 Settings window: [{lx0}, {lx1}] vs [{x0}, {x1}]"
+                            );
+                        }
+                    }
+                    assert!(
+                        win_w <= pw.max(700.0),
+                        "{tab:?} at {w}x{h} zoom {zoom}: window {win_w} pt on a {pw} pt screen"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Sources add row is painted at 480x420 with three sources: the
+    /// `Token` label and the field's hint are on screen, and the field is a
+    /// named password input in the accessibility tree.
+    #[test]
+    fn the_sources_add_row_renders_token_and_add_at_minimum_size() {
+        use crate::app::tests::a11y::Walk;
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        let mut walk = Walk::new();
+        let f = walk.settle(&mut app, (480.0, 420.0));
+        let j = f.texts.join("\n");
+        assert!(
+            j.contains("paste the agent token now, or add and paste it later"),
+            "the add row's token hint is not painted at the minimum size:\n{j}"
+        );
+        assert!(j.contains("Add"), "the Add button is gone:\n{j}");
+        let tok = f
+            .by_name("New source token")
+            .expect("the add row's token field is not in the tree at 480x420");
+        assert_eq!(tok.role_name(), "PasswordInput");
+    }
+
     #[test]
     fn onboarding_opens_with_no_sources() {
         let app = App::with(Config::default(), None, TokenSource::Missing, None);
@@ -9818,6 +10240,15 @@ mod tests {
         (0..64).map(|i| digit[i % digit.len()]).collect()
     }
 
+    /// A different well-shaped token, for tests that need an existing stored
+    /// credential distinct from `issued_token()`.
+    fn seed_token() -> String {
+        let digit = [
+            'a', '0', 'b', '1', 'c', '2', 'd', '3', 'e', '4', 'f', '5', '6', '7', '8', '9',
+        ];
+        (0..64).map(|i| digit[i % digit.len()]).collect()
+    }
+
     /// Point config + credential writes at temp files for this thread, so a
     /// test that saves a source never edits the operator's own state.
     fn isolated_state(tag: &str) -> (store::TestCredentials, std::path::PathBuf) {
@@ -10384,5 +10815,31 @@ mod tests {
         settings.pair_new = Some(Pairing::for_address("k-server", "ws://10.0.0.164/ws"));
         scene("settings: pair a new host", settings);
         clear_isolated_state(&dir);
+    }
+
+    #[test]
+    fn tmp_probe_wide_nodes() {
+        use crate::app::tests::a11y::Walk;
+        for tab in [
+            SettingsTab::Sources,
+            SettingsTab::Connection,
+            SettingsTab::Display,
+        ] {
+            let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            app.settings_open = true;
+            app.settings_tab = tab;
+            let mut w = Walk::at_zoom(1.0);
+            let f = w.settle(&mut app, (1400.0, 1000.0));
+            println!("PROBE == {tab:?}");
+            for n in &f.nodes {
+                if let Some(r) = n.rect {
+                    let wd = r[2] - r[0];
+                    if wd > 400.0 {
+                        println!("  PROBE w={wd:7.1} role={:?} name={:?}", n.role, n.name());
+                    }
+                }
+            }
+        }
     }
 }
