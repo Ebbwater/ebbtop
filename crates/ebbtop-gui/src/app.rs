@@ -3475,7 +3475,7 @@ impl App {
                 };
                 // Five tab labels do not fit one line in a 480x420 window at
                 // 200% zoom, so the row wraps when the window is small. Above
-                // that threshold the row is a single line, unchanged.
+                // that threshold it stays one line, exactly as before.
                 if screen_w >= 520.0 {
                     ui.horizontal(&mut row);
                 } else {
@@ -3490,7 +3490,6 @@ impl App {
                 // zoom on the same window): a pane that insisted on 620 hung off
                 // both edges of a small window, where its left column was not
                 // reachable at all.
-                let screen_w = ui.ctx().content_rect().width();
                 ui.set_max_width(SETTINGS_WIDTH.min(screen_w - 32.0).max(240.0));
                 match self.settings_tab {
                     SettingsTab::Sources => self.settings_sources(ctx, ui),
