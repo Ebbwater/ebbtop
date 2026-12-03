@@ -580,6 +580,7 @@ strings! {
 
     // ---- Workload roll-up -------------------------------------------------
     ColPids => ("PIDs", "进程数", "處理程序數"),
+    HoverContainerCreated => ("created {}", "创建于 {}", "建立於 {}"),
     HoverUnresolvedContainer => (
         "name not resolved yet; the runtime did not report this container",
         "尚未解析名称：容器运行时未报告此容器",

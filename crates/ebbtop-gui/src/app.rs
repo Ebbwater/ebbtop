@@ -95,7 +95,8 @@ fn workload_display(key: &str, st: &State, loc: Locale) -> (String, String) {
             hover.push_str(&format!(" ({})", label.image));
         }
         if let Some(created) = view::created_date(label.created) {
-            hover.push_str(&format!(" · created {created}"));
+            hover.push_str(" · ");
+            hover.push_str(&l10n::fmt(loc, Key::HoverContainerCreated, &[&created]));
         }
         return (label.name.clone(), hover);
     }
@@ -2472,7 +2473,9 @@ impl App {
                     .color(w::dim()),
                 );
                 if let Some(wk) = &self.workload_filter {
-                    let label = view::workload_label(wk);
+                    // The chip names the group the way its row does: a
+                    // resolved container name, not the libpod id.
+                    let label = workload_display(wk, st, loc).0;
                     let chip = l10n::fmt(loc, Key::WorkloadChip, &[&label]);
                     let resp = ui
                         .add(

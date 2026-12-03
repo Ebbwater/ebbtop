@@ -39,8 +39,9 @@ time = { version = "0.3", default-features = false, features = ["formatting", "m
 # Linux only, by target: the database is `<XDG_DATA_HOME>/containers/storage/
 # db.sql` and the whole workload attribution it feeds is cgroup-based, which
 # macOS does not have. The `podman-db` feature stays declared on every platform
-# so a release build line can name it unconditionally (deploy/*/package*), and
-#  `containers_db` gates on `all(feature, target_os = "linux")` to match.
+# so a build line may name it unconditionally; the Linux release artifact does
+# (deploy/linux/build-agent-glibc-floor.sh), the macOS builds do not need to.
+# `containers_db` gates on `all(feature, target_os = "linux")` to match.
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }

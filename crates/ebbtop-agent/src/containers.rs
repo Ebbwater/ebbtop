@@ -276,6 +276,8 @@ fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     if s.as_bytes().get(10) != Some(&b'T') {
         return None;
     }
+    // sec == 60 is a leap second; it is accepted and lands one second into the
+    // next minute, which is within this field's day-level display precision.
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
         return None;
     }

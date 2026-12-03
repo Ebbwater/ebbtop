@@ -94,6 +94,14 @@ floor_le "${GLIBC_FLOOR#GLIBC_}" "$MAX_GLIBC_FLOOR" \
   A host build (cargo build --release) imports this host's glibc. Build the
   low-floor artifact instead: bash deploy/linux/build-agent-glibc-floor.sh"
 
+# The release agent must carry the podman db reader (the `podman-db` feature):
+# `--no-default-features` on a build line silently drops it, and the shipped
+# agent then cannot name rootless containers under its own hardened unit. The
+# reader's query is a literal in the binary, so its absence is detectable.
+if [ "${EBBTOP_ALLOW_NO_PODMAN_DB:-0}" != 1 ] && ! grep -aq 'PRAGMA query_only = ON' "$BIN"; then
+  die "$BIN was built without the podman-db feature (no db reader inside); rebuild with --features gpu,podman-db"
+fi
+
 VERSION="$("$BIN" --version | awk '{print $2}')"
 [[ -n "$VERSION" ]] || die "refusing to package $BIN: --version printed no version"
 
