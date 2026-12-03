@@ -3660,8 +3660,10 @@ impl App {
 
     /// Reload the theme list from `dir` (the `themes` folder beside
     /// `config.json`) and make the configured theme active. A file that fails
-    /// to parse lands in `theme_errors` and the palette falls back to the
-    /// default: never a half-applied theme, never a crash.
+    /// to parse lands in `theme_errors` and never reaches the palette: the
+    /// active theme keeps its last good colours if its own file broke, and a
+    /// stored id with no usable theme (at launch) falls back to the default.
+    /// Never a half-applied theme, never a crash.
     fn reload_themes(&mut self, dir: Option<std::path::PathBuf>) {
         let (mut themes, errors) = crate::theme::load_dir(dir.as_deref());
         // A refused file must not take the active theme away. When the theme

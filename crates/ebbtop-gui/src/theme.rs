@@ -222,7 +222,7 @@ pub const LIGHT: Palette = Palette {
     selection_text: Color32::WHITE,
     faint: Color32::from_rgb(0xe9, 0xed, 0xf2),
     // A light page: the polyline darkens toward the text colour, the only
-    // direction that clears 3:1 here (`light_graph_lines_clear_the_non_text_minimum`).
+    // direction that clears 3:1 here (`widgets::tests::wcag_non_text_contrast_for_graph_lines`).
     graph_dir: GraphLine::TowardText,
 };
 
