@@ -253,6 +253,13 @@ vocabulary is the Partner Center submission API's
 `test_store_publish.py` has a case per row, plus one that asserts the mapping
 is exactly the documented list (no undocumented token silently accepted).
 
+The pre-flight gate from §2.2.4 is unchanged and still requires `Published`
+before committing: `msstore publish` deletes an existing pending submission
+before it creates its own, so committing while a previous submission is in
+certification can discard it. With a three business day window, two tags inside
+one window collide; that fails the publish workflow only, and the remedy is a
+re-run for the newer run id after the open submission settles.
+
 ### 10.2 Status parsing tolerates the CLI's own markup
 
 `Submission/StatusCommand.cs` prints

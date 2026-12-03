@@ -342,6 +342,18 @@ three business days ([app certification
 process](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/app-certification-process)),
 so a release run that waited for `Published` would fail on every real tag.
 
+Before committing, the wrapper reads the current status and refuses unless it
+is `Published`. This is deliberate and it is the one case where a release does
+not reach the Store on the tag: `msstore publish` deletes an existing pending
+submission before creating its own (`PublishAsync` in
+[IStorePackagedAPIExtensions.cs](https://github.com/microsoft/msstore-cli/blob/main/MSStore.CLI/Helpers/IStorePackagedAPIExtensions.cs)),
+so publishing while another submission is open risks discarding it. With a
+three business day certification window, two tags inside one window therefore
+collide. The collision fails the publish job only — the release is already
+built and assembled — and the remedy is to re-run `store-publish.yml` for the
+newer tag's run id once the open submission has settled, or to submit that MSIX
+by hand.
+
 After `msstore publish` (which stages the package, commits the submission and
 polls only until the commit leaves `CommitStarted`), the wrapper reads the
 status once and maps it, using the status values the Partner Center submission
