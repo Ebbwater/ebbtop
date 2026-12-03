@@ -135,12 +135,12 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.4.0 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 670 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.0 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 680 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
 主题、可排序的工作负载、设置快捷键，以及更安静的只读配对。
 
-- 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存到 config.json。你也可以在 config.json 旁边的 themes 文件夹中用 JSON 文件添加自己的主题；文件有问题时会以一行说明拒绝，应用保持原有主题。各内置主题的对比度数值见无障碍审核文档；用户主题不做对比度检查。
+- 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存到 config.json。你也可以在 config.json 旁边的 themes 文件夹中用 JSON 文件添加自己的主题；文件有问题时会以一行说明拒绝，应用退回内置深色主题，不会只应用一半。各内置主题的对比度数值见无障碍审核文档；用户主题不做对比度检查。
 - 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%、内存）即可按该列排序，再点一次反向排序。进程表的“工作负载”列也可以排序。新启动时保持原有顺序：内存占用最大的在前。
 - 修复：现在点击进程表的列标题即可排序。在此之前只有键盘能改变排序，鼠标点击列标题没有反应。
 - Ctrl+,（macOS 上为 Cmd+,）可打开设置。文本框获得焦点时同样有效，并且不会输入逗号；设置按钮的提示会显示该快捷键。
@@ -209,12 +209,12 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.4.0 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 698 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.0 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 708 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
 主題、可排序的工作負載、設定快速鍵，以及更安靜的唯讀配對。
 
-- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存到 config.json。你也可以在 config.json 旁的 themes 資料夾中以 JSON 檔新增自己的主題；檔案有問題時會以一行說明拒絕，應用程式維持原有主題。各內建主題的對比度數值見無障礙稽核報告；使用者主題不做對比度檢查。
+- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存到 config.json。你也可以在 config.json 旁的 themes 資料夾中以 JSON 檔新增自己的主題；檔案有問題時會以一行說明拒絕，應用程式退回內建深色主題，不會只套用一半。各內建主題的對比度數值見無障礙稽核報告；使用者主題不做對比度檢查。
 - 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%、記憶體）即可依該欄排序，再點一次反向排序。處理程序表的「工作負載」欄也可以排序。全新啟動時維持原有順序：記憶體用量最大的在前。
 - 修正：現在點選處理程序表的欄標題即可排序。在此之前只有鍵盤能改變排序，以滑鼠點選欄標題沒有反應。
 - Ctrl+,（macOS 為 Cmd+,）可開啟設定。文字欄位取得焦點時同樣有效，而且不會輸入逗號；設定按鈕的懸停提示會顯示該快速鍵。
@@ -240,21 +240,21 @@ EbbTop 由汐度（Ebbwater）開發。
 ## What's new in this version
 
 Applies to the 0.4.0 submission. Partner Center's What's new field takes 1500
-characters; the block below is 1,497. The 0.3.2 first-release summary is kept
+characters; the block below is 1,496. The 0.3.2 first-release summary is kept
 under "Previous releases" so a reviewer can see what the live Store build
 carries.
 
 ```
 Themes, sortable workloads, a Settings shortcut and quieter read-only pairing.
 
-- Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved in config.json. You can add your own as JSON files in the themes folder beside config.json; a broken file is reported in one line and the old theme stays. Built-in contrast numbers are in the accessibility audit; user themes are not checked.
+- Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved in config.json. You can add your own as JSON files in the themes folder beside config.json; a broken file is reported in one line and the app falls back to the built-in dark theme. Built-in contrast numbers are in the audit; user themes are not checked.
 - Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, Mem) to sort by it and again to reverse; the process table's Workload column sorts too. A fresh launch keeps the old order, biggest memory first.
 - Fix: clicking a process table header now sorts it; before, only the keyboard could.
-- Ctrl+, on Windows and Linux, Cmd+, on macOS, opens Settings. It works while a text field has focus and does not type the comma; the button's hover text names it.
+- Ctrl+, on Windows and Linux, Cmd+, on macOS, opens Settings. It works while a text field has focus, types no comma, and the button's hover text names it.
 - Read-only pairing is quieter: an agent journals one refusal per request kind per connection, not one a second. A read-only paired client never asks for process detail, its pane says why it is empty, and Kill is disabled with that reason.
 - An agent version the client cannot read (dev, 1.2.x) shows as unknown and no longer raises the upgrade notice; the active Sources row shows it.
 
-The quieter journal is agent-side; ebbtop-install.sh --update upgrades a host's agent. Older agents keep working with 0.4.0 clients and the same tokens. No wire change, no new privilege.
+The quieter journal is agent-side; ebbtop-install.sh --update upgrades a host's agent. Older agents keep working with 0.4.0 clients and the same tokens. No wire or privilege change.
 ```
 
 ## Previous releases (kept for the record)
