@@ -49,22 +49,31 @@ Non-goals:
   success with a notice rather than a red tag run.
 - `workflow_dispatch` gains a `dry_run` boolean input, default `true`. A dry
   run performs all local preflight steps and prints the exact commands that
-  would run. It makes no Store API call and uploads nothing.
+  would run. It makes no Store API call and uploads nothing. **Amended
+  (§10.3):** `dry_run`, `run_id` and `tag` are inputs of `store-publish.yml`;
+  `windows-build.yml` keeps no Store input at all.
 - New job `store-publish` with `needs: [store-package, wack-gate]` and
   `runs-on: windows-latest`, where the Microsoft Store Developer CLI GitHub
-  action is documented to work.
+  action is documented to work. **Amended (§10.3):** it is a separate workflow,
+  `store-publish.yml`, triggered by `workflow_run` on `windows-build`
+  completion, so a Store failure cannot redden the build run that
+  `assemble.sh` reads.
 - Job-level `concurrency`: group `ebbtop-store-publish`,
   `cancel-in-progress: false`, so two tags cannot submit at once.
 
 ### 2.1 Local preflight, in order, all fail closed
 
-1. Download the `EbbTop-Store-msix-<tag>` artifact from `store-package`.
+1. Download the `EbbTop-Store-msix-*` artifact from the windows-build run by
+   `run-id` + `github-token` (the run that triggered `store-publish.yml`).
 2. Require exactly one `EbbTop-<version>-x64.msix` and its `.sha256` plus
    `BUILD`; verify the digest with `sha256sum --strict -c` equivalent on the
    runner.
-3. Derive the expected four-part version from the tag by appending `.0` and
+2. Derive the expected four-part version from the tag by appending `.0` and
    run `deploy/windows/msix/verify-msix.py --expect-version <version>.0`.
-   A mismatch stops the job.
+   A mismatch stops the job. **Amended (§10.3):** the `BUILD` marker's
+   `version`, `msix` and `commit` are also checked against the tag and the
+   triggering run's `head_sha`, so the package cannot come from another
+   build.
 
 ### 2.2 CLI setup and Store preflight
 
