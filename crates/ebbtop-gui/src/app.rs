@@ -3996,7 +3996,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::text(loc, Key::TestPassed))
                             .small()
-                            .color(w::OK),
+                            .color(w::ok()),
                     );
                 }
                 if ui
@@ -4078,7 +4078,7 @@ impl App {
                 ui.label(
                     RichText::new(l10n::text(loc, Key::TokenUnusual))
                         .small()
-                        .color(w::WARN),
+                        .color(w::warn()),
                 );
             }
         });
@@ -4439,7 +4439,7 @@ impl App {
                 egui::Label::new(
                     RichText::new(l10n::text(loc, Key::TokenGateNoCredential))
                         .small()
-                        .color(w::WARN),
+                        .color(w::warn()),
                 )
                 .wrap(),
             );
