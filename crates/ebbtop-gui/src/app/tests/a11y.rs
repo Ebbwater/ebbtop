@@ -1447,9 +1447,10 @@ fn a11y_keyboard_operates_the_pairing_wizard() {
 
 /// Issue 39: the Sources add row's token field is a named password input that
 /// Tab reaches, and the Connection tab's field is a named input that is
-/// disabled (visibly and in the tree) while the credential gate is closed and
-/// enabled once it opens. Both are read from the AccessKit tree a platform
-/// adapter would actually receive.
+/// disabled (visibly and in the tree) only while there is no source, and enabled
+/// once one exists — including a source with no credential yet, which is the
+/// state the field is there to fix. Both are read from the AccessKit tree a
+/// platform adapter would actually receive.
 #[test]
 fn a11y_token_fields_are_named_and_the_gate_is_reflected() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
