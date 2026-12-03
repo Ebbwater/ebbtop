@@ -2137,7 +2137,7 @@ impl App {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::DetailReadOnly))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                     None if st.proc_detail.is_none() => {

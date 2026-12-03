@@ -2,30 +2,6 @@
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
-// The palette is one value now (`crate::theme::Palette`). These aliases keep
-// the existing `w::<NAME>` call sites compiling and pinned to the default
-// theme's colours; the call-site rewrite to the accessors below is the next
-// commit, and it deletes this block.
-pub const BG: Color32 = crate::theme::DARK.bg;
-pub const BOX: Color32 = crate::theme::DARK.box_fill;
-pub const LINE: Color32 = crate::theme::DARK.line;
-pub const DIM: Color32 = crate::theme::DARK.dim;
-pub const TEXT: Color32 = crate::theme::DARK.text;
-pub const ACCENT: Color32 = crate::theme::DARK.accent;
-pub const SELECTION: Color32 = crate::theme::DARK.selection;
-pub const SELECTION_TEXT: Color32 = crate::theme::DARK.selection_text;
-pub const OK: Color32 = crate::theme::DARK.ok;
-pub const WARN: Color32 = crate::theme::DARK.warn;
-pub const BAD: Color32 = crate::theme::DARK.bad;
-pub const RX: Color32 = crate::theme::DARK.rx;
-pub const TX: Color32 = crate::theme::DARK.tx;
-pub const CPU: Color32 = crate::theme::DARK.cpu;
-pub const MEM: Color32 = crate::theme::DARK.mem;
-pub const GPU: Color32 = crate::theme::DARK.gpu;
-pub const DISK: Color32 = crate::theme::DARK.disk;
-pub const BAR: Color32 = Color32::from_rgb(0x1e, 0x21, 0x28);
-pub const BAR_RULE_COLOR: Color32 = Color32::from_rgb(0x3b, 0x58, 0x6e);
-
 // The palette used to live here as 19 `pub const Color32`. It is now a runtime
 // value (`crate::theme::Palette`) read through the accessors below, so the
 // theme can change without a rebuild. The default theme's values are pinned
