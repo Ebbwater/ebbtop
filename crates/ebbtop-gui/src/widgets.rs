@@ -110,7 +110,6 @@ pub fn bar_rule_color() -> Color32 {
     crate::theme::active().bar_rule()
 }
 
-
 /// Colour blend, re-exported so the widget tests can keep asserting the bar
 /// derivations against it.
 pub use crate::theme::lerp;
@@ -120,7 +119,6 @@ pub use crate::theme::lerp;
 pub fn heat(frac: f32) -> Color32 {
     crate::theme::active().heat(frac)
 }
-
 
 /// btop-like line + area graph, newest sample at the right edge. `slots`
 /// spans the width so the time scale is fixed whatever the number of
@@ -922,7 +920,11 @@ mod tests {
                 "contrast" => 2.29,
                 _ => unreachable!(),
             };
-            pin(&format!("{} / disabled label over a panel", b.id), got, want);
+            pin(
+                &format!("{} / disabled label over a panel", b.id),
+                got,
+                want,
+            );
             assert!(
                 got < 4.5,
                 "{}: disabled text is exempt, not readable: {got:.2}:1",

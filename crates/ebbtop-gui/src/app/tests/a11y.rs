@@ -475,7 +475,6 @@ fn a11y_every_screen_exposes_named_controls() {
     }
 }
 
-
 /// The Theme pane is a Settings surface with new controls: every shipped theme
 /// must be reachable by name, the folder/reload/write controls must be present,
 /// and the pane must fit the 620 pt content width at the minimum window

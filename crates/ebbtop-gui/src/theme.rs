@@ -337,13 +337,10 @@ pub fn parse_theme(text: &str) -> Result<Palette, String> {
             return None;
         }
         let v = u32::from_str_radix(h, 16).ok()?;
-        Some(Color32::from_rgb(
-            (v >> 16) as u8,
-            (v >> 8) as u8,
-            v as u8,
-        ))
+        Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
     }
-    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = v
         .as_object()
         .ok_or_else(|| "the file must be a JSON object of colour keys".to_string())?;
@@ -558,7 +555,10 @@ mod tests {
         assert_eq!(p.bar(), hex("#1e2128"), "top bar fill must not move");
         assert_eq!(p.bar_rule(), hex("#3b586e"), "bar rule must not move");
         assert_eq!(DEFAULT_ID, "dark");
-        assert_eq!(BUILTIN[0].palette, DARK, "the default must be shipped first");
+        assert_eq!(
+            BUILTIN[0].palette, DARK,
+            "the default must be shipped first"
+        );
     }
 
     /// Every shipped theme derives its own bar from its own box/line, so no
