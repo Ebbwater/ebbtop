@@ -204,11 +204,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                     Some(v) => v,
                     None => {
                         let fresh = crate::containers::collect().await;
-                        state
-                            .cache_container_labels
-                            .lock()
-                            .await
-                            .set(fresh.clone());
+                        state.cache_container_labels.lock().await.set(fresh.clone());
                         fresh
                     }
                 };

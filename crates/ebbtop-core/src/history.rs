@@ -624,13 +624,7 @@ mod tests {
                 image: "nginx".into(),
             },
         );
-        s.apply(
-            Event::ContainerLabels {
-                labels,
-                recv_ms: 5,
-            },
-            5,
-        );
+        s.apply(Event::ContainerLabels { labels, recv_ms: 5 }, 5);
         assert_eq!(s.container_labels["abc"].name, "web");
     }
 

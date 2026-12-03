@@ -20,7 +20,7 @@ pub enum SortKey {
 /// way the byte count does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkloadSortKey {
-    /// `workload_label`, case-insensitive.
+    /// The label the row draws, case-insensitive.
     Name,
     Pids,
     Cpu,
@@ -59,6 +59,23 @@ pub fn state_letter(s: &str) -> &'static str {
 /// pid as a case-insensitive substring. Ties break on pid so the order is
 /// stable between ticks.
 pub fn select_rows(rows: &[Process], filter: &str, key: SortKey, desc: bool) -> Vec<usize> {
+    select_rows_by(rows, filter, key, desc, &workload_label)
+}
+
+/// `select_rows`, with `display` deciding the text a workload row shows.
+///
+/// The tables sort by the label the user reads, so a container that resolved to
+/// a name sorts under that name instead of under `libpod-<id>`. The GUI passes
+/// its own resolver (it is the only layer that knows the container labels);
+/// `select_rows` is this function with the id-only label, which is what a host
+/// with no container runtime gets anyway.
+pub fn select_rows_by(
+    rows: &[Process],
+    filter: &str,
+    key: SortKey,
+    desc: bool,
+    display: &dyn Fn(&str) -> String,
+) -> Vec<usize> {
     let f = filter.trim().to_lowercase();
     let mut idx: Vec<usize> = (0..rows.len())
         .filter(|&i| {
@@ -71,6 +88,14 @@ pub fn select_rows(rows: &[Process], filter: &str, key: SortKey, desc: bool) -> 
                 || r.pid.to_string().contains(&f)
         })
         .collect();
+    // Resolve each row's workload label once, not per comparison.
+    let labels: Vec<String> = match key {
+        SortKey::Workload => rows
+            .iter()
+            .map(|r| display(&workload_key(&r.cgroup)).to_lowercase())
+            .collect(),
+        _ => Vec::new(),
+    };
     idx.sort_by(|&a, &b| {
         let (x, y) = (&rows[a], &rows[b]);
         let o = match key {
@@ -80,9 +105,7 @@ pub fn select_rows(rows: &[Process], filter: &str, key: SortKey, desc: bool) -> 
             SortKey::State => x.state.cmp(&y.state),
             SortKey::Cpu => x.cpu_usage.total_cmp(&y.cpu_usage),
             SortKey::Mem => x.mem_bytes.cmp(&y.mem_bytes),
-            SortKey::Workload => workload_label(&workload_key(&x.cgroup))
-                .to_lowercase()
-                .cmp(&workload_label(&workload_key(&y.cgroup)).to_lowercase()),
+            SortKey::Workload => labels[a].cmp(&labels[b]),
         };
         let o = if desc { o.reverse() } else { o };
         o.then(x.pid.cmp(&y.pid))
@@ -309,11 +332,34 @@ pub fn group_by_workload(rows: &[Process]) -> Vec<WorkloadGroup> {
 /// draw-time re-order on top of that. Ties break on `key` so two groups with
 /// the same CPU or memory keep a stable order between ticks.
 pub fn sort_workloads(groups: &mut [WorkloadGroup], key: WorkloadSortKey, desc: bool) {
-    groups.sort_by(|a, b| {
+    sort_workloads_by(groups, key, desc, &workload_label)
+}
+
+/// `sort_workloads`, with `display` deciding the text the Name column shows
+/// and sorts by. A container the agent resolved keeps its container name in the
+/// cell, so ordering by `libpod-<id>` would disagree with what the user reads.
+pub fn sort_workloads_by(
+    groups: &mut [WorkloadGroup],
+    key: WorkloadSortKey,
+    desc: bool,
+    display: &dyn Fn(&str) -> String,
+) {
+    // Carry the shown label with its group so it is resolved once per group
+    // rather than once per comparison, and cannot fall out of step with the
+    // rows it describes.
+    let mut keyed: Vec<(String, WorkloadGroup)> = groups
+        .iter()
+        .map(|g| {
+            let shown = match key {
+                WorkloadSortKey::Name => display(&g.key).to_lowercase(),
+                _ => String::new(),
+            };
+            (shown, g.clone())
+        })
+        .collect();
+    keyed.sort_by(|(la, a), (lb, b)| {
         let o = match key {
-            WorkloadSortKey::Name => workload_label(&a.key)
-                .to_lowercase()
-                .cmp(&workload_label(&b.key).to_lowercase()),
+            WorkloadSortKey::Name => la.cmp(lb),
             WorkloadSortKey::Pids => a.pids.cmp(&b.pids),
             WorkloadSortKey::Cpu => a.cpu_usage.total_cmp(&b.cpu_usage),
             WorkloadSortKey::Mem => a.mem_bytes.cmp(&b.mem_bytes),
@@ -321,6 +367,9 @@ pub fn sort_workloads(groups: &mut [WorkloadGroup], key: WorkloadSortKey, desc: 
         let o = if desc { o.reverse() } else { o };
         o.then_with(|| a.key.cmp(&b.key))
     });
+    for (slot, (_, g)) in groups.iter_mut().zip(keyed) {
+        *slot = g;
+    }
 }
 
 #[cfg(test)]
@@ -453,7 +502,11 @@ mod tests {
 
     #[test]
     fn created_date_renders_utc_civil_dates() {
-        assert_eq!(created_date(0), None, "0 means the agent did not report one");
+        assert_eq!(
+            created_date(0),
+            None,
+            "0 means the agent did not report one"
+        );
         assert_eq!(created_date(1_700_000_000).as_deref(), Some("2023-11-14"));
         assert_eq!(created_date(1_790_535_986).as_deref(), Some("2026-09-25"));
         // A leap day, and the second day of the epoch.
