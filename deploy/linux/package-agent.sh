@@ -30,7 +30,10 @@ TARGET_TRIPLE=x86_64-unknown-linux-gnu
 # The floor this artifact promises. Debian 11 / Ubuntu 20.04 ship 2.31, so a
 # package built against it installs on every glibc host from 2020 onward.
 MAX_GLIBC_FLOOR="${EBBTOP_MAX_GLIBC_FLOOR:-2.31}"
-FLOOR_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/linux-glibc-floor"
+# build-agent-glibc-floor.sh always writes under $ROOT/target, whatever
+# CARGO_TARGET_DIR says, so read it from there (a mismatch used to die with "the
+# floor build did not produce").
+FLOOR_TARGET_DIR="$ROOT/target/linux-glibc-floor"
 DIST="$ROOT/dist"
 BIN="${EBBTOP_AGENT_BIN:-$FLOOR_TARGET_DIR/release/ebbtop-agent}"
 MEMBERS=(BUILD SHA256SUMS ebbtop-agent ebbtop-agent.service install-agent.sh THIRD-PARTY-NOTICES)

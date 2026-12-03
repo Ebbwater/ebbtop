@@ -124,7 +124,7 @@ EbbTop 是一款原生的类 btop 监控工具，用于监控你自己运行的 
 你需要准备
 
 - Windows 10 版本 1809（内部版本 17763）或更新版本，或 Windows 11，x64。
-- 每台要监控的 Linux 主机（x86-64、glibc 2.31 或更新版本、systemd 用户会話），或每台 Apple Silicon Mac（macOS 13 或更新版本，按用户的 LaunchAgent）。同一个一行安装脚本会根据系统选择对应安装包，无需 root 或管理员权限；代理写出的令牌只有你能读取。
+- 每台要监控的 Linux 主机（x86-64、glibc 2.31 或更新版本、systemd 用户会话），或每台 Apple Silicon Mac（macOS 13 或更新版本，按用户的 LaunchAgent）。同一个一行安装脚本会根据系统选择对应安装包，无需 root 或管理员权限；代理写出的令牌只有你能读取。
 - 电脑与主机之间的私有网络通路：同一局域网、VPN 或 tailnet。EbbTop 不是公共中继，也不需要端口转发。macOS 代理要求令牌，并拒绝公网绑定地址。
 
 免费且开源（MIT 许可证）。GitHub Releases 页面继续提供 Windows ZIP（同一个应用，但没有 Store 的自动更新）、Linux 代理、macOS 代理和 macOS 桌面版本。
