@@ -2832,6 +2832,10 @@ impl App {
         if idx >= self.cfg.sources.len() {
             return;
         }
+        // A removed host's green Test record must not outlive it, or a later
+        // source reusing that address would inherit a Test it never ran.
+        let url = self.cfg.sources[idx].url.clone();
+        self.forget_probe_green(&url);
         self.cfg.sources.remove(idx);
         if self.cfg.sources.is_empty() {
             self.cfg.active = 0;
@@ -2945,6 +2949,19 @@ impl App {
     /// A normalized URL the Sources tab has connected to successfully. The gate
     fn is_probe_green(&self, url: &str) -> bool {
         self.source_test_ok.contains(url)
+    }
+
+    /// Drop a URL's green Test record. The record is keyed by the normalized
+    /// URL a Test ran against, so an edited address would otherwise keep the
+    /// mark for an endpoint that was never tested. Called whenever a source's
+    /// URL changes or the source goes away.
+    fn forget_probe_green(&mut self, url: &str) {
+        self.source_test_ok.remove(url);
+        // A Test still in flight was started for this address; clear the key so
+        // it cannot be recorded again for a URL nobody owns any more.
+        if self.test_for.as_deref() == Some(url) {
+            self.test_for = None;
+        }
     }
 
     /// The Connection tab's credential gate, derived and never persisted
@@ -4528,8 +4545,14 @@ impl App {
             self.settings_msg = Some(l10n::text(loc, Key::NoSourcesAddUnder).to_string());
             return;
         }
+        let old_url = self.cfg.active_source().expect("checked above").url.clone();
+        let mut url_changed = false;
         if let Some(s) = self.cfg.sources.get_mut(self.cfg.active) {
+            // An edited address is an untested endpoint: its green Test record
+            // belongs to the URL that was tested, so drop it here rather than
+            // showing a stale mark on a row that never passed (review nit).
             s.url = url;
+            url_changed = s.url != old_url;
             // A token typed here is the operator's manual token: it is
             // full scope again. A read-only token pasted by mistake is
             // caught by the first refusal, which downgrades the session.
@@ -4539,6 +4562,9 @@ impl App {
             if !t.is_empty() {
                 s.scope = client::Scope::Full;
             }
+        }
+        if url_changed {
+            self.forget_probe_green(&old_url);
         }
         if let Err(e) = store::save_config(&self.cfg) {
             self.settings_msg = Some(l10n::fmt(loc, Key::ConfigNotSaved, &[&e.to_string()]));
@@ -7729,6 +7755,54 @@ mod tests {
             "the support summary carried the token"
         );
         store::set_test_store_error(None);
+        clear_isolated_state(&dir);
+    }
+
+    /// Review nit: `source_test_ok` is keyed by the normalized URL a Test ran
+    /// against, so editing the address left a green mark on a row that was
+    /// never tested. An edited URL (or a removed source) must drop the entry.
+    #[test]
+    fn an_edited_url_drops_the_stale_green_test_record() {
+        let (_creds, dir) = isolated_state("green-stale");
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+
+        let old = app.cfg.sources[1].url.clone();
+        app.source_test_ok.insert(old.clone());
+        assert!(app.is_probe_green(&old));
+
+        // Same address: the record must survive a Save that changes nothing.
+        app.url_edit = old.clone();
+        app.save_settings(&egui::Context::default());
+        assert!(
+            app.is_probe_green(&old),
+            "an unchanged address must keep its Test record"
+        );
+
+        // Edited address: the old record is gone, and the new one is not green
+        // just because the old one was.
+        app.url_edit = "ws://10.0.0.20:45976/ws".into();
+        app.save_settings(&egui::Context::default());
+        let new = app.cfg.sources[1].url.clone();
+        assert_ne!(new, old, "the address must have been edited");
+        assert!(
+            !app.is_probe_green(&old),
+            "the record for the replaced address must be dropped"
+        );
+        assert!(
+            !app.is_probe_green(&new),
+            "an edited address was never tested, so it must not be green"
+        );
+
+        // A removed source's record goes with it.
+        app.source_test_ok.insert(new.clone());
+        app.remove_source(1);
+        assert!(
+            !app.is_probe_green(&new),
+            "a removed source's Test record must not outlive it"
+        );
         clear_isolated_state(&dir);
     }
 
