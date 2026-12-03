@@ -635,7 +635,7 @@ case_source_parity() {
   done
   chmod 755 "$STUB/cargo" "$STUB/git"
   RUN_PATH="$saved_path"
-  pass "$name" "no-arg and --rollback output/layout match the base script, same cargo build line, no-.bak failure identical; unknown flag fails loudly without building or writing"
+  pass "$name" "no-arg and --rollback output/layout match the base script, the candidate builds with the shipped feature set, no-.bak failure identical; unknown flag fails loudly without building or writing"
 }
 
 # ===========================================================================
