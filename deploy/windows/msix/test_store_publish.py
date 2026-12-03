@@ -693,6 +693,22 @@ class PublishTests(unittest.TestCase):
 
     # --- entry point ------------------------------------------------------
 
+    def test_short_credential_values_do_not_fragment_the_plan(self):
+        # A one-character credential would otherwise be substituted into every
+        # word of the printed plan. Values that short are not real credentials;
+        # the plan is printed from placeholders, so nothing leaks either way.
+        fake = self.fake_cli({})
+        env = self.env()
+        env["AZURE_AD_TENANT_ID"] = "t"
+        env["SELLER_ID"] = "s"
+        env["AZURE_AD_APPLICATION_CLIENT_ID"] = "c"
+        env["AZURE_AD_APPLICATION_SECRET"] = "x"
+        publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, env, dry_run=True)
+        plan = self.stdout()
+        self.assertIn("msstore reconfigure --tenantId <redacted>", plan)
+        self.assertIn("msstore publish", plan)
+        self.assertNotIn("<reda<redacted>ted>", plan)
+
     def test_main_dry_run_returns_zero_without_cli_calls(self):
         fake = self.fake_cli({})
         summary_path = self.dir / "summary.md"
