@@ -135,7 +135,7 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.4.0 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 671 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.0 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 670 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
 主题、可排序的工作负载、设置快捷键，以及更安静的只读配对。
@@ -209,12 +209,12 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.4.0 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 700 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.0 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 698 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
 主題、可排序的工作負載、設定快速鍵，以及更安靜的唯讀配對。
 
-- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存到 config.json。你也可以在 config.json 旁的 themes 資料夾中用 JSON 檔案新增自己的主題；檔案有問題時會以一行說明拒絕，應用程式維持原有主題。各內建主題的對比度數值見無障礙稽核文件；使用者主題不做對比度檢查。
+- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存到 config.json。你也可以在 config.json 旁的 themes 資料夾中以 JSON 檔新增自己的主題；檔案有問題時會以一行說明拒絕，應用程式維持原有主題。各內建主題的對比度數值見無障礙稽核報告；使用者主題不做對比度檢查。
 - 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%、記憶體）即可依該欄排序，再點一次反向排序。處理程序表的「工作負載」欄也可以排序。全新啟動時維持原有順序：記憶體用量最大的在前。
 - 修正：現在點選處理程序表的欄標題即可排序。在此之前只有鍵盤能改變排序，以滑鼠點選欄標題沒有反應。
 - Ctrl+,（macOS 為 Cmd+,）可開啟設定。文字欄位取得焦點時同樣有效，而且不會輸入逗號；設定按鈕的懸停提示會顯示該快速鍵。
@@ -240,7 +240,7 @@ EbbTop 由汐度（Ebbwater）開發。
 ## What's new in this version
 
 Applies to the 0.4.0 submission. Partner Center's What's new field takes 1500
-characters; the block below is 1,498. The 0.3.2 first-release summary is kept
+characters; the block below is 1,497. The 0.3.2 first-release summary is kept
 under "Previous releases" so a reviewer can see what the live Store build
 carries.
 
