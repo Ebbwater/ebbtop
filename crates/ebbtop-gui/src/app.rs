@@ -3029,11 +3029,13 @@ impl App {
 
     /// The Sources add row's `Add`: store the source, then its credential under
     /// that name, so one pane finishes the job (issue 39). A blank token is
-    /// allowed — the host is added and the credential can be pasted later in the
-    /// Connection tab once the gate is satisfied by a green Test. The token is
+    /// allowed — the host is added and its first credential can be entered in
+    /// the Connection tab, which is open for any existing source. The token is
     /// never rendered: it goes to the OS store and the field is cleared either
-    /// way. A store refusal keeps it for this session through the existing
-    /// `TokenSessionOnly` path rather than dropping it silently.
+    /// way. A store refusal keeps it for this session when this source becomes
+    /// the active one (the same `TokenSessionOnly` promise `save_settings()`
+    /// keeps); for a source that is not active there is no session token to hold
+    /// it, so the message says plainly that it was not stored (review finding 3).
     fn commit_new_source(&mut self, ctx: &egui::Context) {
         let loc = self.loc();
         let name = self.source_name_edit.trim().to_string();
@@ -3049,21 +3051,33 @@ impl App {
         self.source_url_edit.clear();
         self.source_token_edit.clear();
         self.source_msg = Some(l10n::fmt(loc, Key::AddedSource, &[&name]));
-        if !token.is_empty() {
-            match store::save_token_for(&name, &token) {
-                Ok(()) => {}
-                Err(e) => {
-                    self.source_msg =
-                        Some(l10n::fmt(loc, Key::TokenSessionOnly, &[&e.to_string()]));
-                    store::append_log("source add: token kept for this session only");
-                }
-            }
+        // A store refusal: remember why, and tell the truth about what was kept
+        // once the source's role is settled below.
+        let mut refused: Option<String> = None;
+        if !token.is_empty()
+            && let Err(e) = store::save_token_for(&name, &token)
+        {
+            refused = Some(e.to_string());
+            store::append_log("source add: credential store refused the token");
         }
         let _ = store::save_config(&self.cfg);
         // A first source becomes active: connect to it now. A second host must
         // not bounce the client that is already live.
         if self.cfg.sources.len() == 1 {
+            // `use_active_source` re-reads the (empty) store, so hand it the
+            // session token afterwards — never before, or it is discarded.
             self.use_active_source(ctx);
+        }
+        if let Some(e) = refused {
+            let active = self.cfg.active_source().map(|s| s.name.as_str()) == Some(&name);
+            if active {
+                // Same keep-for-session contract as `save_settings()`.
+                self.token = Some(token.clone());
+                self.token_src = TokenSource::Error(e);
+                self.start_client(ctx);
+            } else {
+                self.source_msg = Some(l10n::fmt(loc, Key::TokenNotStored, &[&e]));
+            }
         }
     }
 
@@ -7283,6 +7297,100 @@ mod tests {
             client::Scope::ReadOnly,
             "a blank Save must not widen a read-only source"
         );
+        clear_isolated_state(&dir);
+    }
+
+    /// Review finding 3: a store refusal used to show `TokenSessionOnly` ("used
+    /// for this session") while keeping nothing. It now keeps the token for the
+    /// session exactly when the added source becomes the active one — the same
+    /// contract `save_settings()` keeps — and when it cannot (a second source,
+    /// where the live session belongs to another host) it says the token was
+    /// NOT stored and must be re-entered.
+    #[test]
+    fn a_store_refusal_on_add_keeps_the_token_only_when_the_source_is_active() {
+        let (_creds, dir) = isolated_state("add-store-refused");
+
+        // (a) The first source becomes active: the session keeps the token.
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        store::set_test_store_error(Some("locked keyring".into()));
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = issued_token();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 1, "the host is still added");
+        assert_eq!(
+            store::load_token_for("lab").0,
+            None,
+            "the store refused, so nothing was stored"
+        );
+        assert_eq!(
+            app.token.as_deref(),
+            Some(issued_token().as_str()),
+            "an active source's refused token must be kept for this session"
+        );
+        assert_eq!(app.token_src, TokenSource::Error("locked keyring".into()));
+        assert!(
+            !app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains("NOT saved"),
+            "the session kept the token, so the message must not say otherwise: {:?}",
+            app.source_msg
+        );
+
+        // (b) A second source does not own the live session: say it was not
+        // stored instead of implying it was.
+        app.source_name_edit = "lab2".into();
+        app.source_url_edit = "ws://10.0.0.10:45976/ws".into();
+        app.source_token_edit = seed_token();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 2);
+        assert_eq!(
+            app.token.as_deref(),
+            Some(issued_token().as_str()),
+            "a second host must not hijack the active session's token"
+        );
+        let msg = app.source_msg.clone().unwrap_or_default();
+        assert!(
+            msg.contains("NOT saved"),
+            "a refusal for a non-active source must say the token was not stored: {msg}"
+        );
+        store::set_test_store_error(None);
+        clear_isolated_state(&dir);
+    }
+
+    /// A store refusal on Add must not leak the token either: the message says
+    /// it was not stored, and the secret stays out of the message, the render
+    /// and the support summary.
+    #[test]
+    fn a_refused_add_row_token_is_never_rendered_logged_or_summarised() {
+        let (_creds, dir) = isolated_state("add-refused-secret");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        store::set_test_store_error(Some("locked keyring".into()));
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = SENTINEL.into();
+        app.commit_new_source(&egui::Context::default());
+        assert!(
+            !app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains(SENTINEL),
+            "the refusal message carried the token: {:?}",
+            app.source_msg
+        );
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            !t.iter().any(|x| x.contains(SENTINEL)),
+            "the refused add row rendered the token: {t:?}"
+        );
+        assert!(
+            !app.support_summary_text().contains(SENTINEL),
+            "the support summary carried the token"
+        );
+        store::set_test_store_error(None);
         clear_isolated_state(&dir);
     }
 
