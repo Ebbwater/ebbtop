@@ -36,8 +36,7 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 
 use crate::wire::{
     self, ContainerLabels, DetailReply, DiskInfo, Frame, KillJob, KillResult, Metrics,
-    ProcessMetricsResponse,
-    Processes,
+    ProcessMetricsResponse, Processes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -991,6 +990,11 @@ mod tests {
                     ))
                 } else if req == "get_disks" {
                     Some(Message::text("[]"))
+                } else if req == "get_container_labels" {
+                    // The session polls labels periodically. If the fake agent
+                    // stayed silent, the client's reply deadline would drop the
+                    // connection and any queued kill answer with it.
+                    Some(Message::text(r#"{"labels":{},"cached_at":1,"source":""}"#))
                 } else {
                     None
                 };

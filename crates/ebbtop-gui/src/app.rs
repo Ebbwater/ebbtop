@@ -120,7 +120,6 @@ fn workload_fact(cgroup: &str, st: &State, loc: Locale) -> Option<(String, Strin
     Some(workload_display(&key, st, loc))
 }
 
-
 /// The GPU box is omitted entirely on hosts without a usable GPU.
 fn has_gpu(st: &State) -> bool {
     st.metrics
@@ -2270,7 +2269,11 @@ impl App {
                 // the process table's two memory columns share `SortKey::Mem`.
                 let mut sort = (self.wl_sort, self.wl_desc);
                 let mut groups = st.workloads.clone();
-                view::sort_workloads(&mut groups, sort.0, sort.1);
+                // Sort by the name the cell draws: a container the agent
+                // resolved sorts under its container name, not its id.
+                view::sort_workloads_by(&mut groups, sort.0, sort.1, &|key| {
+                    workload_display(key, st, loc).0
+                });
                 let mut tb = TableBuilder::new(ui)
                     .id_salt("workloads-table")
                     .striped(true)
@@ -2414,7 +2417,10 @@ impl App {
             };
             let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
             let idx = {
-                let mut v = view::select_rows(&p.rows, &self.filter, self.sort, self.desc);
+                let mut v =
+                    view::select_rows_by(&p.rows, &self.filter, self.sort, self.desc, &|key| {
+                        workload_display(key, st, loc).0
+                    });
                 if let Some(w) = &self.workload_filter {
                     v.retain(|&i| st.row_workload.get(i).is_some_and(|k| k == w));
                 }
@@ -6050,10 +6056,7 @@ mod tests {
             },
         );
         st.apply(
-            ebbtop_core::client::Event::ContainerLabels {
-                labels,
-                recv_ms: 0,
-            },
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
             0,
         );
         assert_eq!(
@@ -6089,10 +6092,7 @@ mod tests {
             },
         );
         st.apply(
-            ebbtop_core::client::Event::ContainerLabels {
-                labels,
-                recv_ms: 0,
-            },
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
             0,
         );
         let (label, hover) = workload_display("libpod-deadbeefdead", &st, en);
@@ -6124,10 +6124,7 @@ mod tests {
             },
         );
         st.apply(
-            ebbtop_core::client::Event::ContainerLabels {
-                labels,
-                recv_ms: 0,
-            },
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
             0,
         );
         // A host-only process gets no workload token: the pane already shows

@@ -228,8 +228,8 @@ mod tests {
         let labels = parse_ps_json(sample(), 99);
         assert_eq!(labels.cached_at, 99);
         assert_eq!(labels.labels.len(), 2);
-        let pg = &labels.labels
-            ["6f9137a1d6be0000000000000000000000000000000000000000000000000000ff"];
+        let pg =
+            &labels.labels["6f9137a1d6be0000000000000000000000000000000000000000000000000000ff"];
         assert_eq!(pg.name, "davy-pg");
         assert_eq!(pg.image, "docker.io/pgvector/pgvector:pg18");
         assert_eq!(pg.created, 1791700000);
