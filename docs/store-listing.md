@@ -343,10 +343,11 @@ https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1440x216
 
 ## Screenshots
 
-Eleven images, all exactly 1366x768, in `docs/store-screenshots/`. The English
-scene set is what the `en-US` listing uses; the six localized ones carry the
-same scenes in the language of each storefront listing, so a Chinese listing
-never shows an English screenshot.
+Thirteen images, all exactly 1366x768, in `docs/store-screenshots/`: nine
+English scenes and the four localized ones that carry the dashboard and detail
+scene in the language of each storefront listing, so a Chinese listing never
+shows an English screenshot. The two 0.3.4-era scenes (pinned process, empty
+discovery) ship in English only.
 
 Partner Center takes a caption per image. Use these — they describe what the
 scene shows, in the language of the listing they belong to.
@@ -359,6 +360,8 @@ scene shows, in the language of the listing they belong to.
 | `process-detail-en.png` | The process detail inspector: command line with Copy, CPU time, virtual memory, start time, working directory, executable, child processes, top threads, and CPU and memory history graphs for the selected process. |
 | `pairing-discovered.png` | First run: EbbTop finds the agents on your own network, showing each host name, agent version and address. |
 | `pairing-code.png` | Pairing with a six-digit code: the app exchanges the code for a read-only token and stores it, so no token is typed by hand. |
+| `pinned-process.png` | A process pinned to the top of the table: the pinned chip beside the row count names it, and the rest of the table stays sorted by the CPU% header. |
+| `discovery-empty.png` | A discovery scan that found nothing: the three real causes, the exact ebbtop-agent --pair command, and the manual address and token fields below it. |
 
 **zh-CN**
 
@@ -380,6 +383,8 @@ scene shows, in the language of the listing they belong to.
 | `ebbtop-store-1366x768-process-detail-en.png` | A selected process: detail inspector with command line, CPU time, memory, cwd/exe, children, threads and two history graphs | en-US |
 | `ebbtop-store-1366x768-pairing-discovered.png` | Pairing wizard: agents found on this network | en-US |
 | `ebbtop-store-1366x768-pairing-code.png` | Pairing wizard: the six-digit code step | en-US |
+| `ebbtop-store-1366x768-pinned-process.png` | A pinned process held at the top of the table, with its chip | en-US |
+| `ebbtop-store-1366x768-discovery-empty.png` | Discovery scan with zero results and its coaching panel | en-US |
 | `ebbtop-store-1366x768-dashboard-zh-cn.png` | Dashboard, Simplified Chinese interface | zh-CN |
 | `ebbtop-store-1366x768-process-detail-zh-cn.png` | Process detail inspector, Simplified Chinese | zh-CN |
 | `ebbtop-store-1366x768-dashboard-zh-tw.png` | Dashboard, Traditional Chinese interface | zh-TW |
@@ -387,9 +392,9 @@ scene shows, in the language of the listing they belong to.
 
 The four unsuffixed files (`dashboard.png`, `processes.png`, `pairing-code.png`,
 `pairing-discovered.png`) are the original English scene set. `dashboard.png`
-and `dashboard-en.png` are the same scene; `processes.png` is the table without
-a selection. Keep them because the README and older notes reference them, but
-the Store listing uses the suffixed set.
+is the same scene as `dashboard-en.png` without the final workload rows;
+`processes.png` is the table without a selection. Keep them because the README
+and older notes reference them, but the Store listing uses the suffixed set.
 
 Every image is generated, not captured by hand, from the app's own offscreen
 renderer with fixture data (no real host names, addresses or tokens). Exact
