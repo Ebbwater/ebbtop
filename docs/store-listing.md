@@ -136,13 +136,13 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 668 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 667 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
 主题、可排序且显示容器名称的工作负载、设置快捷键、在同一处添加主机与令牌，以及更安静的只读配对。
 
 - 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存。你也可以在 themes 文件夹中用 JSON 文件添加自己的主题；有问题的文件不会被应用，并以一行说明报告。用户主题不做对比度检查。
-- 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%，以及宽窗口中的内存）即可排序，再点一次反向排序；进程表的“工作负载”列也可排序，两张表都可以点击列标题排序。新启动时保持原有顺序：内存占用最大的在前。
+- 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%，以及宽窗口中的内存）即可排序，再点一次反向排序；进程表的“工作负载”列也可排序，两张表都可以点击列标题排序。工作负载打开时仍按内存占用从大到小排序。
 - 容器名称。rootless podman 容器在工作负载和进程表中显示容器名称，而不是 libpod-<id>，两处都按该名称排序。
 - Ctrl+,（macOS 上为 Cmd+,）可打开设置，文本框获得焦点时同样有效，不会输入逗号，按钮提示会显示该快捷键。
 - 在同一处添加主机和令牌：来源页的添加行同时接受两者。若凭据存储拒绝该令牌，应用会为本次会话保留它，或如实说明。
@@ -210,13 +210,13 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 698 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 696 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
 主題、可排序且顯示容器名稱的工作負載、設定快速鍵、在同一處新增主機與權杖，以及更安靜的唯讀配對。
 
 - 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存。你也可以在 themes 資料夾中以 JSON 檔新增自己的主題；有問題的檔案不會被套用，並以一行說明回報。使用者主題不做對比度檢查。
-- 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%，以及寬視窗中的記憶體）即可排序，再點一次反向排序；處理程序表的「工作負載」欄也可排序，兩張表都可以點選欄標題排序。全新啟動時維持原有順序：記憶體用量最大的在前。
+- 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%，以及寬視窗中的記憶體）即可排序，再點一次反向排序；處理程序表的「工作負載」欄也可排序，兩張表都可以點選欄標題排序。工作負載開啟時仍依記憶體用量由大到小排序。
 - 容器名稱。rootless podman 容器在工作負載與處理程序表中顯示容器名稱，而不是 libpod-<id>，兩處都依該名稱排序。
 - Ctrl+,（macOS 為 Cmd+,）可開啟設定，文字欄位取得焦點時同樣有效，不會輸入逗號，按鈕的懸停提示會顯示該快速鍵。
 - 在同一處新增主機和權杖：來源頁的新增列同時接受兩者。若認證存放區拒絕該權杖，應用程式會為本次工作階段保留它，或如實說明。
@@ -241,7 +241,7 @@ Linux 代理程式現在可安裝在較舊的主機上：glibc 2.31 或更新版
 ## What's new in this version
 
 Applies to the 0.4.1 submission (the Store still serves 0.3.2). Partner
-Center's What's new field takes 1500 characters; the block below is 1497. The
+Center's What's new field takes 1500 characters; the block below is 1483. The
 0.3.2 first-release summary is kept under "Previous releases" so a
 reviewer can see what the live Store build carries. The block lists the
 0.4.0 and 0.4.1 client features a Store user gains; it is not a full
@@ -251,7 +251,7 @@ changelog, because the field has room for the highlights only.
 Themes, sortable workloads with container names, a Settings shortcut, a host and its token in one place, and quieter read-only pairing.
 
 - Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved. Add your own as JSON files in the themes folder; a broken file is never applied and is reported in one line. User themes are not contrast-checked.
-- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, and Mem in a wide window) to sort, and again to reverse; the process table's Workload column sorts too, and header clicks sort both. A fresh launch keeps the old order, biggest memory first.
+- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, and Mem in a wide window) to sort, and again to reverse; the process table's Workload column sorts too, and header clicks sort both. Workloads still opens biggest memory first.
 - Container names. A rootless podman container shows its name, not libpod-<id>, in Workloads and the process table, and both sort by it.
 - Ctrl+, (Cmd+, on macOS) opens Settings, works while a text field has focus, types no comma, and the hover text names it.
 - A host and its token in one place: the Sources add row takes both. If the credential store refuses the token, the app keeps it for the session or says so.
@@ -285,7 +285,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 1497, zh-CN 668, zh-TW 698 characters against the 1500 limit,
+Measured: en-US 1483, zh-CN 667, zh-TW 696 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
