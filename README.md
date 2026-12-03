@@ -233,9 +233,11 @@ candidate it reports `already at version` and changes nothing. Add
 offline. The upgrade preserves `~/services/ebbtop-agent/agent.env` and the
 token byte for byte, so the bind address, pairing state and enrolled clients
 survive. Nobody upgrades the agent without an operator running that command:
-the client shows the configured host's agent version in the status bar and
-Settings, and raises a dismissible notice with the exact command when the
-agent is older than the client.
+the client shows the configured host's agent version in the status bar, on the
+source's row in Settings > Sources, and in Settings > Connection, and raises a
+dismissible notice with the exact command when the agent is older than the
+client. An agent that reports no version (an older build) or a string this
+client cannot read shows as `unknown` and never raises the notice.
 
 The staged binary must report the version in the package's `BUILD` and answer
 an authenticated loopback probe before the live binary is replaced. The

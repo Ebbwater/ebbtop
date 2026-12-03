@@ -147,12 +147,12 @@ cargo test -p ebbtop-gui --locked a11y_zoom_paints_no_overlapping_text_and_keeps
 ```
 
 ```
-zoom census (visible, clipped): [(1.0, (174, 1)), (1.5, (88, 9)), (2.0, (66, 17))]
+zoom census (visible, clipped): [(1.0, (175, 1)), (1.5, (88, 9)), (2.0, (66, 17))]
 ```
 
 | Zoom | Visible text runs | Fully clipped | Overlapping |
 |---|---|---|---|
-| 100 % | 174 | 1 | 0 |
+| 100 % | 175 | 1 | 0 |
 | 150 % | 88 | 9 (`Used`, `Swap`, `nvme0n1`, their values) | 0 |
 | 200 % | 66 | 17 (`Load`, `VRAM`, mem/swap/disk totals) | 0 |
 

@@ -244,7 +244,7 @@ Applies to the 0.3.4 submission. The first-release block is kept below it in
 ```
 Agent updating, a sharper live view, and a tighter read-only scope.
 
-- See each host's agent version in the status bar and Settings, with a notice and the exact command when that agent is older than the app.
+- See each host's agent version in the status bar, on its row under Settings > Sources and in Settings > Connection, with a notice and the exact command when that agent is older than the app.
 - Upgrade an agent in place with ebbtop-install.sh --update: staged, probed, swapped with backups, and rolled back automatically if the service does not come up stable. Settings and tokens are preserved.
 - Pin a process to the top of the table so it stays visible while everything else re-sorts.
 - Graphs hatch the exact interval where samples are missing instead of drawing a straight line across an outage.
