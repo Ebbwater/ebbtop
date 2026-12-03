@@ -109,7 +109,7 @@ PY
 AGENT="$OUT/ebbtop-agent-linux-x86_64.tar.gz"
 if [[ "${SKIP_AGENT:-0}" != "1" ]]; then
   log "building the agent archive"
-  cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu >&2
+  cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db >&2
   bash deploy/linux/package-agent.sh >&2
   mkdir -p "$OUT"
   cp dist/ebbtop-agent-linux-x86_64.tar.gz "$AGENT"

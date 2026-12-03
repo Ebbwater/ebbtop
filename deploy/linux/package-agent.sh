@@ -45,7 +45,7 @@ if [[ ! -f "$BIN" ]]; then
   [[ -n "${EBBTOP_AGENT_BIN:-}" ]] && die "EBBTOP_AGENT_BIN=$BIN does not exist"
   command -v cargo >/dev/null 2>&1 || die "no binary at $BIN and cargo is not on PATH"
   log "building $BIN"
-  ( cd "$ROOT" && cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu ) >&2
+  ( cd "$ROOT" && cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db ) >&2
 fi
 [ -x "$BIN" ] || die "$BIN is not executable"
 

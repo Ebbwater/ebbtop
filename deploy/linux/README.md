@@ -243,7 +243,7 @@ that is **not** solved here; until it is, treat the archive as unauthenticated.
 ## Building and testing the package
 
 ```sh
-cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu
+cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db
 bash deploy/linux/package-agent.sh
 bash deploy/linux/test-prebuilt-install.sh
 ```
