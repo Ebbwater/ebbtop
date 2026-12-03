@@ -363,6 +363,9 @@ def _planned_commands(
     ]
 
 
+DRY_RUN = "DRY_RUN"
+
+
 @dataclass(frozen=True)
 class PublishReport:
     """What the run summary and the job log state, with no credential in it."""
@@ -373,13 +376,23 @@ class PublishReport:
     digest: str
     status: StatusReading
     submission_id: str | None = None
+    dry_run: bool = False
 
     @property
     def accepted(self) -> bool:
-        return self.status.outcome == ACCEPTED
+        return not self.dry_run and self.status.outcome == ACCEPTED
+
+    @property
+    def outcome(self) -> str:
+        return DRY_RUN if self.dry_run else self.status.outcome
 
     def lines(self) -> list[str]:
         where = f", submission {self.submission_id}" if self.submission_id else ""
+        if self.dry_run:
+            return [
+                f"DRY_RUN submission {self.product_id}: no Store call was made",
+                f"artifact {self.artifact} sha256 {self.digest}",
+            ]
         return [
             f"submission {self.product_id}: {self.status.outcome} "
             f"status {self.status.status}{where}",
@@ -390,6 +403,21 @@ class PublishReport:
 
     def summary(self) -> str:
         """Markdown block for $GITHUB_STEP_SUMMARY."""
+        if self.dry_run:
+            return "\n".join(
+                [
+                    "### Microsoft Store publish (dry run)",
+                    "",
+                    f"- Tag: `{self.tag}`",
+                    f"- Product: `{self.product_id}`",
+                    f"- Package: `{self.artifact}` (verified locally)",
+                    f"- sha256: `{self.digest}`",
+                    "",
+                    "No Store call was made and nothing was submitted; the planned",
+                    "commands are in the step log with every credential redacted.",
+                    "",
+                ]
+            )
         rows = [
             "### Microsoft Store publish",
             "",
@@ -436,7 +464,8 @@ def publish(
         for cmd in _planned_commands(cli, creds, msix, product_id):
             print(_redact(" ".join(cmd), creds))
         return PublishReport(
-            tag, product_id, msix.name, digest, StatusReading("", UNREADABLE)
+            tag, product_id, msix.name, digest, StatusReading("", UNREADABLE),
+            dry_run=True,
         )
 
     _run_cli(_reconfigure_command(cli, creds), "reconfigure")
@@ -530,7 +559,7 @@ def main(argv: list[str]) -> int:
 
     if args.summary_file is not None:
         args.summary_file.write_text(report.summary(), encoding="utf-8")
-    print(f"PUBLISH {report.status.outcome}: {report.status.status}")
+    print(f"PUBLISH {report.outcome}: {report.status.status or '-'}")
     return 0
 
 
