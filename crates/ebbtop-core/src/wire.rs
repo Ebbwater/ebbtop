@@ -298,16 +298,44 @@ fn redact_detail(d: &mut DetailedProcessInfo) {
     }
 }
 
-pub fn decode_process_detail(f: Frame<'_>) -> anyhow::Result<Option<ProcessMetricsResponse>> {
+/// A `get_process_metrics` reply, with the read-only refusal kept apart from
+/// "this pid has no detail". A client that cannot tell them apart either
+/// polls forever (one refusal per second) or treats a scope problem as a dead
+/// pid and shows an empty pane.
+#[derive(Debug, Clone)]
+pub enum DetailReply {
+    Detail(Box<ProcessMetricsResponse>),
+    /// The pid died between the list and the poll (or never existed).
+    NotFound,
+    /// The agent refused on scope; the string is its own reason.
+    Refused(String),
+}
+
+pub fn decode_detail_reply(f: Frame<'_>) -> anyhow::Result<DetailReply> {
     let v = raw_value(f)?;
     if let Ok(mut resp) = serde_json::from_value::<ProcessMetricsResponse>(v.clone()) {
         redact_detail(&mut resp.process);
-        return Ok(Some(resp));
+        return Ok(DetailReply::Detail(Box::new(resp)));
     }
-    if v.get("error").is_some() {
-        return Ok(None);
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        // Only the scope refusal is its own variant; "Process N not found" and
+        // any other error is the dead-pid case both callers already handle.
+        // Matching the reason (rather than a request echo) keeps this working
+        // if a future agent renames the request label.
+        return Ok(if err == crate::client::ERR_READ_ONLY_SCOPE {
+            DetailReply::Refused(err.to_string())
+        } else {
+            DetailReply::NotFound
+        });
     }
     anyhow::bail!("unexpected process detail response: {:.200}", v.to_string())
+}
+
+pub fn decode_process_detail(f: Frame<'_>) -> anyhow::Result<Option<ProcessMetricsResponse>> {
+    Ok(match decode_detail_reply(f)? {
+        DetailReply::Detail(d) => Some(*d),
+        DetailReply::NotFound | DetailReply::Refused(_) => None,
+    })
 }
 
 /// Signal for a Phase 2 kill request.

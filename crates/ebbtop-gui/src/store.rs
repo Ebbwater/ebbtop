@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use ebbtop_core::client::Scope;
+
 /// Fresh installs start with no sources (onboarding adds the first). This
 /// URL only identifies a legacy single-host config during migration.
 pub const LEGACY_DEFAULT_URL: &str = "ws://127.0.0.1:45976/ws";
@@ -33,6 +35,22 @@ fn default_language() -> String {
 pub struct Source {
     pub name: String,
     pub url: String,
+    /// What that credential may do, stored beside the source because it is not
+    /// a secret and the client needs it before connecting. Missing in a config
+    /// written before scopes existed, so it defaults to [`Scope::Full`]: an
+    /// existing manual-token source is fetched exactly as it was.
+    #[serde(default)]
+    pub scope: Scope,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            scope: Scope::Full,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -190,6 +208,7 @@ pub fn parse_config(s: &str) -> Config {
         cfg.sources = vec![Source {
             name: name_from_url(u),
             url: u.to_string(),
+            scope: Scope::Full,
         }];
     }
     cfg.clamp_active();
@@ -655,16 +674,39 @@ mod tests {
     }
 
     #[test]
+    fn source_scope_defaults_to_full_and_round_trips() {
+        // A config written before scopes existed has no `scope` key. It must
+        // keep the full protocol: every existing manual-token source is
+        // fetched exactly as before.
+        let c = parse_config(r#"{"sources":[{"name":"old","url":"ws://h:1/ws"}],"active":0}"#);
+        assert_eq!(c.sources[0].scope, Scope::Full);
+        // A paired source persists its read-only scope and survives a reload.
+        let c = Config {
+            sources: vec![Source {
+                name: "paired".into(),
+                url: "ws://h:1/ws".into(),
+                scope: Scope::ReadOnly,
+            }],
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).expect("serialize");
+        assert!(json.contains("\"read_only\""), "{json}");
+        assert_eq!(parse_config(&json).sources[0].scope, Scope::ReadOnly);
+    }
+
+    #[test]
     fn multi_source_config_roundtrips() {
         let c = Config {
             sources: vec![
                 Source {
                     name: "k-server".into(),
                     url: "ws://10.0.0.1:1/ws".into(),
+                    ..Default::default()
                 },
                 Source {
                     name: "lab".into(),
                     url: "ws://10.0.0.2:1/ws".into(),
+                    ..Default::default()
                 },
             ],
             active: 1,
@@ -790,6 +832,7 @@ mod tests {
             sources: vec![Source {
                 name: "k-server".into(),
                 url: format!("ws://10.9.9.9:45976/ws?token={SENTINEL}"),
+                ..Default::default()
             }],
             ..Config::default()
         };

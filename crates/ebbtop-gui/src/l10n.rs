@@ -390,6 +390,16 @@ strings! {
     MoreCount => ("+{} more", "另有 {} 个", "另有 {} 個"),
     ThreadHeader => ("TID Name S CPU", "TID 名称 S CPU", "TID 名稱 S CPU"),
     NoDetail => ("no detail", "无详细信息", "無詳細資訊"),
+    DetailReadOnly => (
+        "detail unavailable for a read-only paired token",
+        "只读配对令牌无法查看详细信息",
+        "唯讀配對權杖無法檢視詳細資訊"
+    ),
+    KillReadOnly => (
+        "a read-only paired token cannot terminate processes",
+        "只读配对令牌无法终止进程",
+        "唯讀配對權杖無法終止處理程序"
+    ),
 
     // ---- Connection state word -------------------------------------------
     ConnLive => ("LIVE", "实时", "即時"),
