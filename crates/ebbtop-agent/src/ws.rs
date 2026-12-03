@@ -114,19 +114,64 @@ async fn respond_per_pid_cached<T, Fut>(
     }
 }
 
-async fn refuse_read_only(socket: &mut WebSocket, kind: &str, text: &str) {
+/// One journal line per refused request class per connection.
+///
+/// The reply is still per request — a client blocked on a detail reply must
+/// get an answer for each one — but the audit line is sampled. A paired client
+/// that keeps asking (an older build, or one whose stored scope is stale)
+/// produces one refusal per second, which is ~86k lines a day and drowns the
+/// agent's own journal. `kill:` is deliberately NOT memoized: it is a
+/// deliberate action rather than a loop, and each attempt belongs in the
+/// operator's audit.
+#[derive(Default)]
+struct RefusalMemo {
+    detail: bool,
+    journal: bool,
+}
+
+impl RefusalMemo {
+    /// True the first time this connection refuses `kind`; false afterwards.
+    /// An unknown class is always journaled (fail open: never lose an audit
+    /// line for a request class added later without touching this).
+    fn first(&mut self, kind: &str) -> bool {
+        let slot = match kind {
+            "detail" => &mut self.detail,
+            "journal" => &mut self.journal,
+            _ => return true,
+        };
+        !std::mem::replace(slot, true)
+    }
+}
+
+/// The reply body for a read-only refusal, and the journal line to write when
+/// this connection has not journaled `kind` yet. Split from the send so the
+/// sampling rule is testable without a socket.
+fn refusal(kind: &str, text: &str, memo: &mut RefusalMemo) -> (serde_json::Value, Option<String>) {
     let body = serde_json::json!({
         "error": crate::kill::ERR_READ_ONLY_SCOPE,
         "request": kind,
     });
+    let line = memo
+        .first(kind)
+        .then(|| crate::kill::journal_scope_refusal(kind, text));
+    (body, line)
+}
+
+async fn refuse_read_only(socket: &mut WebSocket, kind: &str, text: &str, memo: &mut RefusalMemo) {
+    let (body, line) = refusal(kind, text, memo);
     let _ = send_json(socket, &body).await;
-    crate::kill::journal_line(&crate::kill::journal_scope_refusal(kind, text));
+    if let Some(line) = line {
+        crate::kill::journal_line(&line);
+    }
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope) {
     state
         .client_count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Per connection, so a reconnect journals its first refusal again: the
+    // sampling is about one session's noise, not about hiding a recurring one.
+    let mut memo = RefusalMemo::default();
     while let Some(Ok(msg)) = socket.next().await {
         match msg {
             Message::Text(ref text) if text == "get_metrics" => {
@@ -204,7 +249,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
             }
             Message::Text(ref text) if text.starts_with("get_process_metrics:") => {
                 if !scope.allows_process_detail() {
-                    refuse_read_only(&mut socket, "detail", text).await;
+                    refuse_read_only(&mut socket, "detail", text, &mut memo).await;
                     continue;
                 }
                 if let Some(pid_str) = text.strip_prefix("get_process_metrics:")
@@ -223,7 +268,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
             }
             Message::Text(ref text) if text.starts_with("get_journal_entries:") => {
                 if !scope.allows_journal() {
-                    refuse_read_only(&mut socket, "journal", text).await;
+                    refuse_read_only(&mut socket, "journal", text, &mut memo).await;
                     continue;
                 }
                 if let Some(pid_str) = text.strip_prefix("get_journal_entries:")
@@ -362,6 +407,137 @@ mod tests {
             pb.process_count as usize,
             pb.rows.len(),
             "Process count mismatch with actual rows"
+        );
+    }
+
+    // ---- Read-only refusal sampling -------------------------------------
+
+    /// The client matches on these strings, so they cannot drift apart.
+    #[test]
+    fn refusal_and_scope_strings_match_the_client() {
+        assert_eq!(
+            crate::kill::ERR_READ_ONLY_SCOPE,
+            ebbtop_core::client::ERR_READ_ONLY_SCOPE
+        );
+        assert_eq!(
+            crate::pairing::SCOPE_READ_ONLY,
+            ebbtop_core::client::SCOPE_READ_ONLY
+        );
+    }
+
+    #[test]
+    fn refusal_memo_samples_one_line_per_class_and_keeps_every_reply() {
+        let mut memo = RefusalMemo::default();
+        let mut replies = 0;
+        let mut journaled: Vec<String> = Vec::new();
+        for _ in 0..86 {
+            let (body, line) = refusal("detail", "get_process_metrics:4242", &mut memo);
+            assert_eq!(body["error"], crate::kill::ERR_READ_ONLY_SCOPE);
+            replies += 1;
+            if let Some(l) = line {
+                journaled.push(l);
+            }
+        }
+        assert_eq!(replies, 86, "every request still gets its reply");
+        assert_eq!(
+            journaled.len(),
+            1,
+            "one audit line per class per connection"
+        );
+        assert!(journaled[0].contains("get_process_metrics:4242"));
+
+        // A second class journals its own first line, then stops too.
+        assert!(
+            refusal("journal", "get_journal_entries:4242", &mut memo)
+                .1
+                .is_some()
+        );
+        assert!(
+            refusal("journal", "get_journal_entries:4242", &mut memo)
+                .1
+                .is_none()
+        );
+        assert!(
+            refusal("detail", "get_process_metrics:9", &mut memo)
+                .1
+                .is_none()
+        );
+
+        // An unknown class is never sampled away (a future class fails open).
+        assert!(refusal("future", "x", &mut memo).1.is_some());
+        assert!(refusal("future", "x", &mut memo).1.is_some());
+    }
+
+    /// The whole path over one real WebSocket: N detail polls and M journal
+    /// polls on one read-only connection answer every request and leave one
+    /// journal line per class.
+    #[tokio::test]
+    async fn a_read_only_connection_replies_per_request_and_journals_per_class() {
+        use futures_util::SinkExt;
+        use std::net::SocketAddr;
+        use tokio_tungstenite::tungstenite::Message as TMsg;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::with_pairing_dir(dir.path());
+        state.auth_token = Some("manual-operator-token-for-tests".into());
+        // Exactly what `/pair` issues: a read-only credential.
+        let rec = state.pairing.issue(Some("laptop")).unwrap();
+        let app = crate::server::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={}", rec.token))
+                .await
+                .expect("connect");
+        // Start from an empty sink: other tests journal through it too.
+        let _ = crate::kill::test_journal::take();
+
+        const DETAIL: usize = 6;
+        const JOURNAL: usize = 3;
+        for _ in 0..DETAIL {
+            ws.send(TMsg::Text("get_process_metrics:4242".into()))
+                .await
+                .unwrap();
+        }
+        for _ in 0..JOURNAL {
+            ws.send(TMsg::Text("get_journal_entries:4242".into()))
+                .await
+                .unwrap();
+        }
+        for i in 0..(DETAIL + JOURNAL) {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                futures_util::StreamExt::next(&mut ws),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("reply {i} timed out"))
+            .expect("stream ended early")
+            .expect("ws error");
+            let text = frame.into_text().expect("text frame");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["error"], crate::kill::ERR_READ_ONLY_SCOPE, "reply {i}");
+        }
+
+        let lines: Vec<String> = crate::kill::test_journal::take()
+            .into_iter()
+            .filter(|l| l.contains(":4242"))
+            .collect();
+        assert_eq!(lines.len(), 2, "one line per request class, got {lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("ebbtop detail request")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("ebbtop journal request")),
+            "{lines:?}"
         );
     }
 }

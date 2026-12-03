@@ -145,6 +145,8 @@ fn err_out(pid: u32, signal: &str, err: &str) -> KillOutcome {
 /// absent on this one). Fallback is stderr, which the unit forwards to the
 /// journal anyway when running under systemd. Never includes the token.
 pub(crate) fn journal_line(line: &str) {
+    #[cfg(test)]
+    test_journal::record(line);
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixDatagram;
@@ -159,6 +161,33 @@ pub(crate) fn journal_line(line: &str) {
         }
     }
     eprintln!("{line}");
+}
+
+/// Test-only capture of what [`journal_line`] would write, so a test can count
+/// audit lines without a journal daemon (CI runs the suite in a container with
+/// no `/run/systemd/journal/socket`, and the stderr fallback is not readable
+/// per test). Compiled out of production builds entirely.
+#[cfg(test)]
+pub(crate) mod test_journal {
+    use std::sync::Mutex;
+
+    /// Bounded: the whole suite journals through this sink, and a test that
+    /// never drains must not grow it without limit.
+    const CAP: usize = 4096;
+
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(line: &str) {
+        let mut lines = LINES.lock().unwrap_or_else(|e| e.into_inner());
+        if lines.len() < CAP {
+            lines.push(line.to_string());
+        }
+    }
+
+    /// Remove and return every line recorded so far.
+    pub(crate) fn take() -> Vec<String> {
+        std::mem::take(&mut *LINES.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 pub fn journal_request_line(req: &KillRequest) -> String {
