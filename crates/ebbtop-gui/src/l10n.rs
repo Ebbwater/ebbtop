@@ -341,9 +341,9 @@ strings! {
         "還沒有來源；請在「來源」中新增"
     ),
     TokenGateNoCredential => (
-        "the token field unlocks once a source has a stored credential: add the host and its token under Sources, or run Test on a saved source",
-        "来源存有凭据后才能填写令牌：请在“来源”中添加主机及其令牌，或对已保存的来源运行测试",
-        "來源存有認證後才能填寫權杖：請在「來源」中新增主機及其權杖，或對已儲存的來源執行測試"
+        "the token field unlocks once there is a source: add the first host under Sources, then paste its token here",
+        "有来源后才能填写令牌：请先在“来源”中添加第一台主机，再回到此处粘贴其令牌",
+        "有來源後才能填寫權杖：請先在「來源」中新增第一台主機，再回到此處貼上其權杖"
     ),
     LabelAgentUrl => ("Agent URL", "代理 URL", "代理程式 URL"),
     LabelAgentVersion => ("Agent version", "代理版本", "代理程式版本"),
