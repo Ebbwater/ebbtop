@@ -622,10 +622,12 @@ mod tests {
             crate::wire::ContainerLabel {
                 name: "web".into(),
                 image: "nginx".into(),
+                created: 1_700_000_000,
             },
         );
         s.apply(Event::ContainerLabels { labels, recv_ms: 5 }, 5);
         assert_eq!(s.container_labels["abc"].name, "web");
+        assert_eq!(s.container_labels["abc"].created, 1_700_000_000);
     }
 
     #[test]
