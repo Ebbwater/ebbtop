@@ -5177,6 +5177,16 @@ mod tests {
         }
     }
 
+    fn enter_key() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
     /// Invariant 1 + 2: the top region reads as the app's bar — its own flat
     /// fill lifted from the palette (distinct from the page), a 1 px rule on
     /// its bottom edge spanning the whole window, and the product name at the
@@ -7464,6 +7474,55 @@ mod tests {
         assert!(
             !app.is_probe_green(&new),
             "a removed source's Test record must not outlive it"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// Review nit: Enter in the add row's token field submits, so a keyboard
+    /// user who pastes a token does not have to walk back up to `Add`; and it
+    /// only submits once the field has lost focus to the key, never on a stray
+    /// Enter pressed while some other widget has focus.
+    #[test]
+    fn enter_in_the_add_row_token_field_submits_the_source() {
+        use crate::app::tests::a11y::Walk;
+        let (_creds, dir) = isolated_state("add-enter");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = issued_token().into();
+
+        let mut w = Walk::new();
+        let screen = (960.0, 1000.0);
+        w.settle(&mut app, screen);
+        // Focus the token field with Tab, like a keyboard user would.
+        w.focus_matching(&mut app, screen, 40, |n| {
+            n.name() == Some("New source token")
+        })
+        .expect("the add row's token field must be a Tab stop");
+        assert!(
+            app.cfg.sources.is_empty(),
+            "focusing the field alone must not add anything"
+        );
+
+        // Enter in the field: Add fires.
+        w.frame(&mut app, screen, vec![enter_key()]);
+        assert_eq!(
+            app.cfg.sources.len(),
+            1,
+            "Enter in the token field did not submit the source"
+        );
+        assert_eq!(app.cfg.sources[0].name, "lab");
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the submitted source must have its credential stored"
+        );
+        assert!(
+            app.source_token_edit.is_empty(),
+            "the field must be cleared once the source is added"
         );
         clear_isolated_state(&dir);
     }
@@ -10810,31 +10869,5 @@ mod tests {
         settings.pair_new = Some(Pairing::for_address("k-server", "ws://10.0.0.164/ws"));
         scene("settings: pair a new host", settings);
         clear_isolated_state(&dir);
-    }
-
-    #[test]
-    fn tmp_probe_wide_nodes() {
-        use crate::app::tests::a11y::Walk;
-        for tab in [
-            SettingsTab::Sources,
-            SettingsTab::Connection,
-            SettingsTab::Display,
-        ] {
-            let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
-            app.onboard = None;
-            app.settings_open = true;
-            app.settings_tab = tab;
-            let mut w = Walk::at_zoom(1.0);
-            let f = w.settle(&mut app, (1400.0, 1000.0));
-            println!("PROBE == {tab:?}");
-            for n in &f.nodes {
-                if let Some(r) = n.rect {
-                    let wd = r[2] - r[0];
-                    if wd > 400.0 {
-                        println!("  PROBE w={wd:7.1} role={:?} name={:?}", n.role, n.name());
-                    }
-                }
-            }
-        }
     }
 }
