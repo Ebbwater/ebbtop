@@ -14,8 +14,9 @@ name: store-publish
 # Trigger: completion of `windows-build` (tag pushes and manual dispatch). The
 # job runs only for a successful run whose head_branch is a `vX.Y.Z` tag, and
 # only when the owner has opted in with the repository variable
-# STORE_PUBLISH_ENABLED=true. Anything else is skipped, and a skipped job in
-# this workflow has no effect on windows-build.
+# STORE_PUBLISH_ENABLED=true. A manual dispatch or non-tag run is skipped with a
+# notice; a fork, a failed run or a moved tag is refused. Neither outcome has
+# any effect on windows-build.
 #
 # The MSIX is consumed from the windows-build run that produced it (run-id +
 # github-token), and store_publish.py re-verifies its digest, BUILD version and
