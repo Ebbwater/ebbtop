@@ -600,5 +600,7 @@ in-app purchases, no subscriptions, no ads.
       is the same reader the job runs; `OPTIONAL="TRUE"` failures are findings,
       not blockers).
 - [ ] Screenshots re-rendered at 1366x768 from the same commit.
-- [ ] Package uploaded **unsigned**: the Store re-signs it.
+- [ ] Unsigned MSIX uploaded automatically by the `store-publish` job; the
+      Store re-signs it. `deploy/windows/msix/verify-msix.py` and `wack-gate`
+      must pass, and the final submission status must be PUBLISHED.
 - [ ] Listing text above pasted; age rating questionnaire answered as above.
