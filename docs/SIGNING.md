@@ -224,15 +224,14 @@ submission, whose MSIX is built by its own tag run:
   18,565,497 bytes, 88 parts, 86 block-map files, version `0.4.0.0`,
   languages `en-US,zh-CN,zh-TW`, unsigned. The release asset's own `.sha256`
   and `SHA256SUMS` carry the same digest, `verify-msix.py --expect-version
-  `0.4.0.0` accepts the downloaded bytes, and the release API reports it as
+  0.4.0.0` accepts the downloaded bytes, and the release API reports it as
   `assets[].digest`. That digest identifies the `v0.4.0` package; it is not the
   file for the 0.4.1 submission (see below).
 
 ### Certification result for 0.4.1
 
 Not yet recorded: the `wack-gate` result for the `v0.4.1` tag run is written
-here after that tag is cut, with the package name, sha256, size and version read
-back from the run's artifacts.
+here after that tag is cut.
 
 ## Build provenance
 
