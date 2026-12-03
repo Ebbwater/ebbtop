@@ -20,6 +20,13 @@
 //!   `None`: the agent falls back to `podman ps` alone, exactly as it behaved
 //!   before the feature existed. `cargo build -p ebbtop-agent
 //!   --no-default-features` is a gate on every change here.
+//! * The dependency is declared for `cfg(target_os = "linux")` only, and this
+//!   module's live path gates on `all(feature = "podman-db", target_os =
+//!   "linux")`. The agent cross-builds for macOS in `macos-agent.yml`, where
+//!   the build line names `podman-db` in the default set; without the target
+//!   gate that build compiles bundled SQLite (a C compiler invocation with
+//!   Apple SDK flags) for a platform whose storage layout this reader does not
+//!   describe. On macOS the feature is inert and `read` returns `None`.
 //!
 //! # Read-only, by three independent means
 //!
@@ -39,7 +46,7 @@ pub type Row = (String, String, String);
 
 /// Read every container row. `None` when the feature is off, the file is not a
 /// readable podman database, or it has no usable rows.
-#[cfg(feature = "podman-db")]
+#[cfg(all(feature = "podman-db", target_os = "linux"))]
 pub fn read(path: &std::path::Path) -> Option<Vec<Row>> {
     use rusqlite::{Connection, OpenFlags};
 
@@ -74,12 +81,12 @@ pub fn read(path: &std::path::Path) -> Option<Vec<Row>> {
     Some(rows.filter_map(Result::ok).collect())
 }
 
-#[cfg(not(feature = "podman-db"))]
+#[cfg(not(all(feature = "podman-db", target_os = "linux")))]
 pub fn read(_path: &std::path::Path) -> Option<Vec<Row>> {
     None
 }
 
-#[cfg(all(test, feature = "podman-db"))]
+#[cfg(all(test, feature = "podman-db", target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -166,7 +173,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(feature = "podman-db")))]
+#[cfg(all(test, not(all(feature = "podman-db", target_os = "linux"))))]
 mod tests_disabled {
     /// With the feature off the module is inert, and that is the whole contract:
     /// the agent must still build and still run, just without db labels.
