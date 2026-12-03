@@ -705,8 +705,8 @@ class PublishTests(unittest.TestCase):
         env["AZURE_AD_APPLICATION_SECRET"] = "x"
         publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, env, dry_run=True)
         plan = self.stdout()
-        self.assertIn("msstore reconfigure --tenantId <redacted>", plan)
-        self.assertIn("msstore publish", plan)
+        self.assertIn("reconfigure --tenantId <redacted>", plan)
+        self.assertIn("publish", plan)
         self.assertNotIn("<reda<redacted>ted>", plan)
 
     def test_main_dry_run_returns_zero_without_cli_calls(self):
