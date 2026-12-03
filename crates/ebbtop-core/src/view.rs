@@ -10,6 +10,21 @@ pub enum SortKey {
     State,
     Cpu,
     Mem,
+    /// The row's workload boundary, by its compact label (`workload_label`).
+    Workload,
+}
+
+/// Sort field for the workload roll-up table. `MemPct` and `Mem` are the same
+/// key (`mem_bytes`), exactly as `SortKey::Mem` serves both memory columns of
+/// the process table: a percentage of a fixed total orders the rows the same
+/// way the byte count does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadSortKey {
+    /// `workload_label`, case-insensitive.
+    Name,
+    Pids,
+    Cpu,
+    Mem,
 }
 
 /// Whether a process row is root-owned. Phase 2 kill is disabled for these
@@ -65,6 +80,9 @@ pub fn select_rows(rows: &[Process], filter: &str, key: SortKey, desc: bool) -> 
             SortKey::State => x.state.cmp(&y.state),
             SortKey::Cpu => x.cpu_usage.total_cmp(&y.cpu_usage),
             SortKey::Mem => x.mem_bytes.cmp(&y.mem_bytes),
+            SortKey::Workload => workload_label(&workload_key(&x.cgroup))
+                .to_lowercase()
+                .cmp(&workload_label(&workload_key(&y.cgroup)).to_lowercase()),
         };
         let o = if desc { o.reverse() } else { o };
         o.then(x.pid.cmp(&y.pid))
@@ -258,6 +276,27 @@ pub fn group_by_workload(rows: &[Process]) -> Vec<WorkloadGroup> {
             .then_with(|| a.key.cmp(&b.key))
     });
     out
+}
+
+/// Sort a workload roll-up in place by the column the user clicked.
+///
+/// `group_by_workload` already returns the default order (memory descending,
+/// key ascending) and keeps doing so for its callers; this is the GUI's
+/// draw-time re-order on top of that. Ties break on `key` so two groups with
+/// the same CPU or memory keep a stable order between ticks.
+pub fn sort_workloads(groups: &mut [WorkloadGroup], key: WorkloadSortKey, desc: bool) {
+    groups.sort_by(|a, b| {
+        let o = match key {
+            WorkloadSortKey::Name => workload_label(&a.key)
+                .to_lowercase()
+                .cmp(&workload_label(&b.key).to_lowercase()),
+            WorkloadSortKey::Pids => a.pids.cmp(&b.pids),
+            WorkloadSortKey::Cpu => a.cpu_usage.total_cmp(&b.cpu_usage),
+            WorkloadSortKey::Mem => a.mem_bytes.cmp(&b.mem_bytes),
+        };
+        let o = if desc { o.reverse() } else { o };
+        o.then_with(|| a.key.cmp(&b.key))
+    });
 }
 
 #[cfg(test)]
@@ -455,5 +494,172 @@ mod tests {
         assert_eq!(groups[0].cpu_usage, 4.5);
         assert_eq!(groups[1].key, "wn-ci-runner-2.service");
         assert_eq!(groups[2].key, "");
+    }
+
+    /// Four groups with distinct PIDs and CPU%, one memory tie (davy-pg and
+    /// wan-ci) and one CPU tie (davy-pg and the host group, whose label is
+    /// "(host)"), so every direction is unambiguous and the tiebreak is
+    /// exercised on both numeric keys.
+    fn sort_fixture() -> Vec<WorkloadGroup> {
+        vec![
+            WorkloadGroup {
+                key: "davy-pg.service".into(),
+                pids: 3,
+                cpu_usage: 4.5,
+                mem_bytes: 900 << 20,
+            },
+            WorkloadGroup {
+                key: "hindsight.service".into(),
+                pids: 2,
+                cpu_usage: 6.0,
+                mem_bytes: 700 << 20,
+            },
+            WorkloadGroup {
+                key: "wan-ci.service".into(),
+                pids: 5,
+                cpu_usage: 1.0,
+                mem_bytes: 900 << 20,
+            },
+            WorkloadGroup {
+                key: String::new(),
+                pids: 7,
+                cpu_usage: 4.5,
+                mem_bytes: 100 << 20,
+            },
+        ]
+    }
+
+    fn keys_after(key: WorkloadSortKey, desc: bool) -> Vec<String> {
+        let mut g = sort_fixture();
+        sort_workloads(&mut g, key, desc);
+        g.iter().map(|w| w.key.clone()).collect()
+    }
+
+    /// Every key, both directions. Text starts A-Z and numbers start
+    /// high-first in the GUI, but the helper honours `desc` literally.
+    #[test]
+    fn sort_workloads_covers_every_key_in_both_directions() {
+        assert_eq!(
+            keys_after(WorkloadSortKey::Name, false),
+            ["", "davy-pg.service", "hindsight.service", "wan-ci.service"]
+        );
+        assert_eq!(
+            keys_after(WorkloadSortKey::Name, true),
+            ["wan-ci.service", "hindsight.service", "davy-pg.service", ""]
+        );
+        assert_eq!(
+            keys_after(WorkloadSortKey::Pids, false),
+            ["hindsight.service", "davy-pg.service", "wan-ci.service", ""]
+        );
+        assert_eq!(
+            keys_after(WorkloadSortKey::Pids, true),
+            ["", "wan-ci.service", "davy-pg.service", "hindsight.service"]
+        );
+        // Equal CPU: the tiebreak is the key, ascending in both directions,
+        // so a reversed sort does not shuffle equal rows between ticks.
+        assert_eq!(
+            keys_after(WorkloadSortKey::Cpu, true),
+            ["hindsight.service", "", "davy-pg.service", "wan-ci.service"]
+        );
+        assert_eq!(
+            keys_after(WorkloadSortKey::Cpu, false),
+            ["wan-ci.service", "", "davy-pg.service", "hindsight.service"]
+        );
+        // Equal memory, same rule.
+        assert_eq!(
+            keys_after(WorkloadSortKey::Mem, true),
+            ["davy-pg.service", "wan-ci.service", "hindsight.service", ""]
+        );
+        assert_eq!(
+            keys_after(WorkloadSortKey::Mem, false),
+            ["", "hindsight.service", "davy-pg.service", "wan-ci.service"]
+        );
+    }
+
+    /// Name ordering is case-insensitive, like the process table's Name
+    /// column: a unit written "Davy-pg.service" sorts with "davy-pg".
+    #[test]
+    fn sort_workloads_name_ignores_case() {
+        let mut g = vec![
+            WorkloadGroup {
+                key: "zulu.service".into(),
+                pids: 1,
+                cpu_usage: 0.0,
+                mem_bytes: 0,
+            },
+            WorkloadGroup {
+                key: "".into(),
+                pids: 1,
+                cpu_usage: 0.0,
+                mem_bytes: 0,
+            },
+            WorkloadGroup {
+                key: "Alpha.service".into(),
+                pids: 1,
+                cpu_usage: 0.0,
+                mem_bytes: 0,
+            },
+        ];
+        sort_workloads(&mut g, WorkloadSortKey::Name, false);
+        let labels: Vec<String> = g.iter().map(|w| workload_label(&w.key)).collect();
+        assert_eq!(labels, ["(host)", "Alpha", "zulu"]);
+    }
+
+    /// The default order (`Mem`, descending) is byte-identical to what
+    /// `group_by_workload` returns, so a fresh launch looks exactly like the
+    /// memory-ordered pane today.
+    #[test]
+    fn default_workload_sort_matches_group_by_workload() {
+        let payload = format!(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-{ID}"
+        );
+        let conmon =
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/runtime";
+        let rows = vec![
+            pg(&payload, 900 << 20, 4.0),
+            pg(conmon, 3 << 20, 0.5),
+            pg("/init.scope", 1 << 20, 0.0),
+            pg("/user.slice/app.slice/b-2.service", 900 << 20, 1.0),
+            pg("/user.slice/app.slice/a-1.service", 900 << 20, 2.0),
+        ];
+        let expected = group_by_workload(&rows);
+        let mut sorted = expected.clone();
+        sort_workloads(&mut sorted, WorkloadSortKey::Mem, true);
+        assert_eq!(sorted, expected);
+        // The memory tie on two groups broke on key, and the summed davy-pg
+        // group outranks both of them.
+        assert_eq!(
+            expected.iter().map(|w| w.key.as_str()).collect::<Vec<_>>(),
+            [
+                "davy-pg.service",
+                "a-1.service",
+                "b-2.service",
+                "init.scope"
+            ]
+        );
+    }
+
+    /// `SortKey::Workload` orders the process table by the same label the
+    /// cell draws, A-Z by default, with today's pid tiebreak.
+    #[test]
+    fn select_rows_sorts_by_workload_label_then_pid() {
+        let base = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let mut rows = vec![
+            p(9, "a", "kyler", 0.0, 0),
+            p(4, "b", "kyler", 0.0, 0),
+            p(7, "c", "kyler", 0.0, 0),
+            p(2, "d", "kyler", 0.0, 0),
+        ];
+        rows[1].cgroup = format!("{base}/zulu.service");
+        rows[2].cgroup = format!("{base}/alpha.service");
+        // Rows 0 and 3 are the host group (empty key): same label, so pid
+        // decides between them.
+        let pids = |desc| -> Vec<u32> {
+            select_rows(&rows, "", SortKey::Workload, desc)
+                .iter()
+                .map(|&i| rows[i].pid)
+                .collect()
+        };
+        assert_eq!(pids(false), vec![2, 9, 7, 4]);
     }
 }

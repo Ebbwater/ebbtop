@@ -665,15 +665,16 @@ fn a11y_keyboard_selects_a_row_and_reaches_kill() {
 
     // Tab into the dialog, choose TERM, and confirm. Finding A-3: egui does
     // not move focus into the window, and the dialog's widgets come last in
-    // the frame, so the confirm sits behind every visible table row — 79
+    // the frame, so the confirm sits behind every visible table row — 85
     // presses from Kill (the header's Pin button adds one named stop when a
-    // row is selected). The fixing slice focuses the dialog on open and this
-    // number drops to 1.
+    // row is selected, and the six sortable headers — five in the workloads
+    // pane plus the process table's Workload column — add six more). The
+    // fixing slice focuses the dialog on open and this number drops to 1.
     let (stop, _) = w
         .focus_matching(&mut app, SCREEN, 200, |n| n.name() == Some("Send TERM"))
         .expect("Send TERM must be reachable with Tab");
     assert_eq!(
-        stop, 78,
+        stop, 84,
         "the confirm dialog moved in the tab order: it used to be press 79"
     );
     w.frame(&mut app, SCREEN, vec![key(egui::Key::Space)]);
@@ -688,11 +689,87 @@ fn a11y_keyboard_selects_a_row_and_reaches_kill() {
     );
 }
 
+/// Issue #42: the Workloads sort headers are controls, not decoration. Each is
+/// a named, click-sensing node in the AccessKit tree, so a screen reader
+/// announces it and UIA can invoke it; Tab reaches them as well, which is the
+/// keyboard path beside the pointer one proved by
+/// `workload_headers_sort_the_pane_and_leave_the_filter_alone`.
+#[test]
+fn a11y_workload_sort_headers_are_named_and_tab_reachable() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    let f = w.settle(&mut app, SCREEN);
+    // The fixture sorts memory-first, so those two headers carry the glyph.
+    // The text of a Label is also emitted as a child TextRun node, so pick the
+    // control (the node that reports the Click action), not the run.
+    for name in ["Workload", "PIDs", "CPU%", "MEM%▼", "MEM▼"] {
+        let node = f
+            .nodes
+            .iter()
+            .find(|n| n.name() == Some(name) && n.click)
+            .unwrap_or_else(|| panic!("no clickable {name:?} header: {:?}", f.tree_text()));
+        assert_eq!(
+            node.role,
+            egui::Role::Label,
+            "the {name:?} header must be a Label control"
+        );
+    }
+
+    let mut stops: Vec<String> = vec![];
+    for _ in 0..80 {
+        let g = w.tab(&mut app, SCREEN);
+        if let Some(name) = g.focus().and_then(NodeInfo::name) {
+            stops.push(name.to_string());
+        }
+    }
+    for want in ["Workload", "PIDs", "CPU%", "MEM%▼", "MEM▼"] {
+        assert!(
+            stops.iter().any(|s| s == want),
+            "Tab never landed on the {want:?} header: {stops:?}"
+        );
+    }
+}
+
+/// Issue #42 (keyboard half): Space on a focused Workloads sort header sorts
+/// the pane, so the pointer path proved in
+/// `workload_headers_sort_the_pane_and_leave_the_filter_alone` is not the only
+/// way in. Before this slice the headers were plain labels with no stop at all.
+#[test]
+fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    w.settle(&mut app, SCREEN);
+    assert_eq!(
+        (app.wl_sort, app.wl_desc),
+        (view::WorkloadSortKey::Mem, true)
+    );
+
+    let (_, f) = w
+        .focus_matching(&mut app, SCREEN, 40, |n| {
+            n.name() == Some("Workload") && n.click
+        })
+        .expect("the Workload header must be Tab-reachable");
+    assert!(f.focus().is_some_and(|n| n.name() == Some("Workload")));
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::Space)]);
+    let after = w.frame(&mut app, SCREEN, vec![]);
+    assert_eq!(
+        (app.wl_sort, app.wl_desc),
+        (view::WorkloadSortKey::Name, false),
+        "Space must sort by the name, A-Z"
+    );
+    assert!(
+        after.tree_text().iter().any(|t| t == "Workload▲"),
+        "the header must show the direction glyph after a keyboard sort"
+    );
+}
+
 /// Invariant (passes): the tab order starts at the status bar, visits every
 /// pane title once, and wraps — no keyboard trap.
 ///
-/// This test also owns the tab census behind finding A-2: of 400 presses, 337
-/// land on anonymous nodes and 332 of those are `egui_extras` table rows. The
+/// This test also owns the tab census behind finding A-2: of 400 presses, 319
+/// land on anonymous nodes and 314 of those are `egui_extras` table rows. The
 /// counts are pinned exactly; a change in the row/tab model must update the
 /// finding, not widen it.
 #[test]
@@ -736,12 +813,16 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     eprintln!(
         "tab census: {unnamed_stops}/400 unnamed stops, {row_stops} of them table rows (wrap at press {wrap_at})"
     );
+    // Was 337 / 332 before the Workloads sort headers: five pane headers plus
+    // the process table's Workload column became named stops (the rows are
+    // unchanged, and six fewer stops land on anonymous nodes because the cycle
+    // wraps 6 presses earlier).
     assert_eq!(
-        unnamed_stops, 337,
+        unnamed_stops, 319,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
     );
     assert_eq!(
-        row_stops, 332,
+        row_stops, 314,
         "the table-row stop census moved; update A-2's numbers instead of widening the finding"
     );
 }

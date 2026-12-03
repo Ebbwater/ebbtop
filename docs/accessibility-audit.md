@@ -75,12 +75,12 @@ cargo test -p ebbtop-gui --locked a11y_table_rows_and_splitter_have_no_role_or_n
 ```
 
 The same node class is what Tab walks through, so the tab order is the table: over
-400 Tab presses, **337 land on unnamed nodes, 332 of them table rows** (84 %).
+400 Tab presses, **319 land on unnamed nodes, 314 of them table rows** (80 %).
 The census is pinned in the retained test, which prints it with `--nocapture`:
 
 ```
 $ cargo test -p ebbtop-gui --locked a11y_tab_order_starts_in_the_status_bar_and_wraps -- --nocapture
-tab census: 337/400 unnamed stops, 332 of them table rows (wrap at press 137)
+tab census: 319/400 unnamed stops, 314 of them table rows (wrap at press 143)
 ```
 
 Documented tab order (dashboard, no selection), 13 named stops before the table:
@@ -88,10 +88,11 @@ Documented tab order (dashboard, no selection), 13 named stops before the table:
 1. `Settings` 2. `Dense` 3. `5m` 4. `60s` 5. pane title `v cpu · <model>`
 6. `v gpu · <model>` 7. `v mem` 8. `v disk` 9. `v net` 10. network-interface
 picker `ComboBox` (shows the fixture NIC) 11. `log scale` check box 12. the
-splitter (anonymous, see A-8) 13. `v workloads`, then the workload rows, the
-filter field, the sort headers and every visible process row. The disk picker
-(`ComboBox`, per-volume) only appears when the host reports more than one
-volume, so the one-disk fixture never renders it.
+splitter (anonymous, see A-8) 13. `v workloads`, then the workload rows, that
+pane's five sort headers, the filter field, the process table's sort headers and
+every visible process row. The disk picker (`ComboBox`, per-volume) only appears
+when the host reports more than one volume, so the one-disk fixture never renders
+it.
 
 With a selection the detail pane appears before the table, so `v proc-detail` is
 stop 13 and `Kill` is stop 14 (`Tab` index 13).
@@ -111,11 +112,11 @@ table row:
 cargo test -p ebbtop-gui --locked a11y_keyboard_selects_a_row_and_reaches_kill
 ```
 
-Measured: `Kill` is Tab stop 14; from there `Send TERM` is **press 78**. The
+Measured: `Kill` is Tab stop 14; from there `Send TERM` is **press 84**. The
 action is reachable without a pointer (proved end to end in that test: arrow
 selection → Tab → Space → Tab → Space), but the focus order is not the one a
 dialog needs (WCAG 2.4.3). Fix: request focus on `Send TERM` (or the dialog's
-first control) when the confirm opens; the test's pinned 78 then becomes 1.
+first control) when the confirm opens; the test's pinned 84 then becomes 1.
 
 ### Resolved — the selected-row palette failed AA where it mattered most (A-4)
 
@@ -269,7 +270,7 @@ reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
 | Text fields are named — the wizard's Name/URL/token, Settings' source and connection fields, the filter, the pairing code, `Top height` | same test (this slice added the labels; before it the ten text fields were named only by hint text that disappears on typing, and the `Top height` slider had no name) |
 | Buttons, check boxes, combo boxes, sliders, windows expose role + name | same test; window titles (`Welcome to EbbTop`, `Settings`, `Kill process`, `Update available`) are in the tree |
 | LIVE / STALE is a word, not just a colour, and the stale frame states the age | `a11y_status_state_is_not_colour_only` |
-| Sort direction is a glyph (`▲`/`▼`) in the header text, so it survives colour blindness | pinned in `a11y_every_screen_exposes_named_controls` (headers are named) |
+| Sort direction is a glyph (`▲`/`▼`) in the header text, so it survives colour blindness | pinned in `a11y_every_screen_exposes_named_controls` (headers are named) and in `a11y_workload_sort_headers_are_named_and_tab_reachable`, which also proves the Workloads pane's five headers and the process table's Workload header are named, clickable and Tab-reachable |
 | Keyboard selects a process row and reaches the Kill action | `a11y_keyboard_selects_a_row_and_reaches_kill` |
 | The pairing wizard runs start to finish from the keyboard, and the Save gate still holds | `a11y_keyboard_operates_the_pairing_wizard` |
 | No keyboard trap: Tab wraps and returns to the status bar | `a11y_tab_order_starts_in_the_status_bar_and_wraps` |
@@ -394,11 +395,13 @@ screen-reader support or complete keyboard parity.
 EbbTop is built to work with the keyboard and with Windows assistive technology.
 
 Keyboard: the dashboard, the process table and the first-run wizard are operable
-without a pointer. Tab reaches the resource panes, the filter and Settings; the
-process table is driven by the arrow keys (Up/Down move the selection through the
-visible, filtered and sorted rows), and with a row selected the Pin control holds
-that row at the top of the table (also bound to the P key, which stays inert
-while a text field has the keyboard). The selected process opens a detail pane
+without a pointer. Tab reaches the resource panes, the filter, the column headers
+of the workload and process tables and Settings; the process table is driven by
+the arrow keys (Up/Down move the selection through the visible, filtered and
+sorted rows), and with a row selected the Pin control holds that row at the top of
+the table (also bound to the P key, which stays inert while a text field has the
+keyboard). A column header sorts its table when clicked, and the same header is a
+Tab stop whose Space key sorts it too. The selected process opens a detail pane
 whose Kill action is reachable with Tab and opened with Space. In the kill
 confirmation, Tab and Space choose the signal and run it. Every step of the
 first-run wizard (host name, address, token, pairing code) can be reached and

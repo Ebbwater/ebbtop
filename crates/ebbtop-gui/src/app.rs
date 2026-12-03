@@ -140,6 +140,21 @@ fn move_selection(
     Some(rows[idx[next]].pid)
 }
 
+/// Default direction for a freshly clicked process-table sort header: numbers
+/// start high-first, text starts A-Z.
+fn default_desc(key: SortKey) -> bool {
+    matches!(key, SortKey::Cpu | SortKey::Mem)
+}
+
+/// Same rule for the Workloads pane: CPU%, MEM%/MEM and the PID count start
+/// high-first; the workload name starts A-Z.
+fn default_desc_workload(key: view::WorkloadSortKey) -> bool {
+    matches!(
+        key,
+        view::WorkloadSortKey::Cpu | view::WorkloadSortKey::Mem | view::WorkloadSortKey::Pids
+    )
+}
+
 /// Move the pinned row to the front of the already filtered and sorted index.
 /// The pin is anchored on start time: a recycled pid with a different start
 /// must not inherit it.
@@ -289,6 +304,11 @@ pub struct App {
     group_scroll_max: f32,
     sort: SortKey,
     desc: bool,
+    /// Workloads pane sort, session only like `sort`/`desc`. Default
+    /// `Mem`/descending, which is the order `group_by_workload` emits, so a
+    /// fresh launch looks exactly like the memory-ordered pane.
+    wl_sort: view::WorkloadSortKey,
+    wl_desc: bool,
     selected: Option<u32>,
     /// Pinned process row, anchored on `(pid, start_time_ms)` so PID reuse
     /// cannot inherit the pin. Session only, not persisted in config.
@@ -524,6 +544,8 @@ impl App {
             group_scroll_max: 0.0,
             sort: SortKey::Cpu,
             desc: true,
+            wl_sort: view::WorkloadSortKey::Mem,
+            wl_desc: true,
             selected: None,
             pinned: None,
             detail_pid: Arc::new(AtomicU32::new(client::NO_DETAIL_PID)),
@@ -2153,6 +2175,12 @@ impl App {
                 let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
                 let narrow = ui.available_width() < 640.0;
                 let mut pick: Option<String> = None;
+                // Header click order for this frame; written back after the
+                // table, like `proc_box`. MEM% and Mem share `Mem`, exactly as
+                // the process table's two memory columns share `SortKey::Mem`.
+                let mut sort = (self.wl_sort, self.wl_desc);
+                let mut groups = st.workloads.clone();
+                view::sort_workloads(&mut groups, sort.0, sort.1);
                 let mut tb = TableBuilder::new(ui)
                     .id_salt("workloads-table")
                     .striped(true)
@@ -2168,30 +2196,63 @@ impl App {
                 }
                 let out = tb
                     .header(row_h + 2.0, |mut h| {
-                        for name in [
-                            l10n::text(loc, Key::ColWorkload),
-                            l10n::text(loc, Key::ColPids),
-                            l10n::text(loc, Key::ColCpuPct),
-                            l10n::text(loc, Key::ColMemPct),
-                        ] {
-                            h.col(|ui| {
-                                ui.label(RichText::new(name).monospace().strong().color(w::TEXT));
-                            });
-                        }
+                        let mut cols: Vec<(&str, view::WorkloadSortKey)> = vec![
+                            (
+                                l10n::text(loc, Key::ColWorkload),
+                                view::WorkloadSortKey::Name,
+                            ),
+                            (l10n::text(loc, Key::ColPids), view::WorkloadSortKey::Pids),
+                            (l10n::text(loc, Key::ColCpuPct), view::WorkloadSortKey::Cpu),
+                            (l10n::text(loc, Key::ColMemPct), view::WorkloadSortKey::Mem),
+                        ];
                         if !narrow {
+                            cols.push((l10n::text(loc, Key::ColMem), view::WorkloadSortKey::Mem));
+                        }
+                        for (name, key) in &cols {
                             h.col(|ui| {
-                                ui.label(
-                                    RichText::new(l10n::text(loc, Key::ColMem))
-                                        .monospace()
-                                        .strong()
-                                        .color(w::TEXT),
-                                );
+                                let on = sort.0 == *key;
+                                let txt = if on {
+                                    format!("{name}{}", if sort.1 { "▼" } else { "▲" })
+                                } else {
+                                    name.to_string()
+                                };
+                                // Text-only sort marker (same clickable-Label
+                                // pattern as panel titles): a text glyph and the
+                                // accent colour, no filled background, which is
+                                // reserved for row selection and view toggles.
+                                //
+                                // The CLICK MUST BE READ FROM THE LABEL, not
+                                // from the cell response: `egui_extras` covers a
+                                // cell with its own rect, the label is laid out
+                                // on top, and the cell response reports
+                                // `contains_pointer` but never `clicked` (so a
+                                // handler on the cell response never fires).
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(txt).monospace().strong().color(if on {
+                                                w::ACCENT
+                                            } else {
+                                                w::TEXT
+                                            }),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    sort = if on {
+                                        (*key, !sort.1)
+                                    } else {
+                                        // Numbers default to high-first, text A-Z.
+                                        (*key, default_desc_workload(*key))
+                                    };
+                                }
                             });
                         }
                     })
                     .body(|body| {
-                        body.rows(row_h, st.workloads.len(), |mut row| {
-                            let g = &st.workloads[row.index()];
+                        body.rows(row_h, groups.len(), |mut row| {
+                            let g = &groups[row.index()];
                             let active = self.workload_filter.as_deref() == Some(g.key.as_str());
                             row.set_selected(active);
                             let mono = |s: String, c: Color32| {
@@ -2232,6 +2293,7 @@ impl App {
                         });
                     });
                 scroll.viewport = out.inner_rect.height();
+                (self.wl_sort, self.wl_desc) = sort;
                 if let Some(key) = pick {
                     self.workload_filter = if self.workload_filter.as_deref() == Some(key.as_str())
                     {
@@ -2439,7 +2501,6 @@ impl App {
                 .column(Column::exact(64.0));
             if !narrow {
                 tb = tb.column(Column::exact(76.0));
-                // Workload: display only (click a workloads row to filter).
                 tb = tb.column(Column::exact(120.0).clip(true));
             }
             let mut cols: Vec<(&str, SortKey)> = vec![
@@ -2456,23 +2517,30 @@ impl App {
             ]);
             if !narrow {
                 cols.push((l10n::text(loc, Key::ColMem), SortKey::Mem));
+                // Same rule as the Workloads pane: the column is a sort header
+                // now, not display only.
+                cols.push((l10n::text(loc, Key::ColWorkload), SortKey::Workload));
             }
             let out = tb
                 .header(row_h + 2.0, |mut h| {
                     for (name, key) in &cols {
-                        let resp = h
-                            .col(|ui| {
-                                let on = sort.0 == *key;
-                                let txt = if on {
-                                    format!("{name}{}", if sort.1 { "▼" } else { "▲" })
-                                } else {
-                                    name.to_string()
-                                };
-                                // Text-only sort marker (same clickable-Label pattern
-                                // as panel titles): the filled Accent background is
-                                // reserved for row selection and view toggles, so the
-                                // three blue fills stop competing.
-                                ui.add(
+                        h.col(|ui| {
+                            let on = sort.0 == *key;
+                            let txt = if on {
+                                format!("{name}{}", if sort.1 { "▼" } else { "▲" })
+                            } else {
+                                name.to_string()
+                            };
+                            // Text-only sort marker (same clickable-Label pattern
+                            // as panel titles): the filled Accent background is
+                            // reserved for row selection and view toggles, so the
+                            // three blue fills stop competing.
+                            //
+                            // Read the click from the LABEL: the table cell's own
+                            // response sits under it and never reports `clicked`,
+                            // so a handler on `h.col(...).1` silently never fires.
+                            let resp = ui
+                                .add(
                                     egui::Label::new(
                                         RichText::new(txt).monospace().strong().color(if on {
                                             w::ACCENT
@@ -2481,30 +2549,16 @@ impl App {
                                         }),
                                     )
                                     .sense(egui::Sense::click()),
-                                );
-                            })
-                            .1;
-                        if resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            let on = sort.0 == *key;
-                            sort = if on {
-                                (*key, !sort.1)
-                            } else {
-                                // Numbers default to high-first, text to A-Z.
-                                (*key, matches!(key, SortKey::Cpu | SortKey::Mem))
-                            };
-                        }
-                    }
-                    if !narrow {
-                        h.col(|ui| {
-                            ui.label(
-                                RichText::new(l10n::text(loc, Key::ColWorkload))
-                                    .monospace()
-                                    .strong()
-                                    .color(w::TEXT),
-                            );
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                sort = if on {
+                                    (*key, !sort.1)
+                                } else {
+                                    // Numbers default to high-first, text to A-Z.
+                                    (*key, default_desc(*key))
+                                };
+                            }
                         });
                     }
                 })
@@ -7653,6 +7707,286 @@ mod tests {
             !t2.iter().any(|x| x.contains("hindsight-api")),
             "unrelated row still listed: {t2:?}"
         );
+    }
+
+    /// Three groups whose memory, PID-count, CPU and label orders all differ,
+    /// so a sort by the wrong field cannot pass by accident.
+    ///
+    /// | key | pids | cpu | mem |
+    /// |---|---|---|---|
+    /// | alpha | 2 | 1.0 | 300 MiB |
+    /// | bravo | 3 | 9.0 | 100 MiB |
+    /// | charlie | 1 | 5.0 | 200 MiB |
+    fn sortable_workloads(app: &App, now: u64) {
+        const ID: &str = "65326a2caf20c491810c381f5b09e81c74c0fef5819e05ddd4205ec0335d25d7";
+        let base = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let mk = |pid: u32, name: &str, cg: String, cpu: f32, mem: u64| Process {
+            pid,
+            name: name.into(),
+            cpu_usage: cpu,
+            mem_bytes: mem,
+            user: "kyler".into(),
+            state: "Sleeping".into(),
+            start_time_ms: 1_700_000_000_000 + pid as u64,
+            cgroup: cg,
+        };
+        let rows = vec![
+            mk(
+                1001,
+                "p-alpha-1",
+                format!("{base}/alpha.service"),
+                1.0,
+                300 << 20,
+            ),
+            mk(
+                1002,
+                "p-alpha-2",
+                format!("{base}/alpha.service/runtime"),
+                0.0,
+                0,
+            ),
+            mk(
+                9001,
+                "p-bravo-1",
+                format!("{base}/bravo.service/libpod-payload-{ID}"),
+                9.0,
+                100 << 20,
+            ),
+            mk(9002, "p-bravo-2", format!("{base}/bravo.service"), 0.0, 0),
+            mk(9003, "p-bravo-3", format!("{base}/bravo.service"), 0.0, 0),
+            mk(
+                7001,
+                "p-charlie-1",
+                format!("{base}/charlie.service"),
+                5.0,
+                200 << 20,
+            ),
+        ];
+        let shared = app.shared();
+        let mut s = shared.lock().unwrap();
+        s.apply(Event::Connected, now);
+        s.apply(
+            Event::Processes {
+                p: Processes {
+                    process_count: rows.len() as u64,
+                    rows,
+                    sampled_at_ms: now,
+                },
+                recv_ms: now,
+            },
+            now,
+        );
+    }
+
+    /// The three workload labels in draw order with their rects. The workloads
+    /// pane is drawn above the process table, so the first three are its rows
+    /// and the rest are the table's Workload cells.
+    fn workload_cells(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text().to_string();
+                    if matches!(txt.as_str(), "alpha" | "bravo" | "charlie") {
+                        out.push((txt, t.visual_bounding_rect()));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out.sort_by(|a, b| {
+            a.1.top()
+                .total_cmp(&b.1.top())
+                .then_with(|| a.1.left().total_cmp(&b.1.left()))
+        });
+        out
+    }
+
+    fn pane_order(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        workload_cells(shapes)
+            .into_iter()
+            .take(3)
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    fn proc_workload_column(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        workload_cells(shapes)
+            .into_iter()
+            .skip(3)
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// Click the header whose text starts with `prefix` (`nth` occurrence, so
+    /// the workloads pane's Workload header and the table's can be aimed at
+    /// separately) and return the frame after the click lands.
+    fn click_header(
+        ctx: &egui::Context,
+        app: &mut App,
+        w: f32,
+        h: f32,
+        prefix: &str,
+        nth: usize,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let shapes = frame(ctx, app, w, h, vec![]);
+        let centre = text_rects(&shapes)
+            .into_iter()
+            .filter(|(s, _)| s.starts_with(prefix))
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no {prefix:?} header: {:?}", texts(&shapes)))
+            .1
+            .center();
+        let btn = |pressed: bool| egui::Event::PointerButton {
+            pos: centre,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(ctx, app, w, h, vec![egui::Event::PointerMoved(centre)]);
+        frame(ctx, app, w, h, vec![btn(true)]);
+        frame(ctx, app, w, h, vec![btn(false)]);
+        // The click lands on the release frame, which still draws the old
+        // order; read the frame after it.
+        frame(ctx, app, w, h, vec![])
+    }
+
+    /// Issue #42: every Workloads header sorts the pane, a second click on the
+    /// active header reverses it, and the glyph/accent follow the active key.
+    /// The order is read from rendered text, and the click must not touch
+    /// `workload_filter` (row clicks still filter; header clicks only sort).
+    #[test]
+    fn workload_headers_sort_the_pane_and_leave_the_filter_alone() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        let now = client::now_ms();
+        app.onboard = None;
+        sortable_workloads(&app, now);
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (1200.0f32, 1000.0f32);
+
+        // Fresh launch: memory descending, exactly the order
+        // `group_by_workload` produces, with the glyph on the active headers.
+        let first = frame(&ctx, &mut app, w, h, vec![]);
+        assert_eq!(pane_order(&first), ["alpha", "charlie", "bravo"]);
+        let t = texts(&first);
+        assert!(t.iter().any(|x| x == "MEM%▼"), "active MEM% header: {t:?}");
+        assert!(t.iter().any(|x| x == "MEM▼"), "active MEM header: {t:?}");
+        assert!(t.iter().any(|x| x == "Workload"), "inactive header: {t:?}");
+
+        // Workload header: text defaults A-Z, second click reverses.
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 0);
+        assert_eq!(pane_order(&after), ["alpha", "bravo", "charlie"]);
+        assert!(texts(&after).iter().any(|x| x == "Workload▲"));
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 0);
+        assert_eq!(pane_order(&after), ["charlie", "bravo", "alpha"]);
+        assert!(texts(&after).iter().any(|x| x == "Workload▼"));
+
+        // PIDs: numbers default high-first.
+        let after = click_header(&ctx, &mut app, w, h, "PIDs", 0);
+        assert_eq!(pane_order(&after), ["bravo", "alpha", "charlie"]);
+        assert!(texts(&after).iter().any(|x| x == "PIDs▼"));
+
+        // CPU%: high-first, then reversed.
+        let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
+        assert_eq!(pane_order(&after), ["bravo", "charlie", "alpha"]);
+        let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
+        assert_eq!(pane_order(&after), ["alpha", "charlie", "bravo"]);
+        assert!(texts(&after).iter().any(|x| x == "CPU%▲"));
+
+        // MEM% and MEM are one key: clicking either sorts on memory, both
+        // headers carry the glyph, and the CPU header goes plain again.
+        let after = click_header(&ctx, &mut app, w, h, "MEM", 0);
+        assert_eq!(pane_order(&after), ["alpha", "charlie", "bravo"]);
+        let t = texts(&after);
+        assert!(t.iter().any(|x| x == "MEM%▼"), "MEM% follows MEM: {t:?}");
+        assert!(t.iter().any(|x| x == "MEM▼"), "MEM header: {t:?}");
+        // The pane's CPU header is the first CPU% text and must be plain.
+        let cpu_header = t
+            .iter()
+            .find(|x| x.starts_with("CPU%"))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(cpu_header, "CPU%", "the workloads CPU header must be plain");
+
+        assert_eq!(
+            app.workload_filter, None,
+            "a header click must not filter the table"
+        );
+        assert_eq!(app.wl_sort, view::WorkloadSortKey::Mem);
+        assert!(app.wl_desc, "memory sorts high-first");
+    }
+
+    /// The process table's Workload column sorts too (issue #42, item 5):
+    /// text A-Z by `workload_label`, reversed on a second click, with the
+    /// table's own sort state.
+    #[test]
+    fn process_workload_column_sorts_by_label() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        let now = client::now_ms();
+        app.onboard = None;
+        sortable_workloads(&app, now);
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (1200.0f32, 1000.0f32);
+        frame(&ctx, &mut app, w, h, vec![]);
+
+        // The workloads pane draws its own Workload header first, so the
+        // table's is the second occurrence of that text.
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 1);
+        assert_eq!(app.sort, SortKey::Workload);
+        assert!(!app.desc, "text defaults A-Z");
+        assert_eq!(
+            proc_workload_column(&after),
+            ["alpha", "alpha", "bravo", "bravo", "bravo", "charlie"],
+            "the table must order by workload label, pid tiebreak inside a group"
+        );
+
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 1);
+        assert!(app.desc, "second click reverses");
+        assert_eq!(
+            proc_workload_column(&after),
+            ["charlie", "bravo", "bravo", "bravo", "alpha", "alpha"]
+        );
+    }
+
+    /// Issue #42, narrow layout: below 640 px the Mem column is hidden, and the
+    /// visible headers still sort. Nothing is pinned to the missing column, so
+    /// the pane keeps working with four columns.
+    #[test]
+    fn workload_sort_works_in_the_narrow_layout() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        let now = client::now_ms();
+        app.onboard = None;
+        sortable_workloads(&app, now);
+        let ctx = egui::Context::default();
+        style(&ctx);
+        // Narrow but tall: width under the 640 px breakpoint, height above the
+        // 240 px bail so the pane is drawn at all.
+        let (w, h) = (520.0f32, 1000.0f32);
+
+        let first = frame(&ctx, &mut app, w, h, vec![]);
+        let t = texts(&first);
+        assert!(
+            !t.iter().any(|x| x == "MEM" || x == "MEM▼" || x == "MEM▲"),
+            "the Mem column must be hidden at 520 px: {t:?}"
+        );
+        assert_eq!(pane_order(&first), ["alpha", "charlie", "bravo"]);
+
+        // The default key is Mem, whose own column is hidden here; MEM% shares
+        // that key, so it carries the glyph and the order still reads as
+        // memory-descending.
+        assert!(
+            t.iter().any(|x| x == "MEM%▼"),
+            "the memory key must still show on MEM%: {t:?}"
+        );
+        let after = click_header(&ctx, &mut app, w, h, "Workload", 0);
+        assert_eq!(pane_order(&after), ["alpha", "bravo", "charlie"]);
+        let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
+        assert_eq!(pane_order(&after), ["bravo", "charlie", "alpha"]);
+        assert_eq!(app.workload_filter, None);
     }
 
     // ---- Linked tables: group scroll, independent inner scrolls, hover ----
