@@ -30,6 +30,21 @@ Non-goals:
 
 - Trigger remains `push` tags matching `v*` and `workflow_dispatch`, as in
   `.github/workflows/windows-build.yml` today. No ordinary push publishes.
+- **Opt-in gate (amended in review).** The `store-publish` job runs only when the
+  repository variable `STORE_PUBLISH_ENABLED` is `true`
+  (`if: vars.STORE_PUBLISH_ENABLED == 'true' && (github.event_name == 'push' ||
+  inputs.tag != '')`). The repository has no `store-publish` environment and no
+  Store credential on the day this lands, and `deploy/release/assemble.sh`
+  refuses a windows-build run whose conclusion is not `success`, so an
+  unconditioned job would put every future release at risk for a publishing path
+  nobody has provisioned. With the variable unset the job is `skipped`, which
+  does not change the run's conclusion, and `environment:` is only resolved for a
+  job that actually starts.
+- **Credential preflight (second guard).** If the variable is set but a required
+  secret is empty, the first step names the missing keys (never a value) in the
+  run summary and exits 0 with `ready=false`; every later step is conditioned on
+  `ready == 'true'`. A half-provisioned environment therefore also ends in
+  success with a notice rather than a red tag run.
 - `workflow_dispatch` gains a `dry_run` boolean input, default `true`. A dry
   run performs all local preflight steps and prints the exact commands that
   would run. It makes no Store API call and uploads nothing.
@@ -169,6 +184,7 @@ Canonical files only:
 | Criterion | Check |
 |---|---|
 | No ordinary push publishes | Workflow trigger contains only `v*` tags and dispatch |
+| Unprovisioned Store leaves releases green | `vars.STORE_PUBLISH_ENABLED` unset: `store-publish` is skipped; with it set and a secret empty the preflight exits 0 and every later step is skipped (tested on a Linux pwsh against the workflow's own step script) |
 | Unsigned MSIX identity and version | `verify-msix.py --expect-version` passes on artifact |
 | Blocking WACK FAIL blocks publish | `store-publish` needs a failed `wack-gate` and is skipped |
 | Concurrent tags serialize | Concurrency group with no cancel-in-progress |
