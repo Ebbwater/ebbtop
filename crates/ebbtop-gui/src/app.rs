@@ -423,18 +423,18 @@ fn draw_failure(ui: &mut Ui, locale: Locale, d: &client::Diagnosis) {
     ui.label(
         RichText::new(l10n::failure_headline(locale, d))
             .strong()
-            .color(w::BAD),
+            .color(w::bad()),
     );
     ui.add(
         egui::Label::new(
             RichText::new(l10n::failure_next_action(locale, d))
                 .small()
-                .color(w::TEXT),
+                .color(w::text()),
         )
         .wrap(),
     );
     let detail = l10n::fmt(locale, Key::DetailPrefix, &[&d.detail]);
-    ui.add(egui::Label::new(RichText::new(detail).small().monospace().color(w::DIM)).wrap());
+    ui.add(egui::Label::new(RichText::new(detail).small().monospace().color(w::dim())).wrap());
 }
 
 /// The workload chip's close affordance, painted instead of typed: `U+2715`
@@ -448,7 +448,7 @@ fn workload_close(ui: &mut Ui, locale: Locale) -> bool {
     // `Role` (egui 0.37's renamed `WidgetType`) keeps this warning-free.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let hovered = resp.hovered() || resp.has_focus();
-    let stroke = egui::Stroke::new(1.6, if hovered { w::TEXT } else { w::ACCENT });
+    let stroke = egui::Stroke::new(1.6, if hovered { w::text() } else { w::accent() });
     let cross = rect.shrink(3.5);
     let p = ui.painter_at(rect);
     p.line_segment([cross.left_top(), cross.right_bottom()], stroke);
@@ -815,7 +815,7 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(w::BAR)
+                    .fill(w::bar())
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ui, |ui| self.status_bar(ui, &st, now));
@@ -829,11 +829,11 @@ impl App {
                 egui::vec2(ui.ctx().content_rect().width(), w::BAR_RULE),
             ),
             0.0,
-            w::BAR_RULE_COLOR,
+            w::bar_rule_color(),
         );
 
         egui::CentralPanel::default_margins()
-            .frame(egui::Frame::new().fill(w::BG).inner_margin(8.0))
+            .frame(egui::Frame::new().fill(w::bg()).inner_margin(8.0))
             .show(ui, |ui| {
                 let slots = self.cfg.window_s as usize;
                 let wide = ui.available_width() >= 1100.0;
@@ -867,7 +867,7 @@ impl App {
                         egui::Sense::drag(),
                     );
                     let hover_like = resp.hovered() || resp.dragged();
-                    let line_col = if hover_like { w::ACCENT } else { w::LINE };
+                    let line_col = if hover_like { w::accent() } else { w::line() };
                     let cy = rect.center().y;
                     ui.painter_at(rect).line_segment(
                         [
@@ -1149,11 +1149,11 @@ impl App {
         // A small WARN-coloured "!" makes the bar chip an indicator, not just
         // a version readout. The command itself is in Settings > Connection.
         let (agent_label, chip_color) = match (&agent_parsed, agent_outdated) {
-            (Some(label), true) => (format!("{label} !"), w::WARN),
-            (Some(label), false) => (label.clone(), w::DIM),
+            (Some(label), true) => (format!("{label} !"), w::warn()),
+            (Some(label), false) => (label.clone(), w::dim()),
             (None, _) => (
                 l10n::text(loc, Key::AgentVersionUnknown).to_string(),
-                w::DIM,
+                w::dim(),
             ),
         };
         ui.horizontal(|ui| {
@@ -1174,7 +1174,7 @@ impl App {
                 0.0,
                 egui::text::TextFormat {
                     font_id: w::title_font(ui.style()),
-                    color: w::ACCENT,
+                    color: w::accent(),
                     extra_letter_spacing: w::TITLE_TRACKING,
                     ..Default::default()
                 },
@@ -1184,18 +1184,18 @@ impl App {
             // pixel, so the brand reads as the bar's mark rather than as the
             // first chip of the status line.
             let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
-            ui.painter().rect_filled(sep, 0.0, w::LINE);
+            ui.painter().rect_filled(sep, 0.0, w::line());
             ui.add_space(1.0);
             let age = st.since_new_sample_ms(now);
             let (label, color) = match (&st.conn, age) {
                 (Conn::Connected, Some(a)) if a < STALE_MS => {
-                    (l10n::text(loc, Key::ConnLive), w::OK)
+                    (l10n::text(loc, Key::ConnLive), w::ok())
                 }
-                (Conn::Connected, Some(_)) => (l10n::text(loc, Key::ConnStale), w::WARN),
+                (Conn::Connected, Some(_)) => (l10n::text(loc, Key::ConnStale), w::warn()),
                 (Conn::Connected, None) | (Conn::Connecting { .. }, _) => {
-                    (l10n::text(loc, Key::ConnConnecting), w::WARN)
+                    (l10n::text(loc, Key::ConnConnecting), w::warn())
                 }
-                (Conn::Down { .. }, _) => (l10n::text(loc, Key::ConnDown), w::BAD),
+                (Conn::Down { .. }, _) => (l10n::text(loc, Key::ConnDown), w::bad()),
             };
             // Dot + text (phase 1): no background fill, so no contrast hack.
             // Dot is painted as a circle — no glyph dependency.
@@ -1219,7 +1219,7 @@ impl App {
                 .map(|h| h.to_string())
                 .unwrap_or_else(|| l10n::text(loc, Key::NoSource).to_string());
             let host = host.as_str();
-            ui.label(RichText::new(host).monospace().strong().color(w::TEXT));
+            ui.label(RichText::new(host).monospace().strong().color(w::text()));
             // Source entry: the configured host's agent build, from the live
             // wire state, never from a discovery scan. When it is behind this
             // client the hover text names the exact upgrade command, so the
@@ -1245,7 +1245,7 @@ impl App {
                 }
             }
             if let Some(a) = age {
-                let c = if a < STALE_MS { w::DIM } else { w::WARN };
+                let c = if a < STALE_MS { w::dim() } else { w::warn() };
                 // Diagnostics live here, not in the bar: sample time, tick
                 // p95 and reconnects join the summary line in the tooltip. The
                 // summary line itself is the canonical English support text.
@@ -1292,14 +1292,14 @@ impl App {
                             &[reason, &view::age(retry_in.as_millis() as i64)],
                         ))
                         .monospace()
-                        .color(w::BAD),
+                        .color(w::bad()),
                     );
                 }
                 Conn::Connecting { attempt } if *attempt > 1 => {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::AttemptN, &[&attempt.to_string()]))
                             .monospace()
-                            .color(w::WARN),
+                            .color(w::warn()),
                     );
                 }
                 _ => {}
@@ -1322,7 +1322,7 @@ impl App {
                             Key::KillOk,
                             &[&r.pid.to_string(), &r.signal.to_string()],
                         ),
-                        w::OK,
+                        w::ok(),
                     )
                 } else {
                     let why = r
@@ -1331,12 +1331,12 @@ impl App {
                         .unwrap_or_else(|| l10n::text(loc, Key::KillErrorFallback).to_string());
                     (
                         l10n::fmt(loc, Key::KillRefused, &[&r.pid.to_string(), &why]),
-                        w::BAD,
+                        w::bad(),
                     )
                 };
                 ui.label(RichText::new(txt).monospace().color(col));
             } else if !narrow && let Some(note) = &self.kill_note {
-                ui.label(RichText::new(note).monospace().color(w::DIM));
+                ui.label(RichText::new(note).monospace().color(w::dim()));
             }
             // Release check outcome: an available release gets a prompt
             // button; a failed check is a quiet note (spec: retry next
@@ -1348,7 +1348,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::UpdateReadyBar, &[&version]))
                             .monospace()
-                            .color(w::WARN),
+                            .color(w::warn()),
                     );
                     if ui.button(l10n::text(loc, Key::BtnUpdate)).clicked() {
                         self.update_open = true;
@@ -1359,7 +1359,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::text(loc, Key::UpdateCheckFailed))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     );
                 }
                 _ => {}
@@ -1430,7 +1430,7 @@ impl App {
             &mut open,
             |ui| {
                 let Some(m) = &st.metrics else {
-                    ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                    ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
                     return;
                 };
                 ui.horizontal(|ui| {
@@ -1447,10 +1447,14 @@ impl App {
                             &[&m.cpu_per_core.len().to_string()],
                         ))
                         .monospace()
-                        .color(w::DIM),
+                        .color(w::dim()),
                     );
                     if let Some(t) = m.cpu_temp_c {
-                        ui.label(RichText::new(format!("{t:.0}°C")).monospace().color(w::DIM));
+                        ui.label(
+                            RichText::new(format!("{t:.0}°C"))
+                                .monospace()
+                                .color(w::dim()),
+                        );
                     }
                     if let Some([a, b, c]) = m.load_avg {
                         ui.label(
@@ -1460,21 +1464,21 @@ impl App {
                                 &[&format!("{a:.2}"), &format!("{b:.2}"), &format!("{c:.2}")],
                             ))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                         );
                     }
                     if let Some(u) = m.uptime_s {
                         ui.label(
                             RichText::new(l10n::fmt(loc, Key::Uptime, &[&view::uptime(u)]))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                 });
                 let pts: Vec<Point> = st.cpu.iter().copied().collect();
                 let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                 let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-                w::graph_with_gaps(ui, &vals, slots, 100.0, graph_h, Some(w::CPU), &bands);
+                w::graph_with_gaps(ui, &vals, slots, 100.0, graph_h, Some(w::cpu()), &bands);
                 ui.add_space(4.0);
                 let cols = ((ui.available_width() / 150.0).floor() as usize).clamp(1, 8);
                 for (row_i, chunk) in m.cpu_per_core.chunks(cols).enumerate() {
@@ -1486,7 +1490,7 @@ impl App {
                                 &format!("C{i}"),
                                 v / 100.0,
                                 &format!("{v:3.0}%"),
-                                Some(w::CPU),
+                                Some(w::cpu()),
                             );
                         }
                     });
@@ -1527,7 +1531,7 @@ impl App {
                             RichText::new(format!("G{i} {short}"))
                                 .monospace()
                                 .strong()
-                                .color(w::TEXT),
+                                .color(w::text()),
                         )
                         .on_hover_text(&g.name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1545,7 +1549,7 @@ impl App {
                         l10n::text(loc, Key::MeterLoadGpu),
                         g.utilization_gpu_pct as f32 / 100.0,
                         &format!("{}%", g.utilization_gpu_pct),
-                        Some(w::GPU),
+                        Some(w::gpu()),
                     );
                     let vram = if g.mem_total_bytes == 0 {
                         0.0
@@ -1561,13 +1565,13 @@ impl App {
                             view::bytes(g.mem_used_bytes),
                             view::bytes(g.mem_total_bytes)
                         ),
-                        Some(w::GPU),
+                        Some(w::gpu()),
                     );
                     if let Some(ring) = st.gpu_pct.get(&g.name) {
                         let pts: Vec<Point> = ring.iter().copied().collect();
                         let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                         let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-                        w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::GPU), &bands);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::gpu()), &bands);
                     }
                     // VRAM history (ring added in history.rs, same clock).
                     // No label line: 24+18 keeps the box compact for half-screen.
@@ -1575,7 +1579,7 @@ impl App {
                         let pts: Vec<Point> = ring.iter().copied().collect();
                         let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                         let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-                        w::graph_with_gaps(ui, &vals, slots, 100.0, 18.0, Some(w::GPU), &bands);
+                        w::graph_with_gaps(ui, &vals, slots, 100.0, 18.0, Some(w::gpu()), &bands);
                     }
                     if i + 1 < gpus.len() {
                         ui.add_space(4.0);
@@ -1601,7 +1605,7 @@ impl App {
                 l10n::text(loc, Key::MeterUsed),
                 f(m.mem_used, m.mem_total),
                 &format!("{} / {}", view::bytes(m.mem_used), view::bytes(m.mem_total)),
-                Some(w::MEM),
+                Some(w::mem()),
             );
             w::meter(
                 ui,
@@ -1612,12 +1616,12 @@ impl App {
                     view::bytes(m.swap_used),
                     view::bytes(m.swap_total)
                 ),
-                Some(w::MEM),
+                Some(w::mem()),
             );
             let pts: Vec<Point> = st.mem_pct.iter().copied().collect();
             let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
             let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-            w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::MEM), &bands);
+            w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::mem()), &bands);
             // Swap history was already tracked in State, just not drawn.
             // Only drawn when swap exists, to save vertical room.
             if m.swap_total > 0 {
@@ -1625,7 +1629,7 @@ impl App {
                 let svals: Vec<f64> = spts.iter().map(|p| p.1).collect();
                 let sbands = gap_bands(&point_times(&spts), &gaps_of(st), slots);
                 // Amber (DISK) reads as swap/disk-backed, distinct from RAM green.
-                w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::DISK), &sbands);
+                w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::disk()), &sbands);
             }
         });
         let collapsed = !open;
@@ -1668,14 +1672,14 @@ impl App {
                 let _ = store::save_config(&self.cfg);
             }
             let Some(ring) = st.net.get(&pick) else {
-                ui.label(RichText::new(l10n::text(loc, Key::MeterMeasuring)).color(w::DIM));
+                ui.label(RichText::new(l10n::text(loc, Key::MeterMeasuring)).color(w::dim()));
                 return;
             };
             let take = slots.min(ring.len());
             let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
             let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
             let bands = gap_bands(&times, &gaps_of(st), slots);
-            for (arrow, color, sel) in [("rx", w::RX, true), ("tx", w::TX, false)] {
+            for (arrow, color, sel) in [("rx", w::rx(), true), ("tx", w::tx(), false)] {
                 let linear: Vec<f64> = recent
                     .iter()
                     .map(|r| if sel { r.rx_bps } else { r.tx_bps })
@@ -1699,7 +1703,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::Peak, &[&view::rate_bits(peak_lin)]))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     );
                 });
                 w::graph_with_gaps(ui, &vals, slots, peak, 30.0, Some(color), &bands);
@@ -1728,7 +1732,7 @@ impl App {
                     .then(a.name.cmp(&b.name))
             });
             if disks.is_empty() {
-                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
             }
             for d in disks.iter().take(4) {
                 let used = d.total.saturating_sub(d.available);
@@ -1738,7 +1742,7 @@ impl App {
                     &name,
                     used as f32 / d.total as f32,
                     &format!("{} / {}", view::bytes(used), view::bytes(d.total)),
-                    Some(w::DISK),
+                    Some(w::disk()),
                 );
             }
             if disks.len() > 4 {
@@ -1749,7 +1753,7 @@ impl App {
                         &[&(disks.len() - 4).to_string()],
                     ))
                     .monospace()
-                    .color(w::DIM),
+                    .color(w::dim()),
                 );
             }
             // r/w history graphs for the picked disk (pin or busiest),
@@ -1777,7 +1781,7 @@ impl App {
                     let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
                     let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
                     let bands = gap_bands(&times, &gaps_of(st), slots);
-                    for (arrow, color, sel) in [("r", w::RX, true), ("w", w::TX, false)] {
+                    for (arrow, color, sel) in [("r", w::rx(), true), ("w", w::tx(), false)] {
                         let linear: Vec<f64> = recent
                             .iter()
                             .map(|r| if sel { r.rx_bps } else { r.tx_bps })
@@ -1830,7 +1834,7 @@ impl App {
                                     &[&view::bytes(peak_lin as u64)],
                                 ))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                             );
                         });
                         w::graph_with_gaps(ui, &vals, slots, peak, 18.0, Some(color), &bands);
@@ -1904,7 +1908,7 @@ impl App {
                         RichText::new(format!("{pid} {name} {user} {state_str}"))
                             .monospace()
                             .strong()
-                            .color(w::TEXT),
+                            .color(w::text()),
                     );
                     if let Some(d) = detail.as_ref() {
                         let p = &d.process;
@@ -1972,7 +1976,7 @@ impl App {
                                 } else {
                                     cmd
                                 };
-                                ui.label(RichText::new(cmd).monospace().color(w::DIM));
+                                ui.label(RichText::new(cmd).monospace().color(w::dim()));
                                 if ui
                                     .button(l10n::text(loc, Key::BtnCopy))
                                     .on_hover_text(l10n::text(loc, Key::HoverCopyCommand))
@@ -2002,7 +2006,7 @@ impl App {
                                 p.cpu_time_user.saturating_add(p.cpu_time_system),
                             )],
                         ));
-                        ui.label(RichText::new(facts.join(" · ")).monospace().color(w::DIM));
+                        ui.label(RichText::new(facts.join(" · ")).monospace().color(w::dim()));
                         // Facts row 2: memory + I/O. r/w stay adjacent (exe test).
                         let mut mem = vec![l10n::fmt(
                             loc,
@@ -2026,7 +2030,7 @@ impl App {
                             }
                             (None, None) => {}
                         }
-                        ui.label(RichText::new(mem.join(" · ")).monospace().color(w::DIM));
+                        ui.label(RichText::new(mem.join(" · ")).monospace().color(w::dim()));
                         // Facts row 3: origin.
                         let mut origin = vec![l10n::fmt(
                             loc,
@@ -2036,9 +2040,13 @@ impl App {
                         if let Some(cwd) = p.working_directory.as_ref().filter(|c| !c.is_empty()) {
                             origin.push(l10n::fmt(loc, Key::FactsCwd, &[cwd]));
                         }
-                        ui.label(RichText::new(origin.join(" · ")).monospace().color(w::DIM));
+                        ui.label(
+                            RichText::new(origin.join(" · "))
+                                .monospace()
+                                .color(w::dim()),
+                        );
                         if let Some(exe) = p.executable_path.as_ref().filter(|e| !e.is_empty()) {
-                            ui.label(RichText::new(exe).monospace().color(w::DIM));
+                            ui.label(RichText::new(exe).monospace().color(w::dim()));
                         }
                         // Children on one row; click jumps the selection there.
                         if !p.child_processes.is_empty() {
@@ -2046,7 +2054,7 @@ impl App {
                                 ui.label(
                                     RichText::new(l10n::text(loc, Key::ChildrenHeader))
                                         .monospace()
-                                        .color(w::DIM),
+                                        .color(w::dim()),
                                 );
                                 for c in p.child_processes.iter().take(4) {
                                     if ui
@@ -2064,7 +2072,7 @@ impl App {
                                             &[&(p.child_processes.len() - 4).to_string()],
                                         ))
                                         .monospace()
-                                        .color(w::DIM),
+                                        .color(w::dim()),
                                     );
                                 }
                             });
@@ -2080,7 +2088,7 @@ impl App {
                             ui.label(
                                 RichText::new(l10n::text(loc, Key::ThreadHeader))
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             );
                             for t in th.iter().take(5) {
                                 let cpu = view::cpu_time(
@@ -2096,7 +2104,7 @@ impl App {
                                         view::state_letter(&t.status)
                                     )
                                 };
-                                ui.label(RichText::new(row).monospace().color(w::DIM));
+                                ui.label(RichText::new(row).monospace().color(w::dim()));
                             }
                             if th.len() > 5 {
                                 ui.label(
@@ -2106,7 +2114,7 @@ impl App {
                                         &[&(th.len() - 5).to_string()],
                                     ))
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                                 );
                             }
                         }
@@ -2118,7 +2126,7 @@ impl App {
                             ui.label(
                                 RichText::new(l10n::text(loc, Key::NoDetail))
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             );
                         } else {
                             let mem_pts: Vec<Point> = st.proc_detail_mem.iter().copied().collect();
@@ -2132,7 +2140,7 @@ impl App {
                                     slots,
                                     100.0,
                                     40.0,
-                                    Some(w::CPU),
+                                    Some(w::cpu()),
                                     &cpu_bands,
                                 );
                                 w::graph_with_gaps(
@@ -2141,7 +2149,7 @@ impl App {
                                     slots,
                                     mem_peak,
                                     40.0,
-                                    Some(w::MEM),
+                                    Some(w::mem()),
                                     &mem_bands,
                                 );
                             });
@@ -2151,17 +2159,19 @@ impl App {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::DetailReadOnly))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                     None if st.proc_detail.is_none() => {
-                        ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                        ui.label(
+                            RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()),
+                        );
                     }
                     None => {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::NoDetail))
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                 }
@@ -2255,9 +2265,9 @@ impl App {
                                     .add(
                                         egui::Label::new(
                                             RichText::new(txt).monospace().strong().color(if on {
-                                                w::ACCENT
+                                                w::accent()
                                             } else {
-                                                w::TEXT
+                                                w::text()
                                             }),
                                         )
                                         .sense(egui::Sense::click()),
@@ -2281,7 +2291,7 @@ impl App {
                             row.set_selected(active);
                             let mono = |s: String, c: Color32| {
                                 RichText::new(s).monospace().color(if active {
-                                    w::SELECTION_TEXT
+                                    w::selection_text()
                                 } else {
                                     c
                                 })
@@ -2290,11 +2300,11 @@ impl App {
                             row.col(|ui| {
                                 ui.label(mono(
                                     view::workload_label(&g.key),
-                                    if active { w::ACCENT } else { w::TEXT },
+                                    if active { w::accent() } else { w::text() },
                                 ));
                             });
                             row.col(|ui| {
-                                ui.label(mono(g.pids.to_string(), w::DIM));
+                                ui.label(mono(g.pids.to_string(), w::dim()));
                             });
                             row.col(|ui| {
                                 w::cpu_bar_cell(
@@ -2308,7 +2318,7 @@ impl App {
                             });
                             if !narrow {
                                 row.col(|ui| {
-                                    ui.label(mono(view::bytes(g.mem_bytes), w::DIM));
+                                    ui.label(mono(view::bytes(g.mem_bytes), w::dim()));
                                 });
                             }
                             if row.response().clicked() {
@@ -2341,7 +2351,7 @@ impl App {
         let mut scroll = LinkedTable::NONE;
         w::panel(ui, l10n::text(loc, Key::PanelTitleProc), &mut open, |ui| {
             let Some(p) = &st.procs else {
-                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::DIM));
+                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
                 return;
             };
             let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
@@ -2379,14 +2389,14 @@ impl App {
                         &[&idx.len().to_string(), &p.rows.len().to_string()],
                     ))
                     .monospace()
-                    .color(w::DIM),
+                    .color(w::dim()),
                 );
                 if let Some(wk) = &self.workload_filter {
                     let label = view::workload_label(wk);
                     let chip = l10n::fmt(loc, Key::WorkloadChip, &[&label]);
                     let resp = ui
                         .add(
-                            egui::Label::new(RichText::new(chip).monospace().color(w::ACCENT))
+                            egui::Label::new(RichText::new(chip).monospace().color(w::accent()))
                                 .sense(egui::Sense::click()),
                         )
                         .on_hover_text(l10n::text(loc, Key::HoverClearWorkload))
@@ -2449,9 +2459,9 @@ impl App {
                     let resp = ui
                         .add(
                             egui::Label::new(RichText::new(chip).monospace().color(if gone {
-                                w::WARN
+                                w::warn()
                             } else {
-                                w::ACCENT
+                                w::accent()
                             }))
                             .sense(egui::Sense::click()),
                         )
@@ -2465,7 +2475,7 @@ impl App {
                     ui.label(
                         RichText::new(l10n::fmt(loc, Key::AtTime, &[&local_time(p.sampled_at_ms)]))
                             .monospace()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     );
                 }
             });
@@ -2567,9 +2577,9 @@ impl App {
                                 .add(
                                     egui::Label::new(
                                         RichText::new(txt).monospace().strong().color(if on {
-                                            w::ACCENT
+                                            w::accent()
                                         } else {
-                                            w::TEXT
+                                            w::text()
                                         }),
                                     )
                                     .sense(egui::Sense::click()),
@@ -2594,7 +2604,7 @@ impl App {
                         row.set_selected(sel);
                         let mono = |s: String, c: Color32| {
                             RichText::new(s).monospace().color(if sel {
-                                w::SELECTION_TEXT
+                                w::selection_text()
                             } else {
                                 c
                             })
@@ -2606,22 +2616,26 @@ impl App {
                             });
                             ui.label(mono(
                                 r.pid.to_string(),
-                                if pinned_here { w::ACCENT } else { w::DIM },
+                                if pinned_here { w::accent() } else { w::dim() },
                             ));
                         });
                         row.col(|ui| {
-                            ui.label(mono(r.name.clone(), w::TEXT));
+                            ui.label(mono(r.name.clone(), w::text()));
                         });
                         if !narrow {
                             row.col(|ui| {
                                 ui.label(mono(
                                     r.user.clone(),
-                                    if r.user == "root" { w::WARN } else { w::DIM },
+                                    if r.user == "root" {
+                                        w::warn()
+                                    } else {
+                                        w::dim()
+                                    },
                                 ));
                             });
                         }
                         row.col(|ui| {
-                            ui.label(mono(view::state_letter(&r.state).into(), w::DIM));
+                            ui.label(mono(view::state_letter(&r.state).into(), w::dim()));
                         });
                         row.col(|ui| {
                             w::cpu_bar_cell(
@@ -2635,10 +2649,13 @@ impl App {
                         });
                         if !narrow {
                             row.col(|ui| {
-                                ui.label(mono(view::bytes(r.mem_bytes), w::DIM));
+                                ui.label(mono(view::bytes(r.mem_bytes), w::dim()));
                             });
                             row.col(|ui| {
-                                ui.label(mono(view::workload_label(row_wk.unwrap_or("")), w::DIM));
+                                ui.label(mono(
+                                    view::workload_label(row_wk.unwrap_or("")),
+                                    w::dim(),
+                                ));
                             });
                         }
                         if row.response().clicked() {
@@ -3228,22 +3245,22 @@ impl App {
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbManualHeader))
                         .strong()
-                        .color(w::TEXT),
+                        .color(w::text()),
                 );
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbPortHint))
                         .small()
-                        .color(w::DIM),
+                        .color(w::dim()),
                 );
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbFetchHint))
                         .small()
-                        .color(w::DIM),
+                        .color(w::dim()),
                 );
                 ui.label(
                     RichText::new(l10n::text(loc, Key::OnbBareHostTip))
                         .small()
-                        .color(w::DIM),
+                        .color(w::dim()),
                 );
                 ui.add_space(6.0);
 
@@ -3308,7 +3325,7 @@ impl App {
                             egui::Label::new(
                                 RichText::new(l10n::text(loc, Key::NotePairedCredential))
                                     .small()
-                                    .color(w::OK),
+                                    .color(w::ok()),
                             )
                             .wrap(),
                         );
@@ -3317,7 +3334,7 @@ impl App {
                         ui.label(
                             RichText::new(l10n::fmt(loc, Key::WillConnectTo, &[&u]))
                                 .small()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                     if tok_warn {
@@ -3327,7 +3344,7 @@ impl App {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::TokenUnusual))
                                 .small()
-                                .color(w::WARN),
+                                .color(w::warn()),
                         );
                     }
                     ui.add_space(6.0);
@@ -3357,7 +3374,7 @@ impl App {
                         ui.label(
                             RichText::new(l10n::text(loc, Key::NoteSaveUnlock))
                                 .small()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         );
                     }
                     if stale_test {
@@ -3365,16 +3382,16 @@ impl App {
                             egui::Label::new(
                                 RichText::new(l10n::text(loc, Key::NoteFieldsChanged))
                                     .small()
-                                    .color(w::WARN),
+                                    .color(w::warn()),
                             )
                             .wrap(),
                         );
                     }
                     if ob.testing {
-                        ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::DIM));
+                        ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::dim()));
                     }
                     if let Some(m) = &ob.msg {
-                        ui.add(egui::Label::new(RichText::new(m).color(w::WARN)).wrap());
+                        ui.add(egui::Label::new(RichText::new(m).color(w::warn())).wrap());
                     }
                     // Failed Test: the class, one concrete next action, the
                     // scrubbed detail, and the way to the logs. Same window,
@@ -3391,7 +3408,7 @@ impl App {
                                     ))
                                     .small()
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                                 )
                                 .wrap(),
                             );
@@ -3612,7 +3629,7 @@ impl App {
             egui::Label::new(
                 RichText::new(l10n::text(loc, Key::ThemeIntro))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             )
             .wrap(),
         );
@@ -3656,9 +3673,7 @@ impl App {
             {
                 self.theme_msg = match dir.as_deref().map(store::open_folder) {
                     Some(Ok(())) => None,
-                    Some(Err(e)) => {
-                        Some(l10n::fmt(loc, Key::ThemeFolderFailed, &[&e.to_string()]))
-                    }
+                    Some(Err(e)) => Some(l10n::fmt(loc, Key::ThemeFolderFailed, &[&e.to_string()])),
                     None => Some(l10n::fmt(
                         loc,
                         Key::ThemeFolderFailed,
@@ -3671,9 +3686,7 @@ impl App {
                 let n = self.themes.iter().filter(|t| t.user_file.is_some()).count();
                 self.theme_msg = Some(l10n::fmt(loc, Key::ThemeReloaded, &[&n.to_string()]));
             }
-            if ui
-                .button(l10n::text(loc, Key::BtnSaveThemeFile))
-                .clicked()
+            if ui.button(l10n::text(loc, Key::BtnSaveThemeFile)).clicked()
                 && let (Some(d), Some(t)) = (dir.as_deref(), self.themes.get(active))
             {
                 self.theme_msg = Some(match crate::theme::write_file(d, &t.id, &t.palette) {
@@ -3685,10 +3698,14 @@ impl App {
         if let Some(d) = &dir {
             ui.add(
                 egui::Label::new(
-                    RichText::new(l10n::fmt(loc, Key::ThemeFolderHint, &[&d.display().to_string()]))
-                        .small()
-                        .monospace()
-                        .color(w::DIM),
+                    RichText::new(l10n::fmt(
+                        loc,
+                        Key::ThemeFolderHint,
+                        &[&d.display().to_string()],
+                    ))
+                    .small()
+                    .monospace()
+                    .color(w::dim()),
                 )
                 .wrap(),
             );
@@ -3697,7 +3714,7 @@ impl App {
             egui::Label::new(
                 RichText::new(l10n::text(loc, Key::ThemeUserNote))
                     .small()
-                    .color(w::WARN),
+                    .color(w::warn()),
             )
             .wrap(),
         );
@@ -3705,7 +3722,7 @@ impl App {
             egui::Label::new(
                 RichText::new(l10n::text(loc, Key::ThemeShadowRule))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             )
             .wrap(),
         );
@@ -3718,20 +3735,20 @@ impl App {
                         &[&e.file, e.problem.as_str()],
                     ))
                     .small()
-                    .color(w::BAD),
+                    .color(w::bad()),
                 )
                 .wrap(),
             );
         }
         if let Some(m) = &self.theme_msg {
-            ui.add(egui::Label::new(RichText::new(m).small().color(w::DIM)).wrap());
+            ui.add(egui::Label::new(RichText::new(m).small().color(w::dim())).wrap());
         }
     }
 
     fn settings_sources(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let loc = self.loc();
         if self.cfg.sources.is_empty() {
-            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddBelow)).color(w::DIM));
+            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddBelow)).color(w::dim()));
         }
         let n = self.cfg.sources.len();
         for i in 0..n {
@@ -3766,9 +3783,9 @@ impl App {
                     let _ = store::save_config(&self.cfg);
                     self.use_active_source(ctx);
                 }
-                ui.label(RichText::new(&url).monospace().small().color(w::DIM));
+                ui.label(RichText::new(&url).monospace().small().color(w::dim()));
                 if let Some(label) = agent_label {
-                    ui.label(RichText::new(label).small().monospace().color(w::DIM))
+                    ui.label(RichText::new(label).small().monospace().color(w::dim()))
                         .on_hover_text(l10n::text(loc, Key::LabelAgentVersion));
                 }
                 if ui
@@ -3791,10 +3808,10 @@ impl App {
             }
         }
         if self.testing {
-            ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::DIM));
+            ui.label(RichText::new(l10n::text(loc, Key::Testing)).color(w::dim()));
         }
         if let Some(m) = &self.source_msg {
-            ui.label(RichText::new(m).color(w::WARN));
+            ui.label(RichText::new(m).color(w::warn()));
         }
         let mut open_logs = false;
         if let Some(d) = &self.source_failure {
@@ -3843,13 +3860,13 @@ impl App {
         ui.label(
             RichText::new(l10n::text(loc, Key::PairNewHost))
                 .strong()
-                .color(w::TEXT),
+                .color(w::text()),
         );
         ui.add(
             egui::Label::new(
                 RichText::new(l10n::text(loc, Key::PairRunHint))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             )
             .wrap(),
         );
@@ -3888,7 +3905,7 @@ impl App {
             }
         }
         if let Some(m) = &self.pair_msg {
-            ui.add(egui::Label::new(RichText::new(m).color(w::WARN)).wrap());
+            ui.add(egui::Label::new(RichText::new(m).color(w::warn())).wrap());
         }
         if manual_pair {
             let name = self.source_name_edit.trim().to_string();
@@ -3917,7 +3934,7 @@ impl App {
         ui.label(
             RichText::new(l10n::text(loc, Key::PanelsHeader))
                 .strong()
-                .color(w::TEXT),
+                .color(w::text()),
         );
         egui::Grid::new("panels")
             .num_columns(3)
@@ -3987,7 +4004,7 @@ impl App {
             ui.label(
                 RichText::new(l10n::text(loc, Key::LanguageLabel))
                     .strong()
-                    .color(w::TEXT),
+                    .color(w::text()),
             );
             let mut chosen = None;
             for opt in Locale::ALL {
@@ -4041,13 +4058,13 @@ impl App {
                 ui.label(
                     RichText::new(l10n::text(loc, Key::NoticeHeading))
                         .strong()
-                        .color(w::TEXT),
+                        .color(w::text()),
                 );
                 ui.add(
                     egui::Label::new(
                         RichText::new(l10n::text(loc, Key::NoticeIntro))
                             .small()
-                            .color(w::DIM),
+                            .color(w::dim()),
                     )
                     .wrap(),
                 );
@@ -4057,7 +4074,7 @@ impl App {
                             RichText::new(l10n::text(loc, key))
                                 .small()
                                 .monospace()
-                                .color(w::DIM),
+                                .color(w::dim()),
                         )
                         .wrap(),
                     );
@@ -4066,7 +4083,7 @@ impl App {
                 ui.label(
                     RichText::new(l10n::text(loc, Key::NoticeLicenseLabel))
                         .small()
-                        .color(w::TEXT),
+                        .color(w::text()),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("font-license-text")
@@ -4079,7 +4096,7 @@ impl App {
                                 RichText::new(l10n::FONT_LICENSE_TEXT)
                                     .small()
                                     .monospace()
-                                    .color(w::DIM),
+                                    .color(w::dim()),
                             )
                             .wrap(),
                         );
@@ -4096,10 +4113,10 @@ impl App {
             ui.label(
                 RichText::new(l10n::fmt(loc, Key::SourceLine, &[&s.name]))
                     .strong()
-                    .color(w::TEXT),
+                    .color(w::text()),
             );
         } else {
-            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddUnder)).color(w::WARN));
+            ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddUnder)).color(w::warn()));
         }
         // Issue 17: a configured host whose agent is older than this client
         // raises a dismissible notice naming the exact upgrade command. No
@@ -4120,7 +4137,7 @@ impl App {
                 ],
             );
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(text).small().color(w::WARN));
+                ui.label(RichText::new(text).small().color(w::warn()));
                 if ui.small_button(l10n::text(loc, Key::BtnDismiss)).clicked() {
                     // Keyed by the normalized version so the same build is not
                     // re-announced after a restart, whichever way its raw
@@ -4171,7 +4188,7 @@ impl App {
                     Some(v) => v,
                     None => l10n::text(loc, Key::AgentVersionUnknown).to_string(),
                 };
-                ui.label(RichText::new(v).monospace().small().color(w::DIM));
+                ui.label(RichText::new(v).monospace().small().color(w::dim()));
                 ui.end_row();
             });
         ui.add_space(6.0);
@@ -4179,14 +4196,14 @@ impl App {
             ui.label(
                 RichText::new(l10n::fmt(loc, Key::ConfigPath, &[&p.display().to_string()]))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             );
         }
         if let Some(p) = store::log_path() {
             ui.label(
                 RichText::new(l10n::fmt(loc, Key::LogLine, &[&p.display().to_string()]))
                     .small()
-                    .color(w::DIM),
+                    .color(w::dim()),
             );
         }
         ui.horizontal(|ui| {
@@ -4204,7 +4221,7 @@ impl App {
             }
         });
         if let Some(m) = &self.settings_msg {
-            ui.label(RichText::new(m).color(w::WARN));
+            ui.label(RichText::new(m).color(w::warn()));
         }
         if ui.button(l10n::text(loc, Key::BtnSaveReconnect)).clicked() {
             save = true;
@@ -4273,7 +4290,7 @@ impl App {
         ui.label(
             RichText::new(format!("EbbTop {}", version::current_version()))
                 .strong()
-                .color(w::TEXT),
+                .color(w::text()),
         );
         let status = match self.update.status() {
             UpdateStatus::Idle => l10n::text(loc, Key::UpdatesNeverChecked).to_string(),
@@ -4295,7 +4312,7 @@ impl App {
                 l10n::fmt(loc, Key::UpdatesReadyRestart, &[version])
             }
         };
-        ui.label(RichText::new(status).monospace().color(w::DIM));
+        ui.label(RichText::new(status).monospace().color(w::dim()));
         ui.add_space(6.0);
         if ui.button(l10n::text(loc, Key::BtnCheckUpdates)).clicked() {
             self.update.start(update::fetch_latest_release);
@@ -4400,7 +4417,7 @@ impl App {
                         // update worker: painted verbatim inside the localized frame.
                         ui.label(
                             RichText::new(l10n::fmt(loc, Key::UpdateFailedBody, &[&e]))
-                                .color(w::WARN),
+                                .color(w::warn()),
                         );
                         if ui.button(l10n::text(loc, Key::BtnCheckAgain)).clicked() {
                             act = Act::Recheck;
@@ -5697,11 +5714,11 @@ mod tests {
             })
         };
         assert!(
-            under(w::LINE, w::TITLE_RULE),
+            under(w::line(), w::TITLE_RULE),
             "missing LINE rule under the title: {fills:?}"
         );
         assert!(
-            under(w::ACCENT, 1.0),
+            under(w::accent(), 1.0),
             "missing ACCENT hairline under the title"
         );
     }
