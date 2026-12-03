@@ -420,11 +420,21 @@ reputation problem. The package is built and certified by the `store-package`
 and `wack-gate` jobs. **The listing is live**:
 [EbbTop in the Microsoft Store](https://apps.microsoft.com/detail/9PJJXH1SBQ23),
 free, carrying `EbbTop-0.3.2-x64.msix` (`0.3.2.0`) for x64 Windows 10 version
-1809 or later and Windows 11, in en-US, zh-CN and zh-TW. Release `v0.3.3` on
+1809 or later and Windows 11, in en-US, zh-CN and zh-TW. Release `v0.4.0` on
 the GitHub Releases page is the newer build without the Store's updates; a
 Store copy of it is a new submission. See
 [the Store listing pack](docs/store-listing.md) for the listing copy and
 [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
+
+**Automatic Store publishing is built but off.** A `v*` tag can hand the
+unsigned MSIX to Store product `9PJJXH1SBQ23` and poll it to PUBLISHED, and a
+`workflow_dispatch` with `tag` set can do the same or run a dry run. Nothing
+publishes until the owner opts in: create the `store-publish` environment with
+its credential secrets **and** set the repository variable
+`STORE_PUBLISH_ENABLED=true`. With the variable unset the job is skipped, and a
+missing secret ends it with a notice instead of a red run, so an ordinary
+release cannot fail on this. Prerequisites and rollback:
+[docs/SIGNING.md](docs/SIGNING.md), "Automatic Store publishing".
 
 Both Windows executables already carry the metadata a package needs
 (`ProductName` EbbTop, file and product version from the crate version) and
