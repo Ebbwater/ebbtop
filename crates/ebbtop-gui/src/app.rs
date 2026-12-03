@@ -3606,6 +3606,17 @@ impl App {
         crate::theme::set_active(self.themes[idx].palette, self.themes[idx].light_base);
     }
 
+    /// The pane's Reload: re-read the folder, then rebuild the egui `Visuals`
+    /// from the (possibly edited) active theme. Without the restyle an edit to
+    /// the active file reached the accessor colours but not the window fill,
+    /// stripes or selection, leaving a half-applied palette.
+    fn reload_and_restyle(&mut self, ctx: &egui::Context, dir: Option<std::path::PathBuf>) {
+        self.reload_themes(dir);
+        let idx = crate::theme::resolve(&self.themes, &self.cfg.theme);
+        apply_style(ctx, &self.themes[idx].palette, self.cfg.compact);
+        ctx.request_repaint();
+    }
+
     /// Make theme `i` the active one: repalette this thread, rebuild the egui
     /// `Visuals` (so the next frame paints in it), persist the id. Only the id
     /// is stored — a theme's colours never enter `config.json`.
@@ -3682,7 +3693,7 @@ impl App {
                 };
             }
             if ui.button(l10n::text(loc, Key::BtnReloadThemes)).clicked() {
-                self.reload_themes(dir.clone());
+                self.reload_and_restyle(ui.ctx(), dir.clone());
                 let n = self.themes.iter().filter(|t| t.user_file.is_some()).count();
                 self.theme_msg = Some(l10n::fmt(loc, Key::ThemeReloaded, &[&n.to_string()]));
             }
@@ -6592,6 +6603,20 @@ mod tests {
             "reload must pick up an edit to an already-loaded file"
         );
         assert_eq!(app.cfg.theme, "my-red");
+
+        // Reload with the edited theme already active must restyle egui too:
+        // the window fill and panel fill follow the new file, not the old one.
+        let ctx = egui::Context::default();
+        app.apply_theme(&ctx, i);
+        let mut green = crate::theme::DARK;
+        green.bg = egui::Color32::from_rgb(0x00, 0x40, 0x00);
+        std::fs::write(tmp.themes().join("my-red.json"), green.to_json()).unwrap();
+        app.reload_and_restyle(&ctx, Some(tmp.themes()));
+        assert_eq!(
+            ctx.global_style().visuals.panel_fill,
+            egui::Color32::from_rgb(0x00, 0x40, 0x00),
+            "Reload must rebuild the egui Visuals from the edited active theme"
+        );
         store::set_test_config(None);
         crate::theme::set_active(crate::theme::DARK, false);
     }
