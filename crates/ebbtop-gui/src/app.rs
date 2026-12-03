@@ -1039,8 +1039,10 @@ impl App {
         let loc = self.loc();
         // The configured host's build, from the live wire state. Kept small
         // and hidden on narrow bars so the fixed control cluster never moves.
+        // A version this build cannot read renders as the localized unknown
+        // word, never as a version and never as outdated.
         let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.as_deref());
-        let agent_label = version::agent_version_label(agent_ver);
+        let agent_parsed = version::agent_version_label(agent_ver);
         let agent_outdated = version::should_show_agent_notice(
             agent_ver,
             &self.cfg.agent_update_dismissed,
@@ -1048,10 +1050,13 @@ impl App {
         );
         // A small WARN-coloured "!" makes the bar chip an indicator, not just
         // a version readout. The command itself is in Settings > Connection.
-        let (agent_label, chip_color) = if agent_outdated {
-            (format!("{agent_label} !"), w::WARN)
-        } else {
-            (agent_label, w::DIM)
+        let (agent_label, chip_color) = match (&agent_parsed, agent_outdated) {
+            (Some(label), true) => (format!("{label} !"), w::WARN),
+            (Some(label), false) => (label.clone(), w::DIM),
+            (None, _) => (
+                l10n::text(loc, Key::AgentVersionUnknown).to_string(),
+                w::DIM,
+            ),
         };
         ui.horizontal(|ui| {
             // Half-screen (640px) has no room for every status chip.
@@ -1118,14 +1123,28 @@ impl App {
             let host = host.as_str();
             ui.label(RichText::new(host).monospace().strong().color(w::TEXT));
             // Source entry: the configured host's agent build, from the live
-            // wire state, never from a discovery scan.
+            // wire state, never from a discovery scan. When it is behind this
+            // client the hover text names the exact upgrade command, so the
+            // indicator is actionable without opening Settings; the notice
+            // itself (and its Dismiss) lives in Settings > Connection.
             if !narrow {
-                ui.label(
+                let chip = ui.label(
                     RichText::new(agent_label.clone())
                         .small()
                         .monospace()
                         .color(chip_color),
                 );
+                if agent_outdated {
+                    chip.on_hover_text(l10n::fmt(
+                        loc,
+                        Key::AgentOutdated,
+                        &[
+                            &agent_parsed.clone().unwrap_or_default(),
+                            version::current_version(),
+                            version::AGENT_UPGRADE_COMMAND,
+                        ],
+                    ));
+                }
             }
             if let Some(a) = age {
                 let c = if a < STALE_MS { w::DIM } else { w::WARN };
@@ -3382,6 +3401,19 @@ impl App {
             // Removal shrinks `sources` mid-loop; stop after one so the
             // fixed range never indexes past the end.
             let mut removed = false;
+            // Issue 17: the configured host's agent build belongs on the
+            // source entry itself, from the live frame — no discovery scan.
+            // Only the active source has a connection, so only it can carry
+            // a version; an inactive row stays bare rather than claiming
+            // "unknown", which would read as an agent that reports nothing.
+            let agent_label = if is_active {
+                Some(
+                    version::agent_version_label(self.agent_version_seen.as_deref())
+                        .unwrap_or_else(|| l10n::text(loc, Key::AgentVersionUnknown).to_string()),
+                )
+            } else {
+                None
+            };
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(is_active, &name)
@@ -3394,6 +3426,10 @@ impl App {
                     self.use_active_source(ctx);
                 }
                 ui.label(RichText::new(&url).monospace().small().color(w::DIM));
+                if let Some(label) = agent_label {
+                    ui.label(RichText::new(label).small().monospace().color(w::DIM))
+                        .on_hover_text(l10n::text(loc, Key::LabelAgentVersion));
+                }
                 if ui
                     .button(l10n::text(loc, Key::BtnTest))
                     .on_hover_text(l10n::fmt(loc, Key::HoverConnectOnce, &[&name]))
@@ -3745,8 +3781,12 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(text).small().color(w::WARN));
                 if ui.small_button(l10n::text(loc, Key::BtnDismiss)).clicked() {
-                    self.cfg.agent_update_dismissed =
-                        self.agent_version_seen.clone().unwrap_or_default();
+                    // Keyed by the normalized version so the same build is not
+                    // re-announced after a restart, whichever way its raw
+                    // string was spelled.
+                    self.cfg.agent_update_dismissed = version::agent_version_key(
+                        self.agent_version_seen.as_deref().unwrap_or_default(),
+                    );
                     let _ = store::save_config(&self.cfg);
                     store::append_log(&format!(
                         "agent update notice dismissed version={}",
@@ -3786,8 +3826,8 @@ impl App {
                 });
                 ui.end_row();
                 ui.label(l10n::text(loc, Key::LabelAgentVersion));
-                let v = match &self.agent_version_seen {
-                    Some(v) => version::agent_version_label(Some(v)),
+                let v = match version::agent_version_label(self.agent_version_seen.as_deref()) {
+                    Some(v) => v,
                     None => l10n::text(loc, Key::AgentVersionUnknown).to_string(),
                 };
                 ui.label(RichText::new(v).monospace().small().color(w::DIM));
@@ -5859,6 +5899,105 @@ mod tests {
     }
 
     #[test]
+    fn sources_entry_shows_the_configured_hosts_agent_version() {
+        // Acceptance: a configured host shows its agent version in Settings
+        // and in the source entry, without running discovery.
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms()); // fixture reports agent 0.2.8
+        // The status bar behind the window already carries one run, so the
+        // row is measured as the delta the Sources tab adds.
+        let closed = render(&mut app, 960.0, 1000.0)
+            .iter()
+            .filter(|x| x.contains("v0.2.8"))
+            .count();
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        let t = render(&mut app, 960.0, 1000.0);
+        let open = t.iter().filter(|x| x.contains("v0.2.8")).count();
+        assert_eq!(
+            open,
+            closed + 1,
+            "the active source row must carry the agent version exactly once: {t:?}"
+        );
+        // Nothing in the tab paints the ready word for the inactive source.
+        assert!(
+            !t.iter().any(|x| x.contains("unknown")),
+            "an inactive source must not claim a version: {t:?}"
+        );
+    }
+
+    #[test]
+    fn source_row_version_chip_does_not_collide_with_its_controls() {
+        // The version chip is appended to the row, before Test/Remove. It must
+        // not overlap them, and it must not push the row wider than the
+        // settings window's own content width. Measured as painted rects so a
+        // layout change that hides the collision cannot pass.
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (w, h) = (960.0f32, 1000.0f32);
+        // The window lays itself out on its first frame; measure the second.
+        frame(&ctx, &mut app, w, h, vec![]);
+        let shapes = frame(&ctx, &mut app, w, h, vec![]);
+        let rects: Vec<(String, egui::Rect)> = text_rects(&shapes)
+            .into_iter()
+            .filter(|(_, r)| r.left().is_finite() && r.right().is_finite())
+            .collect();
+        let chip = rects
+            .iter()
+            .find(|(s, _)| s == "v0.2.8")
+            .unwrap_or_else(|| panic!("no version chip: {:?}", texts(&shapes)))
+            .1;
+        for label in ["Test", "Remove"] {
+            for (s, r) in rects.iter().filter(|(s, _)| s == label) {
+                // Only the row that carries the chip matters: same band.
+                if (r.center().y - chip.center().y).abs() > 12.0 {
+                    continue;
+                }
+                assert!(
+                    chip.right() <= r.left() + 0.5 || r.right() <= chip.left() + 0.5,
+                    "{s} overlaps the version chip: chip={chip:?} {s}={r:?}"
+                );
+            }
+        }
+        // And the chip stays on screen, inside the window it belongs to.
+        assert!(
+            chip.left() >= 0.0 && chip.right() <= w,
+            "version chip painted outside the window: {chip:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_agent_version_renders_unknown_and_raises_no_notice() {
+        // An old agent sends no agent_version; a broken one can send junk.
+        // Both render as the localized unknown word and never as outdated.
+        for raw in [None, Some("dev".to_string()), Some("".to_string())] {
+            let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+            fake_state(&app, client::now_ms());
+            {
+                let shared = app.shared();
+                let mut s = shared.lock().unwrap();
+                s.metrics.as_mut().unwrap().agent_version = raw.clone();
+            }
+            app.settings_open = true;
+            app.settings_tab = SettingsTab::Connection;
+            let all = joined(&render(&mut app, 1200.0, 1000.0));
+            assert!(all.contains("unknown"), "{raw:?}: no unknown word: {all}");
+            assert!(
+                !all.contains("behind EbbTop"),
+                "{raw:?}: unreadable version raised the outdated notice: {all}"
+            );
+            assert!(
+                !all.contains("dev"),
+                "{raw:?}: raw junk leaked into the row: {all}"
+            );
+        }
+    }
+
+    #[test]
     fn settings_flags_an_outdated_agent_and_names_the_upgrade_command() {
         let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
@@ -5913,7 +6052,8 @@ mod tests {
             !after.contains("behind EbbTop"),
             "notice survived dismissal: {after}"
         );
-        assert_eq!(app.cfg.agent_update_dismissed, "0.2.8");
+        // The dismissal key is the normalized label, not the raw wire string.
+        assert_eq!(app.cfg.agent_update_dismissed, "v0.2.8");
     }
 
     #[test]
