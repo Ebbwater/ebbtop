@@ -17,8 +17,9 @@ These are public distribution identities, not secrets.
 
 Status: published. Microsoft accepted `EbbTop-0.3.2-x64.msix` and the listing
 is live at <https://apps.microsoft.com/detail/9PJJXH1SBQ23> with package
-`0.3.2.0`. The copy below is the pack for the next submission as well as the
-record of 0.3.2; read the live listing before reusing a block, because what
+`0.3.2.0`; read that back from the Store's own product data before quoting it.
+The copy below is the pack for the 0.4.0 submission, so it is not what the
+Store serves today: read the live listing before reusing a block, because what
 Partner Center holds is what the Store serves. Publication record and readback
 commands: [SIGNING.md](SIGNING.md), "Store publication for 0.3.2".
 
@@ -134,19 +135,19 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.3.4 提交。首个版本的说明保留在下方"往期版本"中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.0 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 671 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
-代理更新、更清晰的实时视图，以及更严格的只读权限。
+主题、可排序的工作负载、设置快捷键，以及更安静的只读配对。
 
-- 在状态栏和设置中查看每台主机的代理版本；当代理旧于应用时给出提示和确切的升级命令。
-- 使用 ebbtop-install.sh --update 原地升级代理：先暂存、探测、带备份替换，服务无法稳定启动时自动回滚。设置与令牌保持不变。
-- 可将某个进程固定在表格顶部，其他行重新排序时始终可见。
-- 图表对缺失采样的时间段绘制斜线阴影，不再用一条直线横跨中断。
-- 选中行现在清晰可读：更浅的高亮底色与白色文字，满足 WCAG 2.2 AA 对比度。
-- 发现扫描无结果时，会说明三种真实原因，并显示带复制按钮的配对命令。
-- 只读配对令牌不再能请求进程详情或日志文本；命令行中的机密信息在离开主机前会被替换。
-- 界面继续支持英文、简体中文和繁体中文；应用仍通过 Microsoft Store 更新。
+- 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存到 config.json。你也可以在 config.json 旁边的 themes 文件夹中用 JSON 文件添加自己的主题；文件有问题时会以一行说明拒绝，应用保持原有主题。各内置主题的对比度数值见无障碍审核文档；用户主题不做对比度检查。
+- 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%、内存）即可按该列排序，再点一次反向排序。进程表的“工作负载”列也可以排序。新启动时保持原有顺序：内存占用最大的在前。
+- 修复：现在点击进程表的列标题即可排序。在此之前只有键盘能改变排序，鼠标点击列标题没有反应。
+- Ctrl+,（macOS 上为 Cmd+,）可打开设置。文本框获得焦点时同样有效，并且不会输入逗号；设置按钮的提示会显示该快捷键。
+- 只读配对更安静：代理对每种请求类型、每条连接只记录一次只读拒绝，而不再每秒记录一次。以只读配对码连接的客户端不再请求进程详情；详情面板会说明为空的原因，终止操作也以同样的原因被禁用。
+- 客户端无法识别的代理版本（dev、1.2.x）显示为未知，并且不再弹出升级提示；当前来源行会显示代理版本。
+
+更安静的只读日志属于代理端改动，请用 ebbtop-install.sh --update 升级已有的代理来获得。旧版代理仍可与 0.4.0 客户端配合使用，令牌不变。没有协议格式变更，也没有新增权限。
 ```
 
 ### zh-CN Previous releases
@@ -208,19 +209,19 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.3.4 提交。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.0 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 700 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
-代理程式更新、更清晰的即時檢視，以及更嚴格的唯讀權限。
+主題、可排序的工作負載、設定快速鍵，以及更安靜的唯讀配對。
 
-- 在狀態列和設定中查看每台主機的代理程式版本；當代理程式舊於應用程式時提供提示和確切的升級命令。
-- 使用 ebbtop-install.sh --update 就地升級代理程式：先暫存、探測、帶備份替換，服務無法穩定啟動時自動回復。設定與權杖維持不變。
-- 可將某個處理程序固定在表格頂端，其他列重新排序時始終可見。
-- 圖表對缺少取樣的時間區間繪製斜線陰影，不再以一條直線橫跨中斷。
-- 選取的列現在清晰可讀：較淺的醒目底色與白色文字，符合 WCAG 2.2 AA 對比度。
-- 探索掃描沒有結果時，會說明三種實際原因，並顯示附複製按鈕的配對命令。
-- 唯讀配對權杖不再能要求處理程序詳細資料或日誌文字；命令列中的機密資訊在離開主機前會被替換。
-- 介面繼續支援英文、簡體中文和繁體中文；應用程式仍透過 Microsoft Store 更新。
+- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存到 config.json。你也可以在 config.json 旁的 themes 資料夾中用 JSON 檔案新增自己的主題；檔案有問題時會以一行說明拒絕，應用程式維持原有主題。各內建主題的對比度數值見無障礙稽核文件；使用者主題不做對比度檢查。
+- 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%、記憶體）即可依該欄排序，再點一次反向排序。處理程序表的「工作負載」欄也可以排序。全新啟動時維持原有順序：記憶體用量最大的在前。
+- 修正：現在點選處理程序表的欄標題即可排序。在此之前只有鍵盤能改變排序，以滑鼠點選欄標題沒有反應。
+- Ctrl+,（macOS 為 Cmd+,）可開啟設定。文字欄位取得焦點時同樣有效，而且不會輸入逗號；設定按鈕的懸停提示會顯示該快速鍵。
+- 唯讀配對更安靜：代理程式對每種請求類型、每條連線只記錄一次唯讀拒絕，不再每秒記錄一次。以唯讀配對碼連線的用戶端不再要求處理程序詳細資料；詳細資料面板會說明為空的原因，終止動作也以相同原因停用。
+- 用戶端無法辨識的代理程式版本（dev、1.2.x）顯示為未知，且不再顯示升級提示；目前來源列會顯示代理程式版本。
+
+更安靜的唯讀日誌屬於代理程式端變更，請用 ebbtop-install.sh --update 升級既有代理程式來獲得。舊版代理程式仍可與 0.4.0 用戶端搭配使用，權杖不變。沒有通訊協定格式變更，也沒有新增權限。
 ```
 
 ### zh-TW Previous releases
@@ -238,20 +239,22 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ## What's new in this version
 
-Applies to the 0.3.4 submission. The first-release block is kept below it in
-"Previous releases" so a reviewer can see what the 0.3.2 Store build carried.
+Applies to the 0.4.0 submission. Partner Center's What's new field takes 1500
+characters; the block below is 1,498. The 0.3.2 first-release summary is kept
+under "Previous releases" so a reviewer can see what the live Store build
+carries.
 
 ```
-Agent updating, a sharper live view, and a tighter read-only scope.
+Themes, sortable workloads, a Settings shortcut and quieter read-only pairing.
 
-- See each host's agent version in the status bar, on its row under Settings > Sources and in Settings > Connection, with a notice and the exact command when that agent is older than the app.
-- Upgrade an agent in place with ebbtop-install.sh --update: staged, probed, swapped with backups, and rolled back automatically if the service does not come up stable. Settings and tokens are preserved.
-- Pin a process to the top of the table so it stays visible while everything else re-sorts.
-- Graphs hatch the exact interval where samples are missing instead of drawing a straight line across an outage.
-- The selected row is now readable: a lighter highlight and white text, meeting WCAG 2.2 AA contrast.
-- A discovery scan that finds nothing explains the three real causes and shows the pair command with a Copy button.
-- A paired (read-only) token can no longer request process detail or journal text, and secret-shaped values are redacted from command lines before they leave the host.
-- The interface remains in English, Simplified Chinese and Traditional Chinese, and the app still updates through the Microsoft Store.
+- Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved in config.json. You can add your own as JSON files in the themes folder beside config.json; a broken file is reported in one line and the old theme stays. Built-in contrast numbers are in the accessibility audit; user themes are not checked.
+- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, Mem) to sort by it and again to reverse; the process table's Workload column sorts too. A fresh launch keeps the old order, biggest memory first.
+- Fix: clicking a process table header now sorts it; before, only the keyboard could.
+- Ctrl+, on Windows and Linux, Cmd+, on macOS, opens Settings. It works while a text field has focus and does not type the comma; the button's hover text names it.
+- Read-only pairing is quieter: an agent journals one refusal per request kind per connection, not one a second. A read-only paired client never asks for process detail, its pane says why it is empty, and Kill is disabled with that reason.
+- An agent version the client cannot read (dev, 1.2.x) shows as unknown and no longer raises the upgrade notice; the active Sources row shows it.
+
+The quieter journal is agent-side; ebbtop-install.sh --update upgrades a host's agent. Older agents keep working with 0.4.0 clients and the same tokens. No wire change, no new privilege.
 ```
 
 ## Previous releases (kept for the record)
