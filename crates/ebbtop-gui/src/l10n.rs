@@ -245,6 +245,37 @@ strings! {
     TabDisplay => ("Display", "显示", "顯示"),
     TabConnection => ("Connection", "连接", "連線"),
     TabUpdates => ("Updates", "更新", "更新"),
+    TabTheme => ("Theme", "主题", "主題"),
+    ThemeIntro => (
+        "Colours for every panel, graph and badge. A pick applies immediately and is saved to config.json.",
+        "所有面板、图表和标记的颜色。选择后立即生效，并保存到 config.json。",
+        "所有面板、圖表與標記的顏色。選擇後立即生效，並儲存到 config.json。"
+    ),
+    ThemeDark => ("Dark", "深色", "深色"),
+    ThemeLight => ("Light", "浅色", "淺色"),
+    ThemeContrast => ("High contrast", "高对比度", "高對比度"),
+    ThemeUserNote => (
+        "User theme files are not contrast-checked: an edit can reduce readability.",
+        "用户主题文件不进行对比度检查：修改可能降低可读性。",
+        "使用者主題檔案不進行對比度檢查：修改可能降低可讀性。"
+    ),
+    ThemeShadowRule => (
+        "A file named like a built-in theme (dark, light, contrast) replaces it.",
+        "与内置主题同名的文件（dark、light、contrast）会替换该主题。",
+        "與內建主題同名的檔案（dark、light、contrast）會取代該主題。"
+    ),
+    ThemeFolderHint => ("One JSON file per theme in {}", "每个主题一个 JSON 文件：{}", "每個主題一個 JSON 檔案：{}"),
+    BtnOpenThemeFolder => ("Open theme folder", "打开主题文件夹", "開啟主題資料夾"),
+    BtnReloadThemes => ("Reload", "重新加载", "重新載入"),
+    BtnSaveThemeFile => ("Save as file", "保存为文件", "儲存為檔案"),
+    ThemeSaved => ("wrote {}", "已写入 {}", "已寫入 {}"),
+    ThemeReloaded => ("reloaded {} theme file(s)", "已重新加载 {} 个主题文件", "已重新載入 {} 個主題檔案"),
+    ThemeFileError => ("{}: {}", "{}：{}", "{}：{}"),
+    ThemeFolderFailed => (
+        "cannot open the theme folder: {}",
+        "无法打开主题文件夹：{}",
+        "無法開啟主題資料夾：{}"
+    ),
     NoSourcesAddBelow => (
         "no sources yet; add one below",
         "还没有来源；请在下面添加",

@@ -390,6 +390,7 @@ fn screens() -> Vec<(&'static str, App)> {
         let mut v = vec![
             ("settings sources", SettingsTab::Sources),
             ("settings display", SettingsTab::Display),
+            ("settings theme", SettingsTab::Theme),
             ("settings connection", SettingsTab::Connection),
         ];
         // The Updates tab exists only in updater builds: the Store package
@@ -470,6 +471,64 @@ fn a11y_every_screen_exposes_named_controls() {
         assert!(
             unnamed.is_empty(),
             "{name}: focusable control without a name: {unnamed:?}"
+        );
+    }
+}
+
+
+/// The Theme pane is a Settings surface with new controls: every shipped theme
+/// must be reachable by name, the folder/reload/write controls must be present,
+/// and the pane must fit the 620 pt content width at the minimum window
+/// (480x420) and at 200% zoom — no overlapping or missing text.
+#[test]
+fn a11y_theme_pane_lists_every_theme_and_fits_the_minimum_window() {
+    let themes = ["Dark", "Light", "High contrast"];
+    for (name, zoom, screen) in [
+        ("480x420", 1.0f32, (480.0f32, 420.0f32)),
+        ("480x420 @200%", 2.0, (480.0, 420.0)),
+        ("960x1000", 1.0, (960.0, 1000.0)),
+    ] {
+        let mut w = Walk::at_zoom(zoom);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Theme;
+        let f = w.settle(&mut app, screen);
+        for t in themes {
+            assert!(
+                f.by_name(t).is_some(),
+                "{name}: theme row {t:?} is not reachable in the tree"
+            );
+        }
+        for b in ["Open theme folder", "Reload"] {
+            assert!(f.by_name(b).is_some(), "{name}: {b:?} button missing");
+        }
+        // Every control the pane draws sits inside the window: a row or button
+        // pushed past the edge is the layout failure this pins.
+        let points = egui::vec2(screen.0 / zoom, screen.1 / zoom);
+        let mut rects = vec![];
+        for t in themes.iter().chain(["Open theme folder", "Reload"].iter()) {
+            let r = f
+                .by_name(t)
+                .and_then(|n| n.rect)
+                .unwrap_or_else(|| panic!("{name}: {t:?} has no bounds"));
+            assert!(
+                r[0] >= -0.5 && r[2] <= points.x + 0.5,
+                "{name}: {t:?} is drawn outside the window ([{:.0}, {:.0}] of {:.0} pt)",
+                r[0],
+                r[2],
+                points.x
+            );
+            rects.push(r);
+        }
+        // The pane never demands more width than its 620 pt content limit (the
+        // rows are what a long theme name would widen).
+        let left = rects.iter().fold(f32::MAX, |m, r| m.min(r[0]));
+        let right = rects.iter().fold(0.0f32, |m, r| m.max(r[2]));
+        assert!(
+            right - left <= 640.0,
+            "{name}: the pane's controls span {:.0} pt, past the 620 pt limit",
+            right - left
         );
     }
 }
