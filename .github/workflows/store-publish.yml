@@ -214,6 +214,11 @@ jobs:
 
       - uses: actions/checkout@v4
         if: steps.preflight.outputs.ready == 'true'
+        env:
+          # The MSIX verifier compares the font license to the checkout byte for byte.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
         with:
           # The tag's own scripts, so the wrapper that publishes is the one
           # reviewed with the package being published.
