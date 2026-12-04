@@ -35,5 +35,9 @@ jobs:
           rustup component add rustfmt
           cargo fmt --check
 
-      - name: Release build (agent)
+      # Compile check only. The RELEASE artifact is built by
+      # deploy/linux/build-agent-glibc-floor.sh inside a pinned Debian 11 image:
+      # a host build here links the runner's glibc and cannot install on
+      # Debian 12 or Ubuntu 22.04. package-agent.sh refuses that artifact.
+      - name: Release build (agent, host compile check)
         run: cargo build --release --locked -p ebbtop-agent

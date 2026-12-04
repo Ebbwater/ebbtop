@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use crate::client::Event;
 use crate::view::{self, WorkloadGroup};
-use crate::wire::{DiskInfo, KillResult, Metrics, ProcessMetricsResponse, Processes};
+use crate::wire::{
+    ContainerLabel, DiskInfo, KillResult, Metrics, ProcessMetricsResponse, Processes,
+};
 
 /// 5 minutes at 1 s.
 pub const HISTORY_LEN: usize = 300;
@@ -167,6 +169,9 @@ pub struct State {
     /// Workload roll-up for the current sample, biggest memory first.
     pub workloads: Vec<WorkloadGroup>,
     pub disks: Vec<DiskInfo>,
+    /// Container id to name/image, from the additive control-plane call.
+    /// Empty until the first reply or on an agent without it.
+    pub container_labels: HashMap<String, ContainerLabel>,
     pub cpu: Ring<Point>,
     pub mem_pct: Ring<Point>,
     pub swap_pct: Ring<Point>,
@@ -220,6 +225,7 @@ impl Default for State {
             row_workload: Vec::new(),
             workloads: Vec::new(),
             disks: Vec::new(),
+            container_labels: HashMap::new(),
             cpu: Ring::new(HISTORY_LEN),
             mem_pct: Ring::new(HISTORY_LEN),
             swap_pct: Ring::new(HISTORY_LEN),
@@ -307,6 +313,7 @@ impl State {
                 self.procs_recv_ms = recv_ms;
             }
             Event::Disks { d, .. } => self.disks = d,
+            Event::ContainerLabels { labels, .. } => self.container_labels = labels.labels,
             Event::ProcessDetail { d, recv_ms } => self.on_process_detail(d, recv_ms),
             Event::KillResult { r, recv_ms } => {
                 self.kill = Some(r);
@@ -604,6 +611,23 @@ mod tests {
             );
         }
         assert!(s.gaps.len() <= MAX_GAPS, "got {}", s.gaps.len());
+    }
+
+    #[test]
+    fn container_labels_are_stored_from_the_control_plane() {
+        let mut s = State::default();
+        let mut labels = crate::wire::ContainerLabels::default();
+        labels.labels.insert(
+            "abc".into(),
+            crate::wire::ContainerLabel {
+                name: "web".into(),
+                image: "nginx".into(),
+                created: 1_700_000_000,
+            },
+        );
+        s.apply(Event::ContainerLabels { labels, recv_ms: 5 }, 5);
+        assert_eq!(s.container_labels["abc"].name, "web");
+        assert_eq!(s.container_labels["abc"].created, 1_700_000_000);
     }
 
     #[test]

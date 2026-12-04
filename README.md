@@ -32,7 +32,7 @@ hosts you want to watch. Install the agent on each host first, then the app.
 |---|---|---|---|
 | Desktop app | Windows 10 (1809 or later) and Windows 11, x64 | Microsoft Store, product ID [`9PJJXH1SBQ23`](https://apps.microsoft.com/detail/9PJJXH1SBQ23), or the `EbbTop-Windows-x64.zip` release asset for an offline install | `Get-AppxPackage -Name Ebbwater.EbbTop` lists the package, and its `SignatureKind` reads `Store` |
 | Desktop app | macOS, Apple Silicon (arm64) | `EbbTop.app.zip` release asset: unzip it, then move `EbbTop.app` to Applications | the app launches and reads `LIVE` once a host connects |
-| Agent | Linux, x86-64, glibc 2.39 or newer, systemd user session | the `ebbtop-install.sh` command below | `systemctl --user is-active ebbtop-agent.service` reads `active`, and `ss -tlnp` shows port 45976 |
+| Agent | Linux, x86-64, glibc 2.31 or newer (Debian 11+, Ubuntu 20.04+, Raspberry Pi OS bookworm), systemd user session | the `ebbtop-install.sh` command below | `systemctl --user is-active ebbtop-agent.service` reads `active`, and `ss -tlnp` shows port 45976 |
 | Agent | macOS, Apple Silicon (arm64) | the same `ebbtop-install.sh` command | `ebbtop-agent --version` prints a version |
 
 The agent install, and the whole of it:
@@ -52,7 +52,7 @@ open the desktop app on Windows or macOS to watch it.
 
 ## Start Here
 
-1. **Install the agent** on each Linux host (x86-64, glibc 2.39 or newer, systemd user session):
+1. **Install the agent** on each Linux host (x86-64, glibc 2.31 or newer, systemd user session):
    ```sh
    curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --yes
    ```
@@ -65,7 +65,9 @@ open the desktop app on Windows or macOS to watch it.
 3. **Connect.** Click **Find agents on this network**, pick a host, type the
    6-digit `ebbtop-agent --pair` code, **Test**, **Save and connect**, wait for
    **LIVE**. Manual: address + token from `~/services/ebbtop-agent/ebbtop.token`.
-   More hosts: **Settings -> Sources**.
+   More hosts: **Settings -> Sources** — Name, URL and Token in one row group,
+   **Add** stores the token with the host, so a host added there needs no trip
+   to the Connection tab.
 
 ## Parts
 
@@ -88,6 +90,7 @@ open the desktop app on Windows or macOS to watch it.
 8. **P3a discovery (UDP, unauthenticated, read-only).** The agent answers one exact datagram — `EBBTOP-DISCOVER/1` — on `udp://<agent-host>:45978` (`EBBTOP_DISCOVERY_PORT`) with one JSON object: `{"ebbtop_discovery":1,"name":"<hostname>","agent_version":"<what --version prints>","nonce":"<32 hex per boot>","port":45976}`. `agent_version` is the agent crate's build version, the same string `ebbtop-agent --version` prints; it is not the release tag, so quote it from the binary rather than assuming they match. Nothing else is reachable through it: no token, no request syntax beyond the literal, no process or host inventory, so the only thing a probe can learn is "an ebbtop agent is at this address". Replies are limited to one per source address per second and 20 per second overall, and only private/loopback/link-local/CGNAT sources are answered at all. `EBBTOP_AGENT_DISCOVERY=0` (`false`/`no`/`off` too) disables it and binds no socket. Client decoder: `ebbtop_core::pairing`.
 9. **P3a pairing enrollment (HTTP, code-gated).** `POST /pair` on the agent's existing port takes `{"code":"123456","label":"optional"}` in the body and returns `{"token","host","agent_version","nonce","scope":"read_only"}`. The code is minted on the agent host by `ebbtop-agent --pair` (six digits, 5 min TTL, single use, five wrong guesses invalidate it), written to `<state>/pairing.json` (mode 600) and printed once on stdout — never journalled, never accepted from a query string, never echoed in a response. The issued token goes into the same credential store the manual token lives beside (`<state>/clients.json`, mode 600, newest 64 kept) and authenticates the ws gate the same way, but its scope is **read-only**: `get_metrics`, `get_processes`, `get_disks`. `kill:`, per-process detail (`get_process_metrics:<pid>`) and journal (`get_journal_entries:<pid>`) are refused with `read-only token scope`, because detail and journal carry command lines and log text. The first refusal of each request class on a connection is journalled once (the reply is still per request), so a monitoring session cannot flood the agent's journal; `kill:` attempts stay journalled one per attempt, because each is a deliberate action rather than a loop. `<state>` is `EBBTOP_STATE_DIR`, default `~/services/ebbtop-agent`. The operator's manual token path is untouched.
 10. Metrics JSON gains `agent_version` and `boot_nonce` (the same nonce the discovery responder reports). Both are optional: a frame from an older agent decodes with `None`, so a client shows "version unknown" rather than guessing.
+11. **`get_container_labels` (JSON control-plane, read-only).** Turns a `libpod-<id>` workload key into a container name, its image and its creation time, so a rootless container that runs with no unit of its own is named rather than shown as an id. Two read-only sources, in order: `podman ps -a --format json` in a background task, then — because the packaged unit's `ProtectHostname=yes` makes rootless `podman ps` fail with `cannot re-exec process to join the existing user namespace` on a nested-namespace host — podman's own `containers/storage/db.sql` opened read-only (`mode=ro` plus `PRAGMA query_only`, one `SELECT` over `ContainerConfig`). Neither opens an engine socket nor runs a lifecycle verb; the result is cached 30 s, the exec is bounded at 2 s, and neither is on the sampling path. Only `{"labels":{<full-id>:{"name","image","created"}},"cached_at":<unix s>,"source":"podman"|"db"}` leaves the agent — command lines, environment and container labels are dropped at parse time. A host with no rootless storage tree answers an empty map and does no work at all. Read-only paired tokens may call it, like `get_disks`. Every label field is optional and defaults, so an older client decodes the reply. An agent older than 0.4.1 does not know the call and sends no reply at all, so a 0.4.1 client does not ask an agent that reports an older `agent_version`, and treats silence from an agent with no readable version as "not supported": after one unanswered try it reconnects once (so a late reply can never be read as the next request's answer) and does not ask that agent again while the client runs; the workload keeps today's `libpod-<id>` label. The database reader is the `podman-db` cargo feature (bundled SQLite, default on); `--no-default-features` builds without it and the agent then uses `podman ps` alone.
 
 P3a consumes **no protobuf tags**: both new channels are JSON control-plane traffic (discovery datagram, `/pair` request/response), which is where this repo puts host-level facts. `Process` field 9 and `Processes` field 4 remain free for the next additive change.
 
@@ -98,7 +101,7 @@ New proto fields are additive. The client decodes a legacy agent too, with empty
 - Endpoint: `ws://<agent-host>:45976/ws?token=<token>`. Port 45976; check with `ss -tlnp`.
 - Token: 32 random bytes hex, in `~/services/ebbtop-agent/agent.env` and `ebbtop.token` (mode 600). Client keeps one token per host in the OS credential store (service `ebbtop`, user = source name). `EBBTOP_TOKEN` env overrides for tests. The compare is constant time; the token never reaches a log line.
 - No token configured: the agent serves read-only only (never `kill:`), and refuses to start on any bind address except loopback — so a bare `cargo run` on `127.0.0.1` still works for a dev session, while a tokenless agent can never answer on a network. Every shipped install path mints a token, so installs are unaffected. (The binary's default port is upstream's 3000 and its in-binary cache TTL defaults differ from the values above; the packaged unit fixes the port and the installer's `agent.env` sets the TTLs the table documents — the contract above is what an installed agent speaks.)
-- Request/response, one in flight: `get_metrics` gives JSON with `sampled_at_ms`; `get_processes` gives protobuf (each row carries `cgroup`, field 8, for client-side workload grouping); `get_disks` gives JSON; Phase 2 `kill:<pid>:<start_time_ms>:<TERM|INT>` (on demand, queued between ticks on the same connection) gives a small JSON reply. Frames over 768 bytes are gzipped binary.
+- Request/response, one in flight: `get_metrics` gives JSON with `sampled_at_ms`; `get_processes` gives protobuf (each row carries `cgroup`, field 8, for client-side workload grouping); `get_disks` gives JSON; `get_container_labels` gives JSON for workloads whose cgroup fallback is a `libpod-<id>` scope (agent extension 11, cached 30 s agent-side and polled every 30 ticks); Phase 2 `kill:<pid>:<start_time_ms>:<TERM|INT>` (on demand, queued between ticks on the same connection) gives a small JSON reply. Frames over 768 bytes are gzipped binary.
 - Client tick: 1000 ms (`MissedTickBehavior::Skip`), disks every 5 ticks, 3 s reply deadline, reconnect backoff 0.5 s doubling to 4 s, forever.
 - Agent metrics cache TTL: 100 ms (`SOCKTOP_AGENT_METRICS_TTL_MS`, upstream 250). In a 15 min soak at 250 ms, one delayed poll followed by a fast one got a cached repeat, giving one 2047 ms interval.
 - Agent process cache TTL: 500 ms (`SOCKTOP_AGENT_PROCESSES_TTL_MS`). At 900 ms a 1 s poll sometimes got a cached repeat (process interval p95 2002 ms in the first smoke run), so 500 ms it is.
@@ -188,7 +191,7 @@ curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-in
 
 | Host | Package it installs | Service |
 |---|---|---|
-| Linux x86_64, glibc ≥ 2.39, systemd user manager | `ebbtop-agent-linux-x86_64.tar.gz` | systemd user unit |
+| Linux x86_64, glibc ≥ 2.31, systemd user manager | `ebbtop-agent-linux-x86_64.tar.gz` | systemd user unit |
 | macOS 13+, Apple Silicon | `ebbtop-agent-macos-arm64.tar.gz` | per-user LaunchAgent |
 
 Anything else — an Intel Mac, a Rosetta shell, Windows, aarch64 Linux — is refused with one line and no network access. The macOS side, including the fail-closed token and bind rules and what metrics are unavailable there, is documented in [docs/platform-macos.md](docs/platform-macos.md).
@@ -265,7 +268,7 @@ packaged unit: a systemd user manager inside a nested namespace has only
 directives make `exec` fail with `status=218/CAPABILITIES` before the agent
 starts.
 
-Before anything on this host changes it refuses: an unsupported OS or architecture, a glibc older than 2.39, no systemd user manager (Linux) or no logged-in launchd domain (macOS), an archive whose sha256 does not match the digest the release reports, an archive whose inner `SHA256SUMS` does not verify, or an archive carrying a member that is not one of the six packaged files. After that it hands the extracted directory to the packaged `install-agent.sh --prebuilt` and installs nothing itself, so the source-build and prebuilt paths cannot drift. `EBBTOP_ADDR` pre-answers the bind prompt with this host's tailnet/LAN IP; `EBBTOP_PORT` is ignored deliberately, because the packaged service definition fixes the port and the script reports the port it actually starts.
+Before anything on this host changes it refuses: an unsupported OS or architecture, a glibc older than 2.31, no systemd user manager (Linux) or no logged-in launchd domain (macOS), an archive whose sha256 does not match the digest the release reports, an archive whose inner `SHA256SUMS` does not verify, or an archive carrying a member that is not one of the six packaged files. After that it hands the extracted directory to the packaged `install-agent.sh --prebuilt` and installs nothing itself, so the source-build and prebuilt paths cannot drift. `EBBTOP_ADDR` pre-answers the bind prompt with this host's tailnet/LAN IP; `EBBTOP_PORT` is ignored deliberately, because the packaged service definition fixes the port and the script reports the port it actually starts.
 
 `ebbtop-install.sh` is attached to releases from v0.2.9 on. On an older release that URL is a 404, so install the archive from a checkout as before:
 
@@ -388,9 +391,9 @@ uninstall, and which checks run natively versus on Linux — is in
 - Pin a process: with a row selected, the **Pin** button in the proc header (or `P`) holds that row at the top of the table while everything else re-sorts underneath. The pin is anchored on PID **and** start time, so a recycled PID does not inherit it, and `P` stays inert while you are typing in the filter so the letter reaches the text field. A `pinned <pid>` chip next to the count names what is held and clears it on click; it reads `pinned <pid> (gone)` in amber when the process exits. The pin lasts for the session, not across a restart, and is not written to `config.json`.
 - Graphs hatch their gaps: a sample interval longer than 2 s (an outage, a sleep, a dropped connection) is drawn as a shaded, hatched band instead of a straight line joining the samples either side, so a flat stretch is not mistaken for an idle host. This applies to CPU, memory, swap, network, disk and GPU graphs and to the detail pane's CPU and RSS graphs, and the state keeps the last 8 such intervals. A graph never invents the points it did not receive.
 - The selected row is readable: the selection fill is `#2a6d8f` (3.09:1 against a panel, above the WCAG 1.4.11 3:1 component minimum) and every cell on it paints white at 5.70:1, because the semantic hues (`DIM`, `ACCENT`, `WARN`, `BAD`) do not reach AA on that fill. Hue is traded for legibility on the selected row only; the fill still marks which row is selected. Ratios and the retained test: `docs/accessibility-audit.md`.
-- Workloads: a roll-up pane above the process table groups the sample by the cgroup boundary that owns each process (the container's own systemd unit, a `libpod-<id>` scope for rootless containers with no unit, a transient scope, or the host) with PID count, CPU% and RSS summed, biggest memory first. Every column header sorts the pane (click to sort, click again to reverse, numbers high-first, names A-Z, `▲`/`▼` on the active column) and the default order stays memory-descending. Click a workload to filter the table to it; click it again, or the chip in the proc header, to clear — a header click sorts without touching the filter. The process table also carries a Workload column, sorted the same way. An agent without proto field 8 reports no cgroup, so everything lands in `(host)`; the pane is skipped when the window leaves less than 240 px for it so the table keeps its rows. The workloads and process tables scroll together as a group (like the resource boxes) while each keeps its own independent inner scroll, and hovering a row highlights the matching rows in the other table.
+- Workloads: a roll-up pane above the process table groups the sample by the cgroup boundary that owns each process (the container's own systemd unit, a `libpod-<id>` scope for rootless containers with no unit, a transient scope, or the host) with PID count, CPU% and RSS summed, biggest memory first. Every column header sorts the pane (click to sort, click again to reverse, numbers high-first, names A-Z, `▲`/`▼` on the active column) and the default order stays memory-descending. A container that has no unit of its own is shown by its **container name** — the image and full id move to the hover text — so a rootless container is named rather than shown as an id; a container the agent could not resolve keeps the `libpod-<id>` label, marked with a hover that says the name is unresolved instead of inventing one. Sorting by name and the process table's Workload column order by the name that is drawn, so a resolved container sorts under its container name rather than under its id. Click a workload to filter the table to it; click it again, or the chip in the proc header, to clear — a header click sorts without touching the filter. The process table also carries a Workload column, sorted the same way, and the detail inspector names the workload its selected process belongs to. An agent without proto field 8 reports no cgroup, so everything lands in `(host)`; the pane is skipped when the window leaves less than 240 px for it so the table keeps its rows. The workloads and process tables scroll together as a group (like the resource boxes) while each keeps its own independent inner scroll, and hovering a row highlights the matching rows in the other table.
 - Selecting a row opens the detail inspector: full command with Copy, CPU time, vmem/shared, start time, cwd, exe, children (click to jump), top threads, and CPU+RSS history graphs.
-- Sources: the status-bar picker switches hosts (token per host); Settings manages sources, display and connection. The disk graphs follow the busiest disk or a pinned one.
+- Sources: the status-bar picker switches hosts (token per host); Settings manages sources, display and connection. The Sources tab's add row takes Name, URL and Token and stores the credential with the host under its name, so one pane adds a host and its token together; the Connection tab's token field overwrites the active source's credential (or gives a source its first one, e.g. after adding a host with no token), and is disabled only while there is no source at all, with the reason drawn beside it. The disk graphs follow the busiest disk or a pinned one.
 - Settings opens from the status-bar button or the standard chord: `Ctrl+,` on Windows and Linux, `⌘,` on macOS, and the button's hover text names the chord for the platform you are on. It works while a text field has the keyboard and does not type the comma; pressing it again with Settings already open does nothing, so an accidental chord never discards unsaved edits. The window's close button closes it.
 - When a discovery scan finishes and nothing answered, the wizard says why instead of showing an empty list: the three real causes (another segment or tailnet, UDP 45978 blocked, no agent installed), the exact `ebbtop-agent --pair` command with a **Copy command** button, and a reminder that the manual address and token path below works without discovery. The command text stays verbatim in every interface language, like host data.
 - Themes: Settings → Theme switches the palette between the built-in `dark` (the default, unchanged from previous releases), `light` and `contrast` (a high-contrast dark scheme). A pick repaints the window immediately and only the theme id is stored in `config.json`; a missing or unknown id resolves to `dark` and is never rewritten. A user theme is one JSON file per theme in the `themes` folder beside `config.json` (17 `#rrggbb` colour keys); the pane opens that folder, reloads it without a restart, and can write the active theme out as the worked example of the schema. A file named like a built-in theme replaces it. A file that fails to parse is reported by name and problem and the app stays on the default palette — never a half-applied one. The three shipped themes are contrast-gated per theme (`dark` keeps the previously audited numbers); user themes are not, and the pane says so. Schema and folder rules: `docs/themes.md`; numbers: `docs/accessibility-audit.md`.
@@ -419,17 +422,34 @@ publishing, so a Store install carries a trusted signature and no SmartScreen
 reputation problem. The package is built and certified by the `store-package`
 and `wack-gate` jobs. **The listing is live**:
 [EbbTop in the Microsoft Store](https://apps.microsoft.com/detail/9PJJXH1SBQ23),
-free, carrying `EbbTop-0.3.2-x64.msix` (`0.3.2.0`) for x64 Windows 10 version
-1809 or later and Windows 11, in en-US, zh-CN and zh-TW. Release `v0.3.3` on
-the GitHub Releases page is the newer build without the Store's updates; a
-Store copy of it is a new submission. See
-[the Store listing pack](docs/store-listing.md) for the listing copy and
-[docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
+free, in en-US, zh-CN and zh-TW. The Store still serves
+`EbbTop-0.3.2-x64.msix` (`0.3.2.0`): the next submission is `v0.4.1`, which is
+not in the Store until its MSIX is submitted in Partner Center. See
+[the Store listing pack](docs/store-listing.md) for the 0.4.1 submission copy
+and [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
+
+**Automatic Store publishing is built but off.** A `v*` tag can hand the
+unsigned MSIX to Store product `9PJJXH1SBQ23`. Nothing publishes until the
+owner opts in: create the `store-publish` environment with its credential
+secrets **and** set the repository variable `STORE_PUBLISH_ENABLED=true`.
+
+Publishing runs in its own workflow, `.github/workflows/store-publish.yml`,
+triggered when `windows-build` finishes for a release tag, so a Store problem
+can never make the build run red or block `deploy/release/assemble.sh`. Success
+there means the submission was **accepted and committed into certification**,
+not that the package is live: Microsoft's certification takes up to three
+business days, so the job reads the status once and reports it rather than
+waiting for `Published`. Rejected, failed, canceled and unreadable statuses
+fail the publish job only. With `STORE_PUBLISH_ENABLED` unset the job is
+skipped, and a missing secret ends it with a notice instead of a red run.
+Prerequisites, the status table and rollback:
+[docs/SIGNING.md](docs/SIGNING.md), "Automatic Store publishing".
 
 Both Windows executables already carry the metadata a package needs
 (`ProductName` EbbTop, file and product version from the crate version) and
 the cross-build refuses to package an exe whose PE version block is missing or
-wrong. Two workflows exist, so they cannot drift:
+wrong. The build jobs live in one workflow and the Store publish in another, so
+neither the recipe nor the Store can drift:
 
 - `.github/workflows/windows-build.yml` `windows-x64` builds the GitHub ZIP
   with `deploy/cross-build-windows.sh` on hosted `ubuntu-latest` with a pinned
@@ -439,5 +459,7 @@ wrong. Two workflows exist, so they cannot drift:
   updates), and `wack-gate` runs Microsoft's Windows App Certification Kit
   against it on `windows-latest`, uploading the report as an artifact.
 
-Both trigger on `v*` tags or manual dispatch only, so neither runs for an
-ordinary push.
+`windows-build.yml` triggers on `v*` tags or manual dispatch only, so it never
+runs for an ordinary push. `store-publish.yml` triggers on that workflow's
+completion (or a manual dispatch naming the tag-push run id), so a red Store run is
+never a red build run.

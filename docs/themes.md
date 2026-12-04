@@ -18,6 +18,13 @@ resolves to it, exactly like a missing `language` resolves to English). An id
 this build does not know resolves to `dark` too, and the raw value is kept as
 written rather than rewritten behind the user's back.
 
+The Theme setting is the **only** source of truth for the palette: the app does
+not follow the desktop's dark/light preference. egui keeps a style per mode and
+only the active one is written, so following the OS would have meant a mode
+switch mid-session painting egui's default colours; `apply_style` pins egui to
+the palette's own mode before writing the visuals
+(`app::tests::an_os_theme_switch_at_runtime_keeps_the_palette`).
+
 The three shipped schemes are contrast-gated per theme: `cargo test -p
 ebbtop-gui --locked wcag_` measures every foreground/background pair the app
 paints against that theme and requires AA (4.5:1 for text, 3:1 for the load
@@ -75,6 +82,15 @@ bar: the top bar is `box` lifted 35% toward `line`, and its one-pixel rule is
 `line` pulled 30% toward `accent`. The striped-row shade is derived the same way,
 `box` lifted 20% toward `line`, so it follows the panel it sits on.
 
+The graph **value polyline** is derived too: each graph's series colour (`cpu`,
+`mem`, `gpu`, `disk`, `rx`, `tx` or a `heat()` stop) is blended toward `text`
+when the page is lighter than its text and toward white otherwise. That is what
+keeps the line readable — 10.19:1 against the `light` page where the
+always-toward-white blend measured 2.38:1, while `dark` and `contrast` keep
+their exact previous bytes. The direction is not a file key, so a theme file is
+still the 17 colours below and a file written before this existed loads
+unchanged; the blend follows the file's own `bg` and `text`.
+
 The default `dark` theme keeps the exact 19 values it shipped with before
 themes existed (including a striped-row shade of `#1b1f26`, pinned by
 `theme::tests::default_palette_is_the_shipped_dark_literals`), which is why an
@@ -119,7 +135,9 @@ A file is accepted whole or not at all:
 - a file with no usable name.
 
 A refused file is **not** loaded and does not reach the palette: the app stays
-on the theme it had, and the Theme pane shows one line naming the file and the
+on the theme it had (when the theme in use is the file that broke, Reload keeps
+its last good colours; at launch, with no earlier copy, a broken file falls
+back to the default `dark`), and the Theme pane shows one line naming the file and the
 problem (`mytheme.json: missing colour "accent"`). Fix the file and press
 **Reload**; no restart is needed.
 

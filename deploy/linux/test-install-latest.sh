@@ -295,7 +295,7 @@ no_toolchain_called() { # <case>
 # installer and the real unit from this checkout.
 PKG_STAGE="$WORK/stage"
 make_pkg() { # <out> <version> [glibc floor]
-  local out="$1" ver="$2" floor="${3:-2.39}" stage="$WORK/stage-$RANDOM"
+  local out="$1" ver="$2" floor="${3:-2.31}" stage="$WORK/stage-$RANDOM"
   mkdir -p "$stage"
   {
     echo "name=ebbtop-agent"
@@ -443,7 +443,7 @@ JSON
 
 # --- main fixture archives -------------------------------------------------
 GOOD_PKG="$WORK/ebbtop-agent-linux-x86_64.tar.gz"
-make_pkg "$GOOD_PKG" 0.2.9 2.39
+make_pkg "$GOOD_PKG" 0.2.9 2.31
 GOOD_STAGE="$PKG_STAGE"
 GOOD_SHA="$(pkg_digest "$GOOD_PKG")"
 # The packaged installer inside the fixture is this checkout's installer, byte
@@ -608,15 +608,38 @@ case_no_user_manager() {
 case_glibc_low() {
   local name=glibc-low out="$WORK/glibc.out" rc=0 before
   new_home glibc
-  echo 2.31 > "$STATE/host-glibc"
+  # Debian 10's glibc, one release below the shipped floor: refused, and the
+  # message names the supported releases and the source-checkout fallback so a
+  # user on it has a next action rather than a dead end.
+  echo 2.28 > "$STATE/host-glibc"
   before="$(snapshot "$FIXHOME")"
 
   run_wrapper "$out" --yes || rc=$?
   echo "$HOST_GLIBC" > "$STATE/host-glibc"
-  (( rc != 0 )) || fail "$name" "glibc 2.31 was accepted for a 2.39 package: $(cat "$out")"
-  expect_refusal "$name" "$out" "needs glibc 2.39 or newer: this host has glibc 2.31" "$before" 0
+  (( rc != 0 )) || fail "$name" "glibc 2.28 was accepted for a 2.31 package: $(cat "$out")"
+  expect_refusal "$name" "$out" "needs glibc 2.31 or newer: this host has glibc 2.28" "$before" 0
+  grep -qF "Debian 11+" "$out" || fail "$name" "the refusal does not name a supported release: $(grep '^   fail ' "$out")"
+  grep -qF "deploy/install-agent.sh" "$out" || fail "$name" "the refusal offers no next action: $(grep '^   fail ' "$out")"
   [[ "$(curl_calls)" == 0 ]] || fail "$name" "curl ran before the glibc refusal"
-  pass "$name" "glibc below 2.39 is refused with one line naming both versions, no network request, zero writes"
+  pass "$name" "glibc below 2.31 is refused with one line naming both versions, a supported release and the source fallback; no network request, zero writes"
+}
+
+# ===========================================================================
+# 5b. the shipped floor itself: a Debian 12 / Ubuntu 22.04 host (glibc 2.36 /
+#     2.35) is INSIDE the floor and must not be refused. This is the whole
+#     point of the low-floor artifact, so it is pinned as an accepted host.
+# ===========================================================================
+case_glibc_at_floor() {
+  local name=glibc-at-floor out="$WORK/glibc-floor.out" g host
+  for g in 2.31 2.35 2.36; do
+    new_home "glibc-floor-${g//./}"
+    echo "$g" > "$STATE/host-glibc"
+    host="$(cat "$STATE/host-glibc")"
+    run_wrapper "$out" --yes --dry-run || fail "$name" "glibc $host was refused at preflight: $(cat "$out")"
+    grep -qF "glibc $host (package floor 2.31)" "$out"       || fail "$name" "glibc $host is not reported as inside the floor: $(cat "$out")"
+  done
+  echo "$HOST_GLIBC" > "$STATE/host-glibc"
+  pass "$name" "glibc 2.31, 2.35 and 2.36 pass preflight against the 2.31 floor (Debian 11/12, Ubuntu 20.04/22.04)"
 }
 
 # ===========================================================================
@@ -1153,6 +1176,7 @@ case_digest_mismatch
 case_wrong_arch
 case_no_user_manager
 case_glibc_low
+case_glibc_at_floor
 case_dry_run
 case_version_pin
 case_offline_archive

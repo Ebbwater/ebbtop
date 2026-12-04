@@ -890,7 +890,7 @@ fi
 
 # GPU on: gfxinfo is built without its AMD/libdrm path (needs libdrm headers
 # the build host may lack); NVIDIA plus the NVML fallback cover that host.
-(cd "$REPO" && cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu)
+(cd "$REPO" && cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db)
 
 mkdir -p "$SVC/bin" "$(dirname "$UNIT")"
 [[ -f "$SVC/bin/ebbtop-agent" ]] && cp -p "$SVC/bin/ebbtop-agent" "$SVC/bin/ebbtop-agent.bak"

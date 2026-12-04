@@ -261,6 +261,24 @@ against both the page and a panel in all three themes, and the CPU cell's value
 text keeps AA over its 42/255 wash of any stop. Panel borders stay under 3:1 on
 purpose (they are decorative separators, exempt from 1.4.11).
 
+Graph value polylines are measured too: they are a graphical object the user
+reads against the page, so 1.4.11's 3:1 floor applies. Each theme carries its
+own **direction** for the line off its series hue — `dark` and `contrast` lift
+it toward white, `light` pushes it toward `text` — because lightening an
+already-dark hue on a white page is what washed the light graph out:
+
+| Worst series hue (CPU/MEM/GPU/DISK) | `dark` | `light` | `contrast` |
+|---|---|---|---|
+| polyline vs the page | 10.91 | 10.19 | 15.00 |
+| polyline vs its own 78/255 wash | 6.56 | 6.34 | 8.17 |
+
+Light measured **2.38:1** against the page before the direction existed (the
+finding in #49) and 10.19:1 after; `dark` and `contrast` are byte-identical
+because their direction is unchanged. Pinned per theme by
+`wcag_non_text_contrast_for_graph_lines`, which asserts the 3:1 floor for both
+polyline stops (the fixed-colour line at 45%, the per-point `heat()` line at
+35%) against the page and a panel in every shipped theme.
+
 ### Minor — focus indication is missing on rows and the splitter, colour-only on titles (A-7)
 
 Measured by diffing painted primitives inside the widget's rect, focused vs
@@ -337,7 +355,9 @@ reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
 | What | Evidence |
 |---|---|
 | Every screen builds a complete tree; every named control has an accessible name | `a11y_every_screen_exposes_named_controls` |
-| Text fields are named — the wizard's Name/URL/token, Settings' source and connection fields, the filter, the pairing code, `Top height` | same test (this slice added the labels; before it the ten text fields were named only by hint text that disappears on typing, and the `Top height` slider had no name) |
+| Text fields are named — the wizard's Name/URL/token, Settings' source (Name/URL/Token) and connection fields, the filter, the pairing code, `Top height` | same test (this slice added the labels; before it the ten text fields of the time were named only by hint text that disappears on typing, and the `Top height` slider had no name) |
+| The Connection tab's token field is disabled only while there is no source, and the tree says so (`disabled`) with a one-line reason drawn beside it | `a11y_token_fields_are_named_and_the_gate_is_reflected` |
+| The Sources add row's token field is a `PasswordInput` reached by Tab with its own accessible name, and its value never reaches the tree | `a11y_token_fields_are_named_and_the_gate_is_reflected` |
 | Buttons, check boxes, combo boxes, sliders, windows expose role + name | same test; window titles (`Welcome to EbbTop`, `Settings`, `Kill process`, `Update available`) are in the tree |
 | LIVE / STALE is a word, not just a colour, and the stale frame states the age | `a11y_status_state_is_not_colour_only` |
 | Sort direction is a glyph (`▲`/`▼`) in the header text, so it survives colour blindness | pinned in `a11y_every_screen_exposes_named_controls` (headers are named) and in `a11y_workload_sort_headers_are_named_and_tab_reachable`, which also proves the Workloads pane's five headers and the process table's Workload header are named, clickable and Tab-reachable |
@@ -346,6 +366,7 @@ reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
 | No keyboard trap: Tab wraps and returns to the status bar | `a11y_tab_order_starts_in_the_status_bar_and_wraps` |
 | Text contrast on page/panel/bar, badges, warnings/errors, buttons (normal, hover, focused) | `wcag_aa_text_contrast_holds_for_every_passing_pair` (19 pairs, 4.64:1 … 14.74:1) |
 | Load bars and CPU cells: 3:1 for the graphic, 4.5:1 for the text over the wash | `wcag_non_text_contrast_for_load_bars` |
+| Graph value polylines: 3:1 against the page and a panel, per theme, in each theme's own direction | `wcag_non_text_contrast_for_graph_lines` |
 | Zoom works from the keyboard (Ctrl/Cmd + `=`/`+`/`-`/`0`) and persists | `a11y_keyboard_zoom_works_and_persists` |
 | Settings opens from the keyboard (Ctrl `,` / ⌘ `,`), works with a text field focused without typing the comma, and a second press is a no-op | `a11y_key_command_comma_opens_settings` |
 | No visible text overlaps at 100/150/200 % zoom | `a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable` |
@@ -369,7 +390,7 @@ app, and no claim is made about them:
 
 | Criterion | Why out of scope |
 |---|---|
-| 1.1.1, 1.2.x (audio/video), 1.4.2, 1.4.5, 1.4.6, 1.4.7, 1.4.8, 1.4.9, 1.4.12 | no non-text content requiring alternatives, no media, no audio, no images. Graphs are decorative for this audit (their *values* are the accessible content — see A-1) |
+| 1.1.1, 1.2.x (audio/video), 1.4.2, 1.4.5, 1.4.6, 1.4.7, 1.4.8, 1.4.9, 1.4.12 | no non-text content requiring alternatives, no media, no audio, no images. Graphs are decorative for this audit (their *values* are the accessible content — see A-1); their value polylines are still measured at 3:1 per theme, so the decorative exemption is not doing hidden work |
 | 1.4.13 (content on hover or focus) | not web-only: the app has nine `on_hover_text` tooltips, and egui tooltips are not hoverable, dismissible or persistent. No compliance claim is made; recorded as a gap for a later slice |
 | 1.3.4, 1.4.10 (reflow/orientation), 1.4.4 browser text resize | desktop window, no document flow, no orientation lock. App zoom is measured instead (A-5); at 150–200 % the clipped values are reachable only with the mouse, so no 1.4.4 claim is made there |
 | 2.5.x (pointer gestures), 3.3.x autocomplete | no touch targets and no multi-point gestures; the one pointer drag is the splitter, with `Top height` in Settings → Display as the keyboard-reachable alternative (A-8). No form autocomplete. (2.1.4 is **in scope**: see A-10) |

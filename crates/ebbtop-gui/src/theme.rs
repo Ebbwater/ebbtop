@@ -44,6 +44,32 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
+/// WCAG 2.2 relative luminance (sRGB, per channel de-gamma). Used to measure
+/// contrast and to decide which way a palette's graph lines must move.
+pub fn luminance(c: Color32) -> f64 {
+    fn channel(v: u8) -> f64 {
+        let c = v as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+}
+
+/// Which way a graph's value polyline moves off its series colour to read as
+/// the bright top edge. A dark page wants the line lifted toward white; a light
+/// page wants it pushed toward the text colour, because lightening a hue that
+/// already reads on white washes it out (Light measured 2.38:1 before this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphLine {
+    /// Blend toward white. The shipped direction on every dark scheme.
+    TowardWhite,
+    /// Blend toward the palette's own `text`. The direction on a light page.
+    TowardText,
+}
+
 /// The colours a theme owns. Every field is a colour the GUI paints; the
 /// top bar and its rule are derived ([`Palette::bar`], [`Palette::bar_rule`])
 /// so a light theme cannot inherit a dark bar.
@@ -71,9 +97,24 @@ pub struct Palette {
     pub selection: Color32,
     pub selection_text: Color32,
     pub faint: Color32,
+    /// Which way the graph's value polyline moves off its series colour.
+    /// Not a theme-file key: a file carries 17 colours and this is derived
+    /// from them (`graph_dir_for`), so an old file still loads and a light
+    /// page gets the light-page direction without a new key.
+    pub graph_dir: GraphLine,
 }
 
 impl Palette {
+    /// The graph's value polyline colour, from one of this palette's series
+    /// hues. The direction is the palette's own: white on a dark page, `text`
+    /// on a light one, where lightening an already-dark hue washes it out
+    /// (Light measured 2.38:1 against the page before this, 10.43:1 after).
+    pub fn graph_line(&self, series: Color32, t: f32) -> Color32 {
+        match self.graph_dir {
+            GraphLine::TowardWhite => lerp(series, Color32::WHITE, t),
+            GraphLine::TowardText => lerp(series, self.text, t),
+        }
+    }
     /// Fill of the window's top bar: `box` lifted 35% toward `line`
     /// (`bar_colors_derive_from_the_palette` pins the derivation per theme).
     pub fn bar(&self) -> Color32 {
@@ -155,6 +196,7 @@ pub const DARK: Palette = Palette {
     selection: Color32::from_rgb(0x2a, 0x6d, 0x8f),
     selection_text: Color32::WHITE,
     faint: Color32::from_rgb(0x1b, 0x1f, 0x26),
+    graph_dir: GraphLine::TowardWhite,
 };
 
 /// A light scheme. Not a hue swap: the semantic hues are darkened until each
@@ -179,6 +221,9 @@ pub const LIGHT: Palette = Palette {
     selection: Color32::from_rgb(0x1d, 0x62, 0x85),
     selection_text: Color32::WHITE,
     faint: Color32::from_rgb(0xe9, 0xed, 0xf2),
+    // A light page: the polyline darkens toward the text colour, the only
+    // direction that clears 3:1 here (`widgets::tests::wcag_non_text_contrast_for_graph_lines`).
+    graph_dir: GraphLine::TowardText,
 };
 
 /// A high-contrast dark scheme: pure black page, white text, brighter hues.
@@ -202,6 +247,7 @@ pub const CONTRAST: Palette = Palette {
     selection: Color32::from_rgb(0x2b, 0x6f, 0x8f),
     selection_text: Color32::WHITE,
     faint: Color32::from_rgb(0x15, 0x1a, 0x21),
+    graph_dir: GraphLine::TowardWhite,
 };
 
 /// A shipped scheme: stable id (what `config.json` stores), its localized
@@ -391,7 +437,23 @@ pub fn parse_theme(text: &str) -> Result<Palette, String> {
         // A file carries 17 keys; the striped-row shade follows from the
         // panel and its border, the same way the top bar does.
         faint: lerp(box_fill, line, 0.20),
+        // The graph-line direction is derived from the page and its text, not
+        // read from the file: a light page darkens its polylines toward `text`,
+        // a dark one lifts them toward white. That keeps the documented 17-key
+        // schema and every theme file written before this existed loadable
+        // (`an_old_seventeen_key_file_still_parses`).
+        graph_dir: graph_dir_for(bg, text),
     })
+}
+
+/// The graph-line direction a page implies: toward `text` when the page is
+/// lighter than its text (a light scheme), toward white otherwise.
+fn graph_dir_for(bg: Color32, text: Color32) -> GraphLine {
+    if luminance(bg) > luminance(text) {
+        GraphLine::TowardText
+    } else {
+        GraphLine::TowardWhite
+    }
 }
 
 /// Load every `*.json` theme in `dir`. Missing directory is not an error (a
@@ -606,6 +668,32 @@ mod tests {
 
         assert!(parse_theme("[]").is_err(), "an array is not a theme");
         assert!(parse_theme("{").is_err(), "truncated JSON must not parse");
+    }
+
+    /// A theme file written before the graph-line direction existed carries the
+    /// same 17 keys and must still load: the direction is derived from the file's
+    /// own `bg`/`text`, not read as a key, so no existing file becomes invalid
+    /// and none needs editing.
+    #[test]
+    fn an_old_seventeen_key_file_still_parses() {
+        let text = DARK.to_json();
+        assert_eq!(text.matches(": \"#").count(), 17, "the schema is 17 keys");
+        let dark = parse_theme(&text).expect("the shipped dark keys must load");
+        assert_eq!(dark.graph_dir, GraphLine::TowardWhite, "dark page");
+
+        let light = parse_theme(&LIGHT.to_json()).expect("the light keys must load");
+        assert_eq!(
+            light.graph_dir,
+            GraphLine::TowardText,
+            "a light page derived from its own bg/text"
+        );
+        // A hand-written file with a light page and no new key: same derivation.
+        let mut pale = LIGHT;
+        pale.bg = Color32::from_rgb(0xfa, 0xfa, 0xfa);
+        assert_eq!(
+            parse_theme(&pale.to_json()).unwrap().graph_dir,
+            GraphLine::TowardText
+        );
     }
 
     /// Loading a folder: a good file is listed, a broken one is reported by

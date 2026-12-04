@@ -35,8 +35,8 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 }
 
 use crate::wire::{
-    self, DetailReply, DiskInfo, Frame, KillJob, KillResult, Metrics, ProcessMetricsResponse,
-    Processes,
+    self, ContainerLabels, DetailReply, DiskInfo, Frame, KillJob, KillResult, Metrics,
+    ProcessMetricsResponse, Processes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +110,10 @@ pub struct ClientConfig {
     /// Shared, so the GUI can explain the empty detail pane; the session
     /// reads it every tick, so the loop stops asking after one refusal.
     pub session_read_only: Arc<AtomicBool>,
+    /// Set once this client has asked an agent for container labels and got
+    /// no reply in time. Shared across reconnects (like `session_read_only`),
+    /// so the client never asks that agent again for its lifetime.
+    pub labels_unsupported: Arc<AtomicBool>,
     /// Poll period. 1000 ms is the design target.
     pub tick: Duration,
     /// Request disks every N ticks.
@@ -144,6 +148,7 @@ impl ClientConfig {
             token,
             scope: Scope::Full,
             session_read_only: Arc::new(AtomicBool::new(false)),
+            labels_unsupported: Arc::new(AtomicBool::new(false)),
             tick: Duration::from_millis(1000),
             disks_every: 5,
             reply_timeout: Duration::from_millis(3000),
@@ -197,6 +202,11 @@ pub enum Event {
     },
     Disks {
         d: Vec<DiskInfo>,
+        recv_ms: u64,
+    },
+    /// Read-only container labels, refreshed every 30 ticks.
+    ContainerLabels {
+        labels: ContainerLabels,
         recv_ms: u64,
     },
     ProcessDetail {
@@ -619,6 +629,11 @@ async fn session<F: FnMut(Event)>(
     let mut tick = tokio::time::interval(cfg.tick);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut n: u32 = 0;
+    // Container labels are an 0.4.1 agent call. An older agent ignores the
+    // text it does not know and never replies. Ask only an agent that does not
+    // report an older version, and after one unanswered try never ask this
+    // agent again (the flag outlives the session; see the timeout arm below).
+    let mut labels_supported = !cfg.labels_unsupported.load(Ordering::Relaxed);
     let mut kill_rx = kill_rx;
     // A stored read-only scope is announced up front so the UI can explain the
     // detail pane before the first tick, and a scope discovered from a refusal
@@ -703,6 +718,9 @@ async fn session<F: FnMut(Event)>(
         )
         .await?;
         *got_data = true;
+        if agent_lacks_container_labels(m.agent_version.as_deref()) {
+            labels_supported = false;
+        }
         emit(Event::Metrics {
             m,
             recv_ms: now_ms(),
@@ -766,6 +784,35 @@ async fn session<F: FnMut(Event)>(
                 recv_ms: now_ms(),
             });
         }
+        if labels_supported && n.is_multiple_of(30) {
+            match request_or_silence(
+                &mut ws,
+                wire::encode_container_labels_request(),
+                "get_container_labels",
+                cfg.reply_timeout,
+                wire::decode_container_labels,
+            )
+            .await?
+            {
+                Some(labels) => emit(Event::ContainerLabels {
+                    labels,
+                    recv_ms: now_ms(),
+                }),
+                // No reply in time. Either an agent without the call, or one
+                // that will answer late; a late frame would be read as the
+                // next request's reply, so this connection can no longer be
+                // trusted to stay in step. Remember the agent does not answer
+                // (for this client's lifetime) and reconnect once.
+                None => {
+                    cfg.labels_unsupported.store(true, Ordering::Relaxed);
+                    anyhow::bail!(
+                        "get_container_labels: no reply within {} ms; \
+                         not asking this agent again",
+                        cfg.reply_timeout.as_millis()
+                    );
+                }
+            }
+        }
         n = n.wrapping_add(1);
     }
 }
@@ -784,6 +831,48 @@ async fn kill_roundtrip(
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// True when the agent reports a version older than 0.4.1, the first agent
+/// that answers `get_container_labels`. An absent or unreadable version
+/// (`dev`, a custom build) is not treated as old: the session asks once and
+/// [`request_or_silence`] stops it if nothing answers.
+pub fn agent_lacks_container_labels(agent_version: Option<&str>) -> bool {
+    let Some(v) = agent_version else {
+        return false;
+    };
+    let core = v
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let parts: Vec<u64> = match core.split('.').map(str::parse).collect() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if parts.len() != 3 {
+        return false;
+    }
+    (parts[0], parts[1], parts[2]) < (0, 4, 1)
+}
+
+/// Like [`request`], but a missing reply within the deadline is `Ok(None)`
+/// instead of an error, so the caller can record that the agent does not
+/// answer this optional call before it drops the connection. A closed
+/// connection or a bad frame is still an error.
+async fn request_or_silence<T>(
+    ws: &mut Ws,
+    send: &str,
+    label: &str,
+    deadline: Duration,
+    decode: impl Fn(Frame<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    ws.send(Message::text(send)).await?;
+    match timeout(deadline, read_reply(ws, decode)).await {
+        Err(_) => Ok(None),
+        Ok(r) => r.map(Some).map_err(|e| e.context(label.to_string())),
+    }
+}
+
 async fn request<T>(
     ws: &mut Ws,
     send: &str,
@@ -792,24 +881,29 @@ async fn request<T>(
     decode: impl Fn(Frame<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     ws.send(Message::text(send)).await?;
-    let fut = async {
-        loop {
-            match ws.next().await {
-                None => anyhow::bail!("agent closed the connection (wrong token?)"),
-                Some(Err(e)) => return Err(e.into()),
-                Some(Ok(Message::Text(t))) => return decode(Frame::Text(t.as_str())),
-                Some(Ok(Message::Binary(b))) => return decode(Frame::Binary(&b)),
-                Some(Ok(Message::Close(_))) => {
-                    anyhow::bail!("agent closed the connection (wrong token?)")
-                }
-                Some(Ok(_)) => continue, // ping/pong/frame
-            }
-        }
-    };
-    timeout(deadline, fut)
+    timeout(deadline, read_reply(ws, decode))
         .await
         .map_err(|_| anyhow::anyhow!("{label}: no reply within {} ms", deadline.as_millis()))?
         .map_err(|e| e.context(label.to_string()))
+}
+
+/// Read the next data frame on the connection and decode it.
+async fn read_reply<T>(
+    ws: &mut Ws,
+    decode: impl Fn(Frame<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    loop {
+        match ws.next().await {
+            None => anyhow::bail!("agent closed the connection (wrong token?)"),
+            Some(Err(e)) => return Err(e.into()),
+            Some(Ok(Message::Text(t))) => return decode(Frame::Text(t.as_str())),
+            Some(Ok(Message::Binary(b))) => return decode(Frame::Binary(&b)),
+            Some(Ok(Message::Close(_))) => {
+                anyhow::bail!("agent closed the connection (wrong token?)")
+            }
+            Some(Ok(_)) => continue, // ping/pong/frame
+        }
+    }
 }
 
 #[cfg(test)]
@@ -918,12 +1012,29 @@ mod tests {
         metrics: u32,
         detail: Vec<String>,
         kill: Vec<String>,
+        labels: u32,
+        connections: u32,
     }
 
     /// A fake agent on loopback. `refuse_detail` makes it answer every detail
     /// request with the read-only refusal (the shape the real agent sends).
     async fn fake_agent(
         refuse_detail: bool,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<AgentSaw>>,
+    ) {
+        fake_agent_with(refuse_detail, true, None, 0).await
+    }
+
+    /// `answer_labels: false` is a pre-0.4.1 agent: it ignores
+    /// `get_container_labels` and never replies. `agent_version` is what its
+    /// metrics frame reports (None = the field is absent).
+    async fn fake_agent_with(
+        refuse_detail: bool,
+        answer_labels: bool,
+        agent_version: Option<&'static str>,
+        labels_delay_ms: u64,
     ) -> (
         std::net::SocketAddr,
         std::sync::Arc<std::sync::Mutex<AgentSaw>>,
@@ -936,46 +1047,65 @@ mod tests {
         let saw = std::sync::Arc::new(std::sync::Mutex::new(AgentSaw::default()));
         let seen = saw.clone();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
-            while let Some(Ok(msg)) = ws.next().await {
-                let Some(req) = msg.to_text().ok().map(str::to_string) else {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                seen.lock().unwrap().connections += 1;
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                     continue;
                 };
-                let reply = if req == "get_metrics" {
-                    seen.lock().unwrap().metrics += 1;
-                    Some(Message::text(
-                        r#"{"sampled_at_ms":1700000000000,"cpu_total":1.0,"cpu_per_core":[1.0],
-                           "mem_total":8,"mem_used":4,"swap_total":0,"swap_used":0,"hostname":"h"}"#,
-                    ))
-                } else if req == "get_processes" {
-                    let p = Processes {
-                        process_count: 0,
-                        rows: Vec::new(),
-                        sampled_at_ms: 1700000000000,
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Some(req) = msg.to_text().ok().map(str::to_string) else {
+                        continue;
                     };
-                    let mut buf = Vec::new();
-                    p.encode(&mut buf).expect("encode");
-                    Some(Message::binary(buf))
-                } else if req.starts_with("get_process_metrics:") {
-                    seen.lock().unwrap().detail.push(req.clone());
-                    Some(if refuse_detail {
-                        Message::text(r#"{"error":"read-only token scope","request":"detail"}"#)
+                    let reply = if req == "get_metrics" {
+                        seen.lock().unwrap().metrics += 1;
+                        let ver = agent_version
+                            .map(|v| format!(r#","agent_version":"{v}""#))
+                            .unwrap_or_default();
+                        Some(Message::text(format!(
+                            r#"{{"sampled_at_ms":1700000000000,"cpu_total":1.0,"cpu_per_core":[1.0],
+                           "mem_total":8,"mem_used":4,"swap_total":0,"swap_used":0,"hostname":"h"{ver}}}"#
+                        )))
+                    } else if req == "get_processes" {
+                        let p = Processes {
+                            process_count: 0,
+                            rows: Vec::new(),
+                            sampled_at_ms: 1700000000000,
+                        };
+                        let mut buf = Vec::new();
+                        p.encode(&mut buf).expect("encode");
+                        Some(Message::binary(buf))
+                    } else if req.starts_with("get_process_metrics:") {
+                        seen.lock().unwrap().detail.push(req.clone());
+                        Some(if refuse_detail {
+                            Message::text(r#"{"error":"read-only token scope","request":"detail"}"#)
+                        } else {
+                            Message::text(
+                                r#"{"error":"Process 4242 not found","request":"detail"}"#,
+                            )
+                        })
+                    } else if req.starts_with("kill:") {
+                        seen.lock().unwrap().kill.push(req.clone());
+                        Some(Message::text(
+                            r#"{"ok":false,"pid":4242,"signal":"TERM","error":"read-only token scope"}"#,
+                        ))
+                    } else if req == "get_disks" {
+                        Some(Message::text("[]"))
+                    } else if req == "get_container_labels" {
+                        seen.lock().unwrap().labels += 1;
+                        if labels_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(labels_delay_ms)).await;
+                        }
+                        answer_labels
+                            .then(|| Message::text(r#"{"labels":{},"cached_at":1,"source":""}"#))
                     } else {
-                        Message::text(r#"{"error":"Process 4242 not found","request":"detail"}"#)
-                    })
-                } else if req.starts_with("kill:") {
-                    seen.lock().unwrap().kill.push(req.clone());
-                    Some(Message::text(
-                        r#"{"ok":false,"pid":4242,"signal":"TERM","error":"read-only token scope"}"#,
-                    ))
-                } else if req == "get_disks" {
-                    Some(Message::text("[]"))
-                } else {
-                    None
-                };
-                if let Some(r) = reply {
-                    let _ = futures_util::SinkExt::send(&mut ws, r).await;
+                        None
+                    };
+                    if let Some(r) = reply {
+                        let _ = futures_util::SinkExt::send(&mut ws, r).await;
+                    }
                 }
             }
         });
@@ -999,6 +1129,7 @@ mod tests {
             Event::Connecting { .. } => "connecting".into(),
             Event::Connected => "connected".into(),
             Event::Disks { .. } => "disks".into(),
+            Event::ContainerLabels { .. } => "labels".into(),
         });
     }
 
@@ -1010,6 +1141,119 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("condition never became true");
+    }
+
+    #[test]
+    fn container_labels_need_an_0_4_1_agent() {
+        assert!(agent_lacks_container_labels(Some("0.4.0")));
+        assert!(agent_lacks_container_labels(Some("v0.3.4")));
+        assert!(agent_lacks_container_labels(Some("0.2.9")));
+        assert!(!agent_lacks_container_labels(Some("0.4.1")));
+        assert!(!agent_lacks_container_labels(Some("0.4.1-rc1")));
+        assert!(!agent_lacks_container_labels(Some("0.5.0")));
+        assert!(!agent_lacks_container_labels(Some("1.0.0+build.7")));
+        // Unknown is not old: the session asks once and stops on silence.
+        for v in [None, Some(""), Some("dev"), Some("0.4"), Some("1.2.x")] {
+            assert!(!agent_lacks_container_labels(v), "{v:?}");
+        }
+    }
+
+    /// A 0.4.0 agent reports its version and never answers the labels call:
+    /// the 0.4.1 client must not ask it, and must stay on one connection.
+    #[tokio::test]
+    async fn an_0_4_0_agent_is_never_asked_for_container_labels() {
+        let (addr, saw) = fake_agent_with(false, false, Some("0.4.0"), 0).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        let task = tokio::spawn(run_with_kill(cfg, None, |_| {}));
+        let count = saw.clone();
+        // 70 ticks: past the 30-tick labels cadence twice.
+        wait_for(|| count.lock().unwrap().metrics >= 70).await;
+        task.abort();
+        let agent = saw.lock().unwrap();
+        assert_eq!(
+            agent.labels, 0,
+            "an 0.4.0 agent must not be asked for labels"
+        );
+        assert_eq!(agent.connections, 1, "the session must not reconnect");
+    }
+
+    /// An agent with no readable version that ignores the call (an old build
+    /// without the field): asked once, one reconnect, then never asked again.
+    #[tokio::test]
+    async fn a_silent_agent_is_asked_for_labels_once_and_then_left_alone() {
+        let (addr, saw) = fake_agent_with(false, false, None, 0).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.backoff_min = Duration::from_millis(10);
+        let task = tokio::spawn(run_with_kill(cfg, None, |_| {}));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 70).await;
+        task.abort();
+        let agent = saw.lock().unwrap();
+        assert_eq!(agent.labels, 1, "one unanswered try, then never again");
+        assert!(
+            agent.connections <= 2,
+            "at most one reconnect: saw {}",
+            agent.connections
+        );
+    }
+
+    /// A 0.4.1 agent that answers the labels call after the deadline: the late
+    /// frame must never be read as the next request's reply. One reconnect,
+    /// then the client stops asking, and metrics keep flowing.
+    #[tokio::test]
+    async fn a_late_labels_reply_is_never_read_as_the_next_reply() {
+        use tokio::sync::mpsc::unbounded_channel;
+        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 400).await;
+        let mut cfg = ClientConfig::new(
+            format!("ws://{addr}/ws"),
+            Some("late-reply-test-token".into()),
+        );
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.backoff_min = Duration::from_millis(10);
+        let (tx, mut rx) = unbounded_channel::<String>();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            if let Event::Disconnected { reason, .. } = ev {
+                let _ = tx.send(reason);
+            }
+        }));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 70).await;
+        task.abort();
+        let mut reasons = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            reasons.push(r);
+        }
+        assert!(
+            reasons.iter().all(|r| r.contains("get_container_labels")),
+            "a late labels frame was misread as another reply: {reasons:?}"
+        );
+        assert!(reasons.len() <= 1, "at most one reconnect: {reasons:?}");
+        assert_eq!(
+            saw.lock().unwrap().labels,
+            1,
+            "asked once, then never again"
+        );
+    }
+
+    /// An 0.4.1 agent answers, so labels keep flowing every 30 ticks.
+    #[tokio::test]
+    async fn an_0_4_1_agent_is_asked_for_labels_on_the_cadence() {
+        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 0).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        let task = tokio::spawn(run_with_kill(cfg, None, |_| {}));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 70).await;
+        task.abort();
+        let agent = saw.lock().unwrap();
+        assert!(agent.labels >= 3, "ticks 0, 30, 60: saw {}", agent.labels);
+        assert_eq!(agent.connections, 1);
     }
 
     #[tokio::test]

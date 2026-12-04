@@ -164,6 +164,7 @@ strings! {
     HintPasteToken => ("paste the agent token", "粘贴代理令牌", "貼上代理程式權杖"),
     AccessAgentToken => ("Agent token", "代理令牌", "代理程式權杖"),
     BtnTest => ("Test", "测试", "測試"),
+    TestPassed => ("tested", "已测试", "已測試"),
     BtnSaveConnect => ("Save and connect", "保存并连接", "儲存並連線"),
     BtnUsePairingCode => ("Use a pairing code", "使用配对码", "使用配對碼"),
     HoverUsePairingCode => (
@@ -286,6 +287,12 @@ strings! {
     HoverConnectOnce => ("connect once to {}", "连接一次 {}", "連線一次 {}"),
     AccessNewSourceName => ("New source name", "新来源名称", "新來源名稱"),
     AccessNewSourceUrl => ("New source URL", "新来源 URL", "新來源 URL"),
+    AccessNewSourceToken => ("New source token", "新来源令牌", "新來源權杖"),
+    HintAddToken => (
+        "paste the agent token now, or add and paste it later",
+        "可在此粘贴代理令牌，也可先添加之后再粘贴",
+        "可在此貼上代理程式權杖，也可先新增之後再貼上"
+    ),
     HintUrlShort => ("ws://host:port/ws", "ws://host:port/ws", "ws://host:port/ws"),
     BtnAdd => ("Add", "添加", "新增"),
     AddedSource => ("added {}", "已添加 {}", "已新增 {}"),
@@ -333,6 +340,11 @@ strings! {
         "还没有来源；请在“来源”中添加",
         "還沒有來源；請在「來源」中新增"
     ),
+    TokenGateNoCredential => (
+        "the token field unlocks once there is a source: add the first host under Sources, then paste its token here",
+        "有来源后才能填写令牌：请先在“来源”中添加第一台主机，再回到此处粘贴其令牌",
+        "有來源後才能填寫權杖：請先在「來源」中新增第一台主機，再回到此處貼上其權杖"
+    ),
     LabelAgentUrl => ("Agent URL", "代理 URL", "代理程式 URL"),
     LabelAgentVersion => ("Agent version", "代理版本", "代理程式版本"),
     AgentVersionUnknown => ("unknown", "未知", "未知"),
@@ -359,6 +371,11 @@ strings! {
         "token used for this session only, store failed: {}",
         "令牌仅在本次会话中使用，存储失败：{}",
         "權杖僅在本次工作階段中使用，儲存失敗：{}"
+    ),
+    TokenNotStored => (
+        "the credential store refused the token, so it was NOT saved: {} — enter it again in Connection once this source is active",
+        "凭据存储拒绝了该令牌，因此未保存：{} — 待此来源设为当前后，请在“连接”中重新输入",
+        "認證存放區拒絕了該權杖，因此未儲存：{} — 待此來源設為目前後，請在「連線」中重新輸入"
     ),
     UpdatesNeverChecked => ("never checked", "从未检查", "從未檢查"),
     UpdatesChecking => ("checking…", "正在检查…", "正在檢查…"),
@@ -417,6 +434,7 @@ strings! {
     FactsWritten => ("written {}", "写入 {}", "寫入 {}"),
     FactsStarted => ("started {}", "启动于 {}", "啟動於 {}"),
     FactsCwd => ("cwd {}", "工作目录 {}", "工作目錄 {}"),
+    FactsWorkload => ("workload {}", "工作负载 {}", "工作負載 {}"),
     ChildrenHeader => ("children:", "子进程：", "子處理程序："),
     MoreCount => ("+{} more", "另有 {} 个", "另有 {} 個"),
     ThreadHeader => ("TID Name S CPU", "TID 名称 S CPU", "TID 名稱 S CPU"),
@@ -562,6 +580,12 @@ strings! {
 
     // ---- Workload roll-up -------------------------------------------------
     ColPids => ("PIDs", "进程数", "處理程序數"),
+    HoverContainerCreated => ("created {}", "创建于 {}", "建立於 {}"),
+    HoverUnresolvedContainer => (
+        "name not resolved yet; the runtime did not report this container",
+        "尚未解析名称：容器运行时未报告此容器",
+        "尚未解析名稱：容器執行環境未回報此容器"
+    ),
     HoverClearWorkload => (
         "clear the workload filter",
         "清除工作负载筛选",

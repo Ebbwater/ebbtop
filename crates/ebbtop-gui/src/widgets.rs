@@ -87,7 +87,9 @@ pub fn bar_rule_color() -> Color32 {
 }
 
 /// Colour blend, re-exported so the widget tests can keep asserting the bar
-/// derivations against it.
+/// derivations against it. Test-only now that the graph lines take their
+/// direction from the palette.
+#[cfg(test)]
 pub use crate::theme::lerp;
 
 /// Green -> amber -> red as `frac` goes 0 -> 1 (btop's default gradient), from
@@ -171,8 +173,12 @@ pub fn graph_with_gaps(
         );
     }
     if n > 1 {
+        let pal = crate::theme::active();
         if let Some(solid) = color {
-            let bright = lerp(solid, Color32::WHITE, 0.45);
+            // The direction is the palette's: white on a dark page, `text` on a
+            // light one, where lightening an already-dark hue leaves the line at
+            // 2.38:1 against the page (issue #49).
+            let bright = pal.graph_line(solid, 0.45);
             let mut pts = Vec::with_capacity(n);
             for (k, v) in vals[vals.len() - n..].iter().enumerate() {
                 let frac = (*v / max).clamp(0.0, 1.0) as f32;
@@ -188,7 +194,7 @@ pub fn graph_with_gaps(
                 let slot = slots - n + k;
                 let cx = rect.left() + (slot as f32 + 0.5) * w;
                 let cur = pos2(cx, rect.bottom() - rect.height() * frac);
-                let bright = lerp(heat(frac), Color32::WHITE, 0.35);
+                let bright = pal.graph_line(heat(frac), 0.35);
                 if let Some(p0) = prev {
                     p.line_segment([p0, cur], Stroke::new(1.5, bright));
                 }
@@ -830,6 +836,62 @@ mod tests {
                 text_on_sel >= 4.5,
                 "{}: selected-row text {text_on_sel:.2}:1 is below AA",
                 b.id
+            );
+        }
+        theme::set_active(theme::DARK, false);
+    }
+
+    /// Graph value polylines are a graphical object the user reads against the
+    /// page, so 1.4.11's 3:1 floor applies to them per theme (issue #49). The
+    /// direction is the palette's own: `dark` and `contrast` lift each series
+    /// hue toward white, `light` pushes it toward the text colour. Measured on
+    /// the two stops the app actually paints — the fixed-colour polyline at
+    /// 45% and the per-point `heat()` polyline at 35% — against the page and
+    /// the panel the graph sits on. `light` measured 2.38:1 before the
+    /// direction existed; the pinned numbers below are the post-fix audit.
+    #[test]
+    fn wcag_non_text_contrast_for_graph_lines() {
+        for b in theme::BUILTIN {
+            let p = b.palette;
+            let want_dir = match b.id {
+                "light" => theme::GraphLine::TowardText,
+                _ => theme::GraphLine::TowardWhite,
+            };
+            assert_eq!(p.graph_dir, want_dir, "{}: graph-line direction", b.id);
+            let series = [
+                ("cpu", p.cpu),
+                ("mem", p.mem),
+                ("gpu", p.gpu),
+                ("disk", p.disk),
+            ];
+            for (name, hue) in series {
+                for (t, what) in [(0.45, "fixed polyline"), (0.35, "heat polyline")] {
+                    let line = p.graph_line(hue, t);
+                    for (surface, surface_bg) in [("page", p.bg), ("panel", p.box_fill)] {
+                        let r = contrast(line, surface_bg);
+                        assert!(
+                            r >= 3.0,
+                            "{}: {name} {what} on the {surface}: {r:.2}:1 is below 3:1",
+                            b.id
+                        );
+                    }
+                }
+            }
+            // The pinned ratio per theme: the worst series hue against the page.
+            let worst = series
+                .iter()
+                .map(|(_, hue)| contrast(p.graph_line(*hue, 0.45), p.bg))
+                .fold(f64::MAX, f64::min);
+            let want = match b.id {
+                "dark" => 10.91,
+                "light" => 10.19,
+                "contrast" => 15.00,
+                other => panic!("theme {other} ships without a pinned graph-line ratio"),
+            };
+            pin(
+                &format!("{} / worst graph line on the page", b.id),
+                worst,
+                want,
             );
         }
         theme::set_active(theme::DARK, false);

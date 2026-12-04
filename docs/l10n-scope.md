@@ -21,14 +21,14 @@ missing locale is a compile error rather than a silent English fallback.
 | Surface | Where |
 | --- | --- |
 | Onboarding wizard: introduction, manual-entry hints, fields, Test / Save and connect / Use a pairing code / Skip, the Save gate, paired-credential and connected notes | `onboarding()`, `onboard_test()`, `onboard_save()`, `onboard_begin_pair()`, `onboard_paired()`, `validate_source()` |
-| Settings: title, every tab label, every label/button/hint/tooltip/status line on Sources, Display, Theme, Connection and Updates, the Settings button's shortcut tooltip, the agent-version chip on the active source row and the unknown word, and the font license notice | `settings()`, `settings_sources()`, `settings_display()`, `settings_theme()`, `settings_connection()`, `settings_updates()`, `save_settings()`, `font_notice()` |
+| Settings: title, every tab label, every label/button/hint/tooltip/status line on Sources (including the add row's Name / URL / Token fields and `Add`), Display, Theme, Connection (including the credential-gate reason) and Updates, the Settings button's shortcut tooltip, the agent-version chip on the active source row and the unknown word, and the font license notice | `settings()`, `settings_sources()`, `settings_display()`, `settings_theme()`, `settings_connection()`, `settings_updates()`, `save_settings()`, `commit_new_source()`, `font_notice()` |
 | Settings → Theme: the intro line, the three built-in theme names, the two notes (user themes are not contrast-checked; a file named like a built-in replaces it), the folder hint, Open theme folder / Reload / Save as file, the reload and save confirmations, and the theme-file error line | `settings_theme()` |
 | Discovery scanner: scan/cancel controls, the honest scope limit, the empty state, the per-agent row and "use this host" | `discovery::Discovery::draw()` |
 | Pairing prompt: title, address hint, code field and its accessible name, Pair / Cancel, the busy state, and every classified pairing refusal | `discovery::Pairing::draw()`, `l10n::pair_failure_keys` |
 | Kill confirmation and its outcome: dialog title, the whole consequence sentence, TERM / INT / Cancel, the queue note and the agent's success/refusal note | `kill_dialog()`, `queue_kill()`, `status_bar()` |
 | Status bar: connection state word, host / no-source label, the agent-version chip and its unknown word, age and its tooltip (lag, sample time, tick p95, reconnects), down-and-retry and attempt notes, the update prompt, Settings / Dense / source-picker labels | `status_bar()` |
 | Top panels: CPU, GPU, memory, network and disk titles, cores / load / uptime, meter labels (Used, Swap, Load, VRAM), interface and disk pickers, peak lines, "measuring", "waiting for data" | `cpu_box()`, `gpu_box()`, `mem_box()`, `net_box()`, `disk_box()` |
-| Workload roll-up and the workload chip: title, its column headers (each is also a sort header — the `▲`/`▼` glyph is appended to the same string, so no new key), and the chip's painted close affordance | `workloads_box()`, `proc_box()` |
+| Workload roll-up and the workload chip: title, its column headers (each is also a sort header — the `▲`/`▼` glyph is appended to the same string, so no new key), the row's unresolved-name hover, and the chip's painted close affordance | `workloads_box()`, `proc_box()`, `workload_display()` |
 | Process table and detail pane: filter, count, chip, sample time, column headers, Kill / Copy and the facts rows, children/thread blocks, empty states, and the read-only explanation ("detail unavailable for a read-only paired token", the same reason on the disabled Kill action) | `proc_box()`, `proc_detail_box()`, `kill_gate()` |
 | Updater dialogs (updater builds only): available / downloading / ready / failed, their bodies, Download update / Later / Restart / Check again, and the status-bar prompt | `update_dialog()`, `settings_updates()`, `status_bar()` |
 | GUI-facing support and log actions: "Open logs" failures and the support-summary copy note | `store::open_logs()`, `support_summary_action()`, `open_logs_note()` |
@@ -40,8 +40,8 @@ missing locale is a compile error rather than a silent English fallback.
 - `config.json` keys and values, keyring service/account names, `EBBTOP_TOKEN`
   and other environment-variable names;
 - raw painted data: hostnames, process names, users, commands, arguments,
-  cwd/exe paths, interface and disk names, GPU models, thread names, PIDs and
-  every numeric field;
+  cwd/exe paths, interface and disk names, GPU models, thread names, PIDs,
+  container names and container image references, and every numeric field;
 - the support summary (`support_summary_text` / `ebbtop-support.txt`), the log
   lines (`probe <tag>: <detail>`, `pair <tag>: <detail>`, update notes) and
   `Diagnosis.detail` / `PairError.detail` — the scrubbed raw error chains — so

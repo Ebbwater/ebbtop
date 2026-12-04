@@ -16,7 +16,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 NOTICES_SRC="$ROOT/THIRD-PARTY-NOTICES"
 ARCHIVE="${EBBTOP_ARCHIVE:-$ROOT/dist/ebbtop-agent-linux-x86_64.tar.gz}"
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/ebbtop-agent"
+# The release artifact's source binary: the low-glibc-floor build, matching
+# package-agent.sh. A host `cargo build --release` is a different binary with a
+# higher floor and package-agent.sh refuses to package it.
+BIN="${EBBTOP_AGENT_FLOOR_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/linux-glibc-floor/release/ebbtop-agent}"
 MODE=all
 
 case "${1:-}" in
@@ -560,10 +563,15 @@ case_source_parity() {
   }
 
   FIXHOME="$WORK/home-parity-base"; rm -rf "$FIXHOME"; mkdir -p "$FIXHOME"
+  : > "$STATE/cargo.log"
   run_source "$base" "$FIXHOME" > "$base_out" 2>&1 || fail "$name" "base script failed: $(cat "$base_out")"
   local snap_base; snap_base="$(masked_snapshot "$FIXHOME")"
+  # The base script's own line, recorded before the candidate runs: the two are
+  # allowed to differ ONLY in the release feature set (see the assertion below).
+  local base_cargo; base_cargo="$(sort -u "$STATE/cargo.log")"
 
   FIXHOME="$WORK/home-parity-cand"; rm -rf "$FIXHOME"; mkdir -p "$FIXHOME"
+  : > "$STATE/cargo.log"
   run_source "$cand" "$FIXHOME" > "$cand_out" 2>&1 || fail "$name" "candidate script failed: $(cat "$cand_out")"
   local snap_cand; snap_cand="$(masked_snapshot "$FIXHOME")"
 
@@ -573,10 +581,19 @@ case_source_parity() {
           <(sed -E 's/[0-9a-f]{64}/<token>/g; s#repo-(base|cand)#<repo>#g; s#home-parity-(base|cand)#<home>#g' "$cand_out") \
     || fail "$name" "installer output differs from base"
   local cargo_args; cargo_args="$(sort -u "$STATE/cargo.log")"
-  [[ "$cargo_args" == "build --release --locked -p ebbtop-agent --no-default-features --features gpu" ]] \
-    || fail "$name" "cargo was not called with the base build line: $cargo_args"
-  [[ "$(wc -l < "$STATE/cargo.log")" == 2 ]] || fail "$name" "expected one cargo build per script, saw $(wc -l < "$STATE/cargo.log")"
-  note "both scripts called: cargo $cargo_args"
+  # The candidate is expected to name the podman db feature explicitly: the
+  # release build lines are `--no-default-features`, so leaving it out of the
+  # named set ships an agent that cannot read db.sql. Everything else in the
+  # line must still match the base script's exactly.
+  local want="build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db"
+  [[ "$cargo_args" == "$want" ]] \
+    || fail "$name" "candidate did not build with the shipped feature set: $cargo_args"
+  local base_want="build --release --locked -p ebbtop-agent --no-default-features --features gpu"
+  [[ "$base_cargo" == "$base_want" ]] \
+    || fail "$name" "base script did not build with its historical line: $base_cargo"
+  [[ "$(wc -l < "$STATE/cargo.log")" == 1 ]] || fail "$name" "expected one cargo build per script, saw $(wc -l < "$STATE/cargo.log")"
+  note "base called: cargo $base_cargo"
+  note "candidate called: cargo $cargo_args (the shipped feature set)"
   note "both scripts produced the same home layout (tokens masked) and the same output"
 
   # --rollback parity: same .bak handling and same output in both scripts.
@@ -621,7 +638,7 @@ case_source_parity() {
   done
   chmod 755 "$STUB/cargo" "$STUB/git"
   RUN_PATH="$saved_path"
-  pass "$name" "no-arg and --rollback output/layout match the base script, same cargo build line, no-.bak failure identical; unknown flag fails loudly without building or writing"
+  pass "$name" "no-arg and --rollback output/layout match the base script, the candidate builds with the shipped feature set, no-.bak failure identical; unknown flag fails loudly without building or writing"
 }
 
 # ===========================================================================
@@ -870,14 +887,34 @@ case_packaging() {
   grep -q 'wrong ELF machine' "$out" || fail "$name" "wrong-machine refusal unclear: $(cat "$out")"
   note "wrong ELF machine refused: $(grep 'wrong ELF machine' "$out")"
 
+  # a GLIBC floor above the promised one is refused: the floor is a shipped
+  # claim (the installer gate and the README advertise it), and a host-built
+  # binary is exactly the artifact that produced the 2.39 refusal this release
+  # fixes. The control is the real host build, so the refusal is measured
+  # against a genuine high-floor ELF rather than a patched fixture.
+  local hostbin="$WORK/host-build-ebbtop-agent"
+  if [ -x "$ROOT/target/release/ebbtop-agent" ]; then
+    cp "$ROOT/target/release/ebbtop-agent" "$hostbin"
+  else
+    note "no host target/release/ebbtop-agent to test the high-floor refusal with; skipping"
+  fi
+  if [ -x "$hostbin" ]; then
+    if EBBTOP_AGENT_BIN="$hostbin" bash "$ROOT/deploy/linux/package-agent.sh" > "$out" 2>&1; then
+      fail "$name" "packager accepted a host build above the 2.31 floor (floor $(objdump -T "$hostbin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1))"
+    fi
+    grep -q 'above the 2.31 floor' "$out" || fail "$name" "high-floor refusal unclear: $(cat "$out")"
+    note "host build refused: $(grep 'refusing to package' "$out" | head -1)"
+  fi
+
   # a clean package twice must produce the same tarball sha256
   bash "$ROOT/deploy/linux/package-agent.sh" > "$out" 2>&1 || fail "$name" "clean packaging failed: $(cat "$out")"
   sha_a="$(sed -n 's/^package-agent: sha256 //p' "$out")"
+  grep -q 'package-agent: glibc floor GLIBC_' "$out" || fail "$name" "the packager did not report the measured floor: $(cat "$out")"
   bash "$ROOT/deploy/linux/package-agent.sh" > "$out" 2>&1 || fail "$name" "second clean packaging failed: $(cat "$out")"
   sha_b="$(sed -n 's/^package-agent: sha256 //p' "$out")"
   [[ -n "$sha_a" && "$sha_a" == "$sha_b" ]] || fail "$name" "tarball is not reproducible: $sha_a vs $sha_b"
   note "two clean runs produced the same tarball sha256 $sha_a"
-  pass "$name" "dirty tree, non-ELF and wrong-ELF-machine binaries refused; two clean packaging runs produced the same sha256"
+  pass "$name" "dirty tree, non-ELF, wrong-ELF-machine and above-floor binaries refused; two clean packaging runs produced the same sha256"
 }
 
 # ===========================================================================

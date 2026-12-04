@@ -1,6 +1,6 @@
 [package]
 name = "ebbtop-agent"
-version = "0.4.0"
+version = "0.4.1"
 authors = ["Ebbwater"]
 description = "EbbTop agent daemon. Serves host metrics over WebSocket (tailnet-only)."
 edition = "2024"
@@ -15,7 +15,7 @@ name = "ebbtop_agent"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "process", "time"] }
 axum = { version = "0.7", features = ["ws", "macros"] }
 axum-server = { version = "0.7" }
 sysinfo = { version = "0.37", features = ["network", "disk", "component"] }
@@ -32,10 +32,25 @@ anyhow = "1"
 hostname = "0.3"
 prost = "0.14"
 time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
+# Read podman's storage database read-only. Bundled SQLite so the agent stays
+# one static binary; it compiles C, so it is a feature rather than
+# unconditional and `--no-default-features` must keep building.
+#
+# Linux only, by target: the database is `<XDG_DATA_HOME>/containers/storage/
+# db.sql` and the whole workload attribution it feeds is cgroup-based, which
+# macOS does not have. The `podman-db` feature stays declared on every platform
+# so a build line may name it unconditionally; the Linux release artifact does
+# (deploy/linux/build-agent-glibc-floor.sh), the macOS builds do not need to.
+# `containers_db` gates on `all(feature, target_os = "linux")` to match.
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 
 [features]
-default = ["gpu"]
+default = ["gpu", "podman-db"]
 gpu = ["gfxinfo", "nvml-wrapper"]
+# Container-name fallback for hosts whose unit hardening breaks `podman ps`.
+podman-db = ["rusqlite"]
 logging = ["tracing", "tracing-subscriber"]
 
 [build-dependencies]

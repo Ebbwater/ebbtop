@@ -2,6 +2,13 @@
 # Build the x86-64 Linux release asset for the agent:
 #   dist/ebbtop-agent-linux-x86_64.tar.gz
 #
+# The binary packaged here is the LOW-GLIBC-FLOOR build produced by
+# deploy/linux/build-agent-glibc-floor.sh (target/linux-glibc-floor/release),
+# not the plain host `cargo build`: a host build imports GLIBC_2.39 symbols and
+# refuses Debian 12, Ubuntu 22.04 and Raspberry Pi OS bookworm. With no
+# EBBTOP_AGENT_BIN this script builds that artifact itself and refuses if the
+# measured floor is above MAX_GLIBC_FLOOR.
+#
 # Members are exactly: ebbtop-agent, install-agent.sh, ebbtop-agent.service,
 # BUILD, SHA256SUMS. Nothing else is packaged: no agent.env, no token, no key,
 # no path, no hostname, no bind address.
@@ -11,7 +18,7 @@
 # members are sorted, all mtimes are the commit time and tar ids are 0/0.
 #
 # Usage: bash deploy/linux/package-agent.sh
-#   EBBTOP_AGENT_BIN  package this binary instead of the cargo release build
+#   EBBTOP_AGENT_BIN  package this binary instead of the floor build
 #                     (used by the test harness to prove the ELF refusals)
 set -euo pipefail
 
@@ -20,8 +27,15 @@ cd "$ROOT"
 
 NAME=ebbtop-agent-linux-x86_64
 TARGET_TRIPLE=x86_64-unknown-linux-gnu
+# The floor this artifact promises. Debian 11 / Ubuntu 20.04 ship 2.31, so a
+# package built against it installs on every glibc host from 2020 onward.
+MAX_GLIBC_FLOOR="${EBBTOP_MAX_GLIBC_FLOOR:-2.31}"
+# build-agent-glibc-floor.sh always writes under $ROOT/target, whatever
+# CARGO_TARGET_DIR says, so read it from there (a mismatch used to die with "the
+# floor build did not produce").
+FLOOR_TARGET_DIR="$ROOT/target/linux-glibc-floor"
 DIST="$ROOT/dist"
-BIN="${EBBTOP_AGENT_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/ebbtop-agent}"
+BIN="${EBBTOP_AGENT_BIN:-$FLOOR_TARGET_DIR/release/ebbtop-agent}"
 MEMBERS=(BUILD SHA256SUMS ebbtop-agent ebbtop-agent.service install-agent.sh THIRD-PARTY-NOTICES)
 PAYLOAD=(BUILD ebbtop-agent ebbtop-agent.service THIRD-PARTY-NOTICES)
 
@@ -41,11 +55,16 @@ EPOCH="$(git log -1 --format=%ct)"
 [ -d deploy/linux ] || die "deploy/linux is missing"
 
 # --- binary ----------------------------------------------------------------
-if [[ ! -f "$BIN" ]]; then
-  [[ -n "${EBBTOP_AGENT_BIN:-}" ]] && die "EBBTOP_AGENT_BIN=$BIN does not exist"
-  command -v cargo >/dev/null 2>&1 || die "no binary at $BIN and cargo is not on PATH"
-  log "building $BIN"
-  ( cd "$ROOT" && cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu ) >&2
+# Always (re)build unless a binary is named explicitly: a floor binary left in
+# target/ from an earlier commit would otherwise be packaged under this
+# commit's BUILD stamp. The container build is incremental, so a rebuild of an
+# unchanged tree is quick.
+if [[ -n "${EBBTOP_AGENT_BIN:-}" ]]; then
+  [[ -f "$BIN" ]] || die "EBBTOP_AGENT_BIN=$BIN does not exist"
+else
+  log "building the low-glibc-floor artifact"
+  bash "$ROOT/deploy/linux/build-agent-glibc-floor.sh" >&2
+  [[ -x "$BIN" ]] || die "the floor build did not produce $BIN"
 fi
 [ -x "$BIN" ] || die "$BIN is not executable"
 
@@ -66,8 +85,33 @@ command -v objdump >/dev/null 2>&1 || die "objdump (binutils) is required for th
 GLIBC_FLOOR="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
 [[ -n "$GLIBC_FLOOR" ]] || die "cannot measure the GLIBC_* symbol version floor of $BIN"
 
+# The floor is a shipped claim: the installer gate and the README advertise it,
+# so a binary that needs a newer C library must not be packaged as this asset.
+# Compare the complete version, not its first component: 2.31 vs 2.4 sorts as
+# 2.31 > 2.4 under `sort -V`, and a false pass here is what makes an install
+# fail at load time on the host.
+floor_le() {
+  [[ "$1" == "$2" ]] && return 0
+  [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$1" ]]
+}
+floor_le "${GLIBC_FLOOR#GLIBC_}" "$MAX_GLIBC_FLOOR" \
+  || die "refusing to package $BIN: it needs glibc ${GLIBC_FLOOR#GLIBC_}, above the $MAX_GLIBC_FLOOR floor this release promises.
+  A host build (cargo build --release) imports this host's glibc. Build the
+  low-floor artifact instead: bash deploy/linux/build-agent-glibc-floor.sh"
+
+# The release agent must carry the podman db reader (the `podman-db` feature):
+# `--no-default-features` on a build line silently drops it, and the shipped
+# agent then cannot name rootless containers under its own hardened unit. The
+# reader's query is a literal in the binary, so its absence is detectable.
+if [ "${EBBTOP_ALLOW_NO_PODMAN_DB:-0}" != 1 ] && ! grep -aq 'PRAGMA query_only = ON' "$BIN"; then
+  die "$BIN was built without the podman-db feature (no db reader inside); rebuild with --features gpu,podman-db"
+fi
+
 VERSION="$("$BIN" --version | awk '{print $2}')"
 [[ -n "$VERSION" ]] || die "refusing to package $BIN: --version printed no version"
+WANT_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+[[ "$VERSION" == "$WANT_VERSION" ]] \
+  || die "refusing to package $BIN: it reports version $VERSION, but this tree is $WANT_VERSION (a stale build?)"
 
 # --- stage ----------------------------------------------------------------
 mkdir -p "$DIST"

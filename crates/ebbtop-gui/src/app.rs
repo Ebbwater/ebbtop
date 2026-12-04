@@ -1,6 +1,7 @@
 //! The window. Reads shared `State`, which the client task updates.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -70,6 +71,55 @@ fn gaps_of(st: &State) -> Vec<(u64, u64)> {
 
 fn point_times(points: &[Point]) -> Vec<u64> {
     points.iter().map(|p| p.0).collect()
+}
+
+/// Prefer a resolved container name over `libpod-<id>`. The full id stays in
+/// the hover text alongside the image.
+///
+/// A container the agent could not resolve keeps its short-id label. When the
+/// agent *did* answer (a non-empty label map) and this id is absent from it, the
+/// hover says so explicitly: the container is probably gone from the runtime
+/// since the last 30 s refresh, and a bare label would read as "this is a
+/// container named libpod-…". With no label map at all — an agent that predates
+/// the call, or a host with no container runtime — there is nothing to report
+/// and the hover stays empty, which is today's behaviour.
+fn workload_display(key: &str, st: &State, loc: Locale) -> (String, String) {
+    let Some(id) = key.strip_prefix("libpod-") else {
+        return (view::workload_label(key), String::new());
+    };
+    if let Some(label) = st.container_labels.get(id)
+        && !label.name.is_empty()
+    {
+        let mut hover = id.to_string();
+        if !label.image.is_empty() {
+            hover.push_str(&format!(" ({})", label.image));
+        }
+        if let Some(created) = view::created_date(label.created) {
+            hover.push_str(" · ");
+            hover.push_str(&l10n::fmt(loc, Key::HoverContainerCreated, &[&created]));
+        }
+        return (label.name.clone(), hover);
+    }
+    if st.container_labels.is_empty() {
+        (view::workload_label(key), String::new())
+    } else {
+        (
+            view::workload_label(key),
+            format!("{id} · {}", l10n::text(loc, Key::HoverUnresolvedContainer)),
+        )
+    }
+}
+
+/// The workload a process row belongs to, for the detail inspector. `None` for
+/// the host itself: the pane already shows a hostname, so an extra "(host)"
+/// token is noise. A container resolves to its name, everything else to the
+/// same compact unit/scope label the tables use.
+fn workload_fact(cgroup: &str, st: &State, loc: Locale) -> Option<(String, String)> {
+    let key = view::workload_key(cgroup);
+    if key.is_empty() {
+        return None;
+    }
+    Some(workload_display(&key, st, loc))
 }
 
 /// The GPU box is omitted entirely on hosts without a usable GPU.
@@ -337,11 +387,23 @@ pub struct App {
     settings_msg: Option<String>,
     source_name_edit: String,
     source_url_edit: String,
+    /// Token typed in the Sources add row. Never rendered, never logged: it
+    /// goes to the OS credential store under the new source's name and is
+    /// cleared either way once `Add` has run.
+    source_token_edit: String,
     source_msg: Option<String>,
+    /// Sources tab: normalized URL of every source whose own `Test` came back
+    /// green this session. Session-only by design (issue 39 comment): a
+    /// persisted "verified" flag would survive a token rotation on the agent.
+    /// Shown as the per-source "tested" mark; it no longer gates the Connection
+    /// tab, which opens as soon as a source exists.
+    source_test_ok: HashSet<String>,
     /// Last failed Test for a saved source (Sources tab), classified.
     source_failure: Option<client::Diagnosis>,
-    /// In-flight connection test (Settings Sources tab).
+    /// In-flight connection test (Settings Sources tab) and the normalized URL
+    /// it was started for, so a green result can be recorded per source.
     test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    test_for: Option<String>,
     testing: bool,
     onboard: Option<Onboard>,
     kill_confirm: Option<KillConfirm>,
@@ -579,9 +641,12 @@ impl App {
             settings_msg: None,
             source_name_edit: String::new(),
             source_url_edit: String::new(),
+            source_token_edit: String::new(),
             source_msg: None,
+            source_test_ok: HashSet::new(),
             source_failure: None,
             test_rx: None,
+            test_for: None,
             testing: false,
             onboard: if first_run {
                 Some(Onboard::default())
@@ -2031,12 +2096,19 @@ impl App {
                             (None, None) => {}
                         }
                         ui.label(RichText::new(mem.join(" · ")).monospace().color(w::dim()));
-                        // Facts row 3: origin.
+                        // Facts row 3: origin, plus the workload boundary the
+                        // process belongs to so a container row names itself
+                        // here too, not only in the table.
                         let mut origin = vec![l10n::fmt(
                             loc,
                             Key::FactsStarted,
                             &[&local_datetime(p.start_time)],
                         )];
+                        if let Some(r) = row.as_ref()
+                            && let Some((label, _)) = workload_fact(&r.cgroup, st, loc)
+                        {
+                            origin.push(l10n::fmt(loc, Key::FactsWorkload, &[&label]));
+                        }
                         if let Some(cwd) = p.working_directory.as_ref().filter(|c| !c.is_empty()) {
                             origin.push(l10n::fmt(loc, Key::FactsCwd, &[cwd]));
                         }
@@ -2214,7 +2286,11 @@ impl App {
                 // the process table's two memory columns share `SortKey::Mem`.
                 let mut sort = (self.wl_sort, self.wl_desc);
                 let mut groups = st.workloads.clone();
-                view::sort_workloads(&mut groups, sort.0, sort.1);
+                // Sort by the name the cell draws: a container the agent
+                // resolved sorts under its container name, not its id.
+                view::sort_workloads_by(&mut groups, sort.0, sort.1, &|key| {
+                    workload_display(key, st, loc).0
+                });
                 let mut tb = TableBuilder::new(ui)
                     .id_salt("workloads-table")
                     .striped(true)
@@ -2298,10 +2374,12 @@ impl App {
                             };
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
-                                ui.label(mono(
-                                    view::workload_label(&g.key),
+                                let (label, hover) = workload_display(&g.key, st, loc);
+                                ui.add(egui::Label::new(mono(
+                                    label,
                                     if active { w::accent() } else { w::text() },
-                                ));
+                                )))
+                                .on_hover_text(hover);
                             });
                             row.col(|ui| {
                                 ui.label(mono(g.pids.to_string(), w::dim()));
@@ -2356,7 +2434,10 @@ impl App {
             };
             let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
             let idx = {
-                let mut v = view::select_rows(&p.rows, &self.filter, self.sort, self.desc);
+                let mut v =
+                    view::select_rows_by(&p.rows, &self.filter, self.sort, self.desc, &|key| {
+                        workload_display(key, st, loc).0
+                    });
                 if let Some(w) = &self.workload_filter {
                     v.retain(|&i| st.row_workload.get(i).is_some_and(|k| k == w));
                 }
@@ -2392,7 +2473,9 @@ impl App {
                     .color(w::dim()),
                 );
                 if let Some(wk) = &self.workload_filter {
-                    let label = view::workload_label(wk);
+                    // The chip names the group the way its row does: a
+                    // resolved container name, not the libpod id.
+                    let label = workload_display(wk, st, loc).0;
                     let chip = l10n::fmt(loc, Key::WorkloadChip, &[&label]);
                     let resp = ui
                         .add(
@@ -2652,10 +2735,10 @@ impl App {
                                 ui.label(mono(view::bytes(r.mem_bytes), w::dim()));
                             });
                             row.col(|ui| {
-                                ui.label(mono(
-                                    view::workload_label(row_wk.unwrap_or("")),
-                                    w::dim(),
-                                ));
+                                let (label, hover) =
+                                    workload_display(row_wk.unwrap_or(""), st, loc);
+                                ui.add(egui::Label::new(mono(label, w::dim())))
+                                    .on_hover_text(hover);
                             });
                         }
                         if row.response().clicked() {
@@ -2752,6 +2835,10 @@ impl App {
         if idx >= self.cfg.sources.len() {
             return;
         }
+        // A removed host's green Test record must not outlive it, or a later
+        // source reusing that address would inherit a Test it never ran.
+        let url = self.cfg.sources[idx].url.clone();
+        self.forget_probe_green(&url);
         self.cfg.sources.remove(idx);
         if self.cfg.sources.is_empty() {
             self.cfg.active = 0;
@@ -2809,6 +2896,7 @@ impl App {
         let url = s.url.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.test_rx = Some(rx);
+        self.test_for = Some(url.clone());
         self.testing = true;
         self.source_msg = None;
         self.source_failure = None;
@@ -2816,6 +2904,90 @@ impl App {
             let r = client::probe_once(&url, token.as_deref(), Duration::from_secs(5)).await;
             let _ = tx.send(r.map(|ok| ok.hostname));
         });
+    }
+
+    /// Poll the Sources tab's in-flight Test. A green result records the
+    /// normalized URL it was started for, so a later failed Test on another
+    /// source cannot erase it; a failure clears only its own URL. Split from
+    /// `settings()` so tests can drive it without a frame.
+    fn poll_source_test(&mut self) {
+        if !self.testing {
+            return;
+        }
+        match self.test_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            Some(r) => {
+                self.testing = false;
+                self.test_rx = None;
+                // The URL this test was started for, not whatever the active
+                // source is now: a switch mid-test must not mark the wrong
+                // source green.
+                let tested = self.test_for.take();
+                match r {
+                    Ok(host) => {
+                        if let Some(u) = tested {
+                            self.source_test_ok.insert(u);
+                        }
+                        self.source_failure = None;
+                        self.source_msg = Some(l10n::fmt(self.loc(), Key::ConnectedTo, &[&host]));
+                    }
+                    Err(e) => {
+                        if let Some(u) = tested {
+                            self.source_test_ok.remove(&u);
+                        }
+                        let d = client::Diagnosis::from_error(&client::redact(
+                            e,
+                            self.token.as_deref(),
+                        ));
+                        store::append_log(&format!("source test {}", d.log_line()));
+                        self.source_msg = None;
+                        self.source_failure = Some(d);
+                    }
+                }
+            }
+            None if self.test_rx.is_none() => self.testing = false,
+            None => {}
+        }
+    }
+
+    /// Whether the Sources tab has connected to this normalized URL
+    /// successfully this session (drives the row's green "tested" mark).
+    fn is_probe_green(&self, url: &str) -> bool {
+        self.source_test_ok.contains(url)
+    }
+
+    /// Drop a URL's green Test record. The record is keyed by the normalized
+    /// URL a Test ran against, so an edited address would otherwise keep the
+    /// mark for an endpoint that was never tested. Called whenever a source's
+    /// URL changes or the source goes away.
+    fn forget_probe_green(&mut self, url: &str) {
+        self.source_test_ok.remove(url);
+        // A Test still in flight was started for this address; clear the key so
+        // it cannot be recorded again for a URL nobody owns any more.
+        if self.test_for.as_deref() == Some(url) {
+            self.test_for = None;
+        }
+    }
+
+    /// The Connection tab's credential gate, derived and never persisted
+    /// (issue 39 + its comment, corrected for review finding 2). Satisfied
+    /// whenever at least one source exists.
+    ///
+    /// The first cut gated on "the active source resolves a credential, or some
+    /// source passed a `Test` this session". That read well but walled off the
+    /// only path to a first credential: a host added with a blank token has no
+    /// stored credential, the Connection field was disabled, and a `Test`
+    /// cannot pass without a token — so the source was stuck with nothing to
+    /// connect with. The gate also protected nothing: it hid the field exactly
+    /// in the state where the credential exists (the only state where it can be
+    /// overwritten), and showed it where there is nothing to overwrite.
+    ///
+    /// What it is for is the fresh install: with zero sources there is no
+    /// target to save onto, and adding the first host is the Sources pane's
+    /// job. So the rule is closed with zero sources and open otherwise — a
+    /// source that has never had a credential needs its first one entered, and
+    /// there is nothing there to lose.
+    fn connection_token_gate(&self) -> bool {
+        !self.cfg.sources.is_empty()
     }
 
     /// Wizard connection test: validates the fields, then probes once.
@@ -2938,6 +3110,60 @@ impl App {
         self.onboard = None;
         self.start_client(ctx);
         self.update_title(ctx);
+    }
+
+    /// The Sources add row's `Add`: store the source, then its credential under
+    /// that name, so one pane finishes the job (issue 39). A blank token is
+    /// allowed — the host is added and its first credential can be entered in
+    /// the Connection tab, which is open for any existing source. The token is
+    /// never rendered: it goes to the OS store and the field is cleared either
+    /// way. A store refusal keeps it for this session when this source becomes
+    /// the active one (the same `TokenSessionOnly` promise `save_settings()`
+    /// keeps); for a source that is not active there is no session token to hold
+    /// it, so the message says plainly that it was not stored (review finding 3).
+    fn commit_new_source(&mut self, ctx: &egui::Context) {
+        let loc = self.loc();
+        let name = self.source_name_edit.trim().to_string();
+        let url = self.source_url_edit.clone();
+        let token = client::clean_token(&self.source_token_edit);
+        if let Err(e) = self.add_source(&name, &url) {
+            // The typed values stay so the user fixes one field instead of
+            // retyping all three.
+            self.source_msg = Some(e);
+            return;
+        }
+        self.source_name_edit.clear();
+        self.source_url_edit.clear();
+        self.source_token_edit.clear();
+        self.source_msg = Some(l10n::fmt(loc, Key::AddedSource, &[&name]));
+        // A store refusal: remember why, and tell the truth about what was kept
+        // once the source's role is settled below.
+        let mut refused: Option<String> = None;
+        if !token.is_empty()
+            && let Err(e) = store::save_token_for(&name, &token)
+        {
+            refused = Some(e.to_string());
+            store::append_log("source add: credential store refused the token");
+        }
+        let _ = store::save_config(&self.cfg);
+        // A first source becomes active: connect to it now. A second host must
+        // not bounce the client that is already live.
+        if self.cfg.sources.len() == 1 {
+            // `use_active_source` re-reads the (empty) store, so hand it the
+            // session token afterwards — never before, or it is discarded.
+            self.use_active_source(ctx);
+        }
+        if let Some(e) = refused {
+            let active = self.cfg.active_source().map(|s| s.name.as_str()) == Some(&name);
+            if active {
+                // Same keep-for-session contract as `save_settings()`.
+                self.token = Some(token.clone());
+                self.token_src = TokenSource::Error(e);
+                self.start_client(ctx);
+            } else {
+                self.source_msg = Some(l10n::fmt(loc, Key::TokenNotStored, &[&e]));
+            }
+        }
     }
 
     /// Write an issued token to the existing per-host credential store under
@@ -3492,32 +3718,7 @@ impl App {
             self.settings_paired(ctx, &url, out);
         }
         // Poll the in-flight connection test, if any.
-        if self.testing {
-            match self.test_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                Some(r) => {
-                    self.testing = false;
-                    self.test_rx = None;
-                    match r {
-                        Ok(host) => {
-                            self.source_failure = None;
-                            self.source_msg =
-                                Some(l10n::fmt(self.loc(), Key::ConnectedTo, &[&host]));
-                        }
-                        Err(e) => {
-                            let d = client::Diagnosis::from_error(&client::redact(
-                                e,
-                                self.token.as_deref(),
-                            ));
-                            store::append_log(&format!("source test {}", d.log_line()));
-                            self.source_msg = None;
-                            self.source_failure = Some(d);
-                        }
-                    }
-                }
-                None if self.test_rx.is_none() => self.testing = false,
-                None => {}
-            }
-        }
+        self.poll_source_test();
         let loc = self.loc();
         egui::Window::new(l10n::text(loc, Key::SettingsTitle))
             .id(egui::Id::unique("settings-window"))
@@ -3596,10 +3797,35 @@ impl App {
 
     /// Reload the theme list from `dir` (the `themes` folder beside
     /// `config.json`) and make the configured theme active. A file that fails
-    /// to parse lands in `theme_errors` and the palette falls back to the
-    /// default: never a half-applied theme, never a crash.
+    /// to parse lands in `theme_errors` and never reaches the palette: the
+    /// active theme keeps its last good colours if its own file broke, and a
+    /// stored id with no usable theme (at launch) falls back to the default.
+    /// Never a half-applied theme, never a crash.
     fn reload_themes(&mut self, dir: Option<std::path::PathBuf>) {
-        let (themes, errors) = crate::theme::load_dir(dir.as_deref());
+        let (mut themes, errors) = crate::theme::load_dir(dir.as_deref());
+        // A refused file must not take the active theme away. When the theme
+        // in use came from a user file and that same file is now refused (a
+        // half-saved edit, a typo), keep its last good palette in the list so
+        // the app stays on it, instead of falling back to the default or to the
+        // built-in it shadowed. At launch there is no previous theme, so a
+        // broken file there still lands on the default.
+        let prev = self
+            .themes
+            .iter()
+            .find(|t| t.id == self.cfg.theme && t.user_file.is_some())
+            .cloned();
+        if let Some(prev) = prev {
+            let file = prev
+                .user_file
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if errors.iter().any(|e| e.file == file) {
+                themes.retain(|t| t.id != prev.id);
+                themes.push(prev);
+            }
+        }
         self.themes = themes;
         self.theme_errors = errors;
         let idx = crate::theme::resolve(&self.themes, &self.cfg.theme);
@@ -3799,6 +4025,16 @@ impl App {
                     ui.label(RichText::new(label).small().monospace().color(w::dim()))
                         .on_hover_text(l10n::text(loc, Key::LabelAgentVersion));
                 }
+                // A green Test this session is a per-source fact, so the row
+                // that passed says so (the shared source_msg could not show
+                // which source it was about).
+                if self.is_probe_green(&url) {
+                    ui.label(
+                        RichText::new(l10n::text(loc, Key::TestPassed))
+                            .small()
+                            .color(w::ok()),
+                    );
+                }
                 if ui
                     .button(l10n::text(loc, Key::BtnTest))
                     .on_hover_text(l10n::fmt(loc, Key::HoverConnectOnce, &[&name]))
@@ -3835,6 +4071,11 @@ impl App {
             self.source_msg = Some(open_logs_note(loc, e));
         }
         ui.separator();
+        // Two rows, not one: Name + URL + Add already fill the 620 px content
+        // width, so the token gets its own row under them (issue 39). Enter in
+        // the token field submits, so a keyboard user who pastes a token does
+        // not have to walk back up to `Add`.
+        let mut add_now = false;
         ui.horizontal(|ui| {
             ui.label(l10n::text(loc, Key::LabelName));
             ui.add(
@@ -3851,19 +4092,35 @@ impl App {
             )
             .accessible_name(l10n::text(loc, Key::AccessNewSourceUrl));
             if ui.button(l10n::text(loc, Key::BtnAdd)).clicked() {
-                let name = self.source_name_edit.clone();
-                let url = self.source_url_edit.clone();
-                match self.add_source(&name, &url) {
-                    Ok(()) => {
-                        self.source_name_edit.clear();
-                        self.source_url_edit.clear();
-                        self.source_msg = Some(l10n::fmt(loc, Key::AddedSource, &[&name]));
-                        let _ = store::save_config(&self.cfg);
-                    }
-                    Err(e) => self.source_msg = Some(e),
-                }
+                add_now = true;
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(l10n::text(loc, Key::LabelToken));
+            let tok = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.source_token_edit)
+                        .password(true)
+                        .desired_width(220.0)
+                        .hint_text(l10n::text(loc, Key::HintAddToken)),
+                )
+                .accessible_name(l10n::text(loc, Key::AccessNewSourceToken));
+            if tok.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                add_now = true;
+            }
+            // Advisory only, and unchanged from the wizard's: an unusual shape
+            // never blocks the add (old and test tokens still connect).
+            if client::token_warning(&client::clean_token(&self.source_token_edit)).is_some() {
+                ui.label(
+                    RichText::new(l10n::text(loc, Key::TokenUnusual))
+                        .small()
+                        .color(w::warn()),
+                );
+            }
+        });
+        if add_now {
+            self.commit_new_source(ctx);
+        }
 
         // ---- Pair a new host (the wizard's flow, from Settings) ----------
         ui.add_space(6.0);
@@ -4165,6 +4422,12 @@ impl App {
             });
             ui.add_space(4.0);
         }
+        // The credential gate (issue 39, corrected for review finding 2): it is
+        // closed only with zero sources, where Save has nothing to write onto
+        // and adding the first host is the Sources pane's job. Any source opens
+        // it, because a source that has never had a credential needs its first
+        // one entered here and there is nothing to overwrite.
+        let gate = self.connection_token_gate();
         egui::Grid::new("conn")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -4178,7 +4441,12 @@ impl App {
                 .accessible_name(l10n::text(loc, Key::LabelAgentUrl));
                 ui.end_row();
                 ui.label(l10n::text(loc, Key::LabelToken));
-                ui.add(
+                // Disabled, not hidden: the field stays where it will be, and
+                // the reason below says what to do first. `ui.add_enabled`
+                // keeps the label visually and semantically disabled, and the
+                // value still never renders (password field either way).
+                ui.add_enabled(
+                    gate,
                     egui::TextEdit::singleline(&mut self.token_edit)
                         .password(true)
                         .desired_width(300.0)
@@ -4202,6 +4470,17 @@ impl App {
                 ui.label(RichText::new(v).monospace().small().color(w::dim()));
                 ui.end_row();
             });
+        // One line, not a bare grey box: the gate's reason names the action.
+        if !gate {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::text(loc, Key::TokenGateNoCredential))
+                        .small()
+                        .color(w::warn()),
+                )
+                .wrap(),
+            );
+        }
         ui.add_space(6.0);
         if let Some(p) = store::config_path() {
             ui.label(
@@ -4234,7 +4513,16 @@ impl App {
         if let Some(m) = &self.settings_msg {
             ui.label(RichText::new(m).color(w::warn()));
         }
-        if ui.button(l10n::text(loc, Key::BtnSaveReconnect)).clicked() {
+        // Save only means something for an existing source: with the gate
+        // closed there is nothing to save onto, so the button is disabled and
+        // the reason above says where to add the host.
+        if ui
+            .add_enabled(
+                self.cfg.active_source().is_some(),
+                egui::Button::new(l10n::text(loc, Key::BtnSaveReconnect)),
+            )
+            .clicked()
+        {
             save = true;
         }
         save
@@ -4244,43 +4532,54 @@ impl App {
         let loc = self.loc();
         self.settings_msg = None;
         let url = self.url_edit.trim().to_string();
+        // Taken up front: the field must not keep a typed secret across a
+        // refused Save, and the value lives in exactly one place afterwards.
+        let typed = std::mem::take(&mut self.token_edit);
+        let t = typed.trim().to_string();
         if let Err(e) = client::connect_url(&url, None) {
             self.settings_msg = Some(l10n::fmt(loc, Key::BadUrl, &[&e.to_string()]));
             return;
         }
-        match self.cfg.sources.get_mut(self.cfg.active) {
-            Some(s) => {
-                s.url = url;
-                // A token typed here is the operator's manual token: it is
-                // full scope again. A read-only token pasted by mistake is
-                // caught by the first refusal, which downgrades the session.
-                if !self.token_edit.trim().is_empty() {
-                    s.scope = client::Scope::Full;
-                }
+        // The Connection tab edits an existing source; adding one is the
+        // Sources tab's job (issue 39). With no source there is nothing to
+        // save, so say so instead of inventing a source from the URL — that
+        // path used to be able to create the first source silently.
+        if self.cfg.active_source().is_none() {
+            self.settings_msg = Some(l10n::text(loc, Key::NoSourcesAddUnder).to_string());
+            return;
+        }
+        let old_url = self.cfg.active_source().expect("checked above").url.clone();
+        let mut url_changed = false;
+        if let Some(s) = self.cfg.sources.get_mut(self.cfg.active) {
+            // An edited address is an untested endpoint: its green Test record
+            // belongs to the URL that was tested, so drop it here rather than
+            // showing a stale mark on a row that never passed (review nit).
+            s.url = url;
+            url_changed = s.url != old_url;
+            // A token typed here is the operator's manual token: it is
+            // full scope again. A read-only token pasted by mistake is
+            // caught by the first refusal, which downgrades the session.
+            // Read the value taken at the top, never `token_edit`: the take
+            // above empties the field, so a read here always saw nothing and
+            // the reset never fired (#39 review finding 1).
+            if !t.is_empty() {
+                s.scope = client::Scope::Full;
             }
-            None => {
-                let name = store::name_from_url(&url);
-                self.cfg.sources.push(store::Source {
-                    name,
-                    url,
-                    scope: client::Scope::Full,
-                });
-                self.cfg.active = self.cfg.sources.len() - 1;
-            }
+        }
+        if url_changed {
+            self.forget_probe_green(&old_url);
         }
         if let Err(e) = store::save_config(&self.cfg) {
             self.settings_msg = Some(l10n::fmt(loc, Key::ConfigNotSaved, &[&e.to_string()]));
         }
-        let t = std::mem::take(&mut self.token_edit);
-        let t = t.trim();
         if !t.is_empty() {
-            self.token = Some(t.to_string());
+            self.token = Some(t.clone());
             let user = self
                 .cfg
                 .active_source()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            match store::save_token_for(&user, t) {
+            match store::save_token_for(&user, &t) {
                 Ok(()) => self.token_src = TokenSource::Keyring,
                 Err(e) => {
                     // Keep it for this session; say so instead of failing silently.
@@ -4616,6 +4915,19 @@ pub fn style_with(ctx: &egui::Context, compact: bool) {
 /// style a context for a given palette without touching the thread's active
 /// theme.
 pub fn apply_style(ctx: &egui::Context, p: &crate::theme::Palette, compact: bool) {
+    // egui 0.37 keeps one `Style` for dark and one for light, and
+    // `set_visuals` writes only the slot for `ctx.theme()`. With the default
+    // `ThemePreference::System`, an OS dark/light switch at runtime changes
+    // `ctx.theme()`, so the other slot stays at egui's defaults and the window
+    // falls back to them mid-session. EbbTop owns its palette — the Theme
+    // setting is the single source of truth — so pin egui to the mode the
+    // palette belongs to BEFORE writing the visuals, and an OS switch has no
+    // effect (`an_os_theme_switch_at_runtime_keeps_the_palette`).
+    ctx.set_theme(if crate::theme::active_is_light() {
+        egui::ThemePreference::Light
+    } else {
+        egui::ThemePreference::Dark
+    });
     ctx.set_visuals(crate::theme::visuals(p, crate::theme::active_is_light()));
     ctx.global_style_mut(|s| {
         // Density is a spacing constant only — zero per-frame cost.
@@ -4963,6 +5275,16 @@ mod tests {
     fn esc_key() -> egui::Event {
         egui::Event::Key {
             key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
+    fn enter_key() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
             physical_key: None,
             pressed: true,
             repeat: false,
@@ -5969,6 +6291,132 @@ mod tests {
     }
 
     #[test]
+    fn workload_display_prefers_resolved_container_names() {
+        use ebbtop_core::wire::{ContainerLabel, ContainerLabels};
+        let en = Locale::English;
+        let mut st = State::default();
+        // No label map at all: an agent that predates the call, or a host with
+        // no container runtime. Today's label, and no hover to explain.
+        assert_eq!(
+            workload_display("libpod-abcdef123456", &st, en),
+            ("libpod-abcdef123456".to_string(), String::new())
+        );
+        assert_eq!(workload_display("", &st, en).0, "(host)");
+        assert_eq!(workload_display("davy-pg.service", &st, en).0, "davy-pg");
+
+        let mut labels = ContainerLabels::default();
+        labels.labels.insert(
+            "abcdef123456".into(),
+            ContainerLabel {
+                name: "web".into(),
+                image: "nginx:latest".into(),
+                created: 1_700_000_000,
+            },
+        );
+        st.apply(
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
+            0,
+        );
+        assert_eq!(
+            workload_display("libpod-abcdef123456", &st, en),
+            (
+                "web".to_string(),
+                "abcdef123456 (nginx:latest) · created 2023-11-14".to_string()
+            )
+        );
+        // A unit key is never a container, whatever the label map holds.
+        assert_eq!(
+            workload_display("davy-pg.service", &st, en),
+            ("davy-pg".to_string(), String::new())
+        );
+        assert_eq!(workload_display("", &st, en).0, "(host)");
+    }
+
+    /// A container the agent did answer for, but which is no longer in the
+    /// label map (it exited between samples), keeps its id and says why: it
+    /// must not read as a container literally named `libpod-…`.
+    #[test]
+    fn an_unresolved_container_says_so_instead_of_inventing_a_name() {
+        use ebbtop_core::wire::{ContainerLabel, ContainerLabels};
+        let en = Locale::English;
+        let mut st = State::default();
+        let mut labels = ContainerLabels::default();
+        labels.labels.insert(
+            "111111111111".into(),
+            ContainerLabel {
+                name: "postgres".into(),
+                image: String::new(),
+                created: 0,
+            },
+        );
+        st.apply(
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
+            0,
+        );
+        let (label, hover) = workload_display("libpod-deadbeefdead", &st, en);
+        assert_eq!(label, "libpod-deadbeefdead");
+        assert!(
+            hover.contains("deadbeefdead") && hover.contains("not resolved"),
+            "{hover}"
+        );
+        // An image-less label still names the container, with the id alone as
+        // the hover rather than an empty bracket pair.
+        assert_eq!(
+            workload_display("libpod-111111111111", &st, en),
+            ("postgres".to_string(), "111111111111".to_string())
+        );
+    }
+
+    #[test]
+    fn the_detail_fact_omits_the_host_group_and_names_a_container() {
+        use ebbtop_core::wire::{ContainerLabel, ContainerLabels};
+        let en = Locale::English;
+        let mut st = State::default();
+        let mut labels = ContainerLabels::default();
+        labels.labels.insert(
+            "abcdef123456".into(),
+            ContainerLabel {
+                name: "web".into(),
+                image: "nginx:latest".into(),
+                created: 0,
+            },
+        );
+        st.apply(
+            ebbtop_core::client::Event::ContainerLabels { labels, recv_ms: 0 },
+            0,
+        );
+        // A host-only process gets no workload token: the pane already shows
+        // the hostname, so "(host)" there would be noise. The host group is the
+        // empty key (`workload_key` maps `/`, an absent or an unrecognized
+        // cgroup to ""), while `/init.scope` is PID 1's own scope — a real
+        // group the pane and both tables draw as `init.scope`, so it names one.
+        assert_eq!(workload_fact("", &st, en), None);
+        assert_eq!(workload_fact("/", &st, en), None);
+        assert_eq!(
+            workload_fact("/init.scope", &st, en).map(|(l, _)| l),
+            Some("init.scope".to_string())
+        );
+        assert_eq!(
+            workload_fact(
+                "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef123456.scope/container",
+                &st,
+                en
+            )
+            .map(|(l, _)| l),
+            Some("web".to_string())
+        );
+        assert_eq!(
+            workload_fact(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-abcdef123456",
+                &st,
+                en
+            )
+            .map(|(l, _)| l),
+            Some("davy-pg".to_string())
+        );
+    }
+
+    #[test]
     fn missing_token_shows_connection_dialog_without_secret() {
         let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
         app.settings_open = true;
@@ -6621,6 +7069,116 @@ mod tests {
         crate::theme::set_active(crate::theme::DARK, false);
     }
 
+    /// An OS dark/light switch while the app is running must not repaint the
+    /// window in egui's default colours. egui keeps a `Style` per mode and
+    /// `set_visuals` writes only the slot for `ctx.theme()`, so on the default
+    /// `ThemePreference::System` the untouched slot stays at egui's defaults
+    /// and a runtime flip falls back to them until restart. `apply_style` pins
+    /// the preference to the palette's mode, so the slot in use is the styled
+    /// one in both directions.
+    #[test]
+    fn an_os_theme_switch_at_runtime_keeps_the_palette() {
+        // (palette, light base, the OS theme it starts on, the OS theme it
+        // flips to). Starting on the matching OS theme keeps the *first* read
+        // honest: it is the switch, not the initial style, that this asserts.
+        for (p, light_base, from, to) in [
+            (
+                crate::theme::DARK,
+                false,
+                egui::Theme::Dark,
+                egui::Theme::Light,
+            ),
+            (
+                crate::theme::LIGHT,
+                true,
+                egui::Theme::Light,
+                egui::Theme::Dark,
+            ),
+        ] {
+            crate::theme::set_active(p, light_base);
+            let ctx = egui::Context::default();
+            apply_style(&ctx, &p, false);
+            let frame = |system: egui::Theme| {
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(320.0, 200.0),
+                            )),
+                            system_theme: Some(system),
+                            ..Default::default()
+                        },
+                        |_ui| {},
+                    );
+                    out.textures_delta.clear();
+                }
+                ctx.global_style().visuals.panel_fill
+            };
+            assert_eq!(
+                frame(from),
+                p.bg,
+                "the palette must paint the window before any OS switch"
+            );
+            assert_eq!(
+                frame(to),
+                p.bg,
+                "an OS theme switch at runtime must not reset the window to \
+                 egui's default colours"
+            );
+        }
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
+    /// Breaking the file of the theme in use and pressing Reload keeps that
+    /// theme's last good palette: the documented "the app stays on the theme it
+    /// had", not a fall back to the default. The error line is still shown.
+    #[test]
+    fn reload_keeps_the_active_user_theme_when_its_file_breaks() {
+        let tmp = ThemeDir::new("keep");
+        store::set_test_config(Some(tmp.config()));
+        std::fs::create_dir_all(tmp.themes()).unwrap();
+        let mut mine = crate::theme::DARK;
+        mine.bg = egui::Color32::from_rgb(0x00, 0x30, 0x30);
+        std::fs::write(tmp.themes().join("mine.json"), mine.to_json()).unwrap();
+
+        crate::theme::set_active(crate::theme::DARK, false);
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.reload_themes(Some(tmp.themes()));
+        let i = crate::theme::resolve(&app.themes, "mine");
+        let ctx = egui::Context::default();
+        app.apply_theme(&ctx, i);
+        assert_eq!(crate::theme::active().bg, mine.bg);
+
+        // A half-saved edit: the file no longer parses.
+        std::fs::write(tmp.themes().join("mine.json"), "{\"bg\": \"#003030\"").unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(app.theme_errors.len(), 1, "{:?}", app.theme_errors);
+        assert_eq!(app.theme_errors[0].file, "mine.json");
+        assert_eq!(
+            crate::theme::active().bg,
+            mine.bg,
+            "a refused edit must leave the app on the theme it had"
+        );
+        assert_eq!(app.cfg.theme, "mine", "the stored choice is unchanged");
+
+        // A file that is not the active theme breaking changes nothing either.
+        std::fs::write(tmp.themes().join("other.json"), "not json").unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(crate::theme::active().bg, mine.bg);
+
+        // Fixed again: Reload picks the fixed file up.
+        let mut fixed = mine;
+        fixed.bg = egui::Color32::from_rgb(0x00, 0x40, 0x40);
+        std::fs::write(tmp.themes().join("mine.json"), fixed.to_json()).unwrap();
+        app.reload_themes(Some(tmp.themes()));
+        assert_eq!(crate::theme::active().bg, fixed.bg);
+
+        store::set_test_config(None);
+        crate::theme::set_active(crate::theme::DARK, false);
+    }
+
     /// A malformed file never reaches the palette: the app stays on the default
     /// and the pane names the file and the problem. Missing key and bad hex are
     /// both rejected whole, not defaulted colour by colour.
@@ -6702,6 +7260,741 @@ mod tests {
             !t.iter().any(|x| x.contains("Top height")),
             "display controls leak: {t:?}"
         );
+    }
+
+    // ---- Issue 39: token beside the add row, gated Connection field --------
+
+    /// Profile (a) of the issue: a fresh install with zero sources. The
+    /// Connection tab's token field is disabled and carries a one-line reason
+    /// naming what to do first, and Save cannot create a source from the URL.
+    #[test]
+    fn fresh_install_gates_the_connection_token_field() {
+        let (_creds, dir) = isolated_state("gate-fresh");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        assert!(
+            !app.connection_token_gate(),
+            "a fresh install must not open the credential gate"
+        );
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            j.contains("no sources yet; add one under Sources"),
+            "the empty state must still say where to add a host:\n{j}"
+        );
+        assert!(
+            j.contains("the token field unlocks once there is a source"),
+            "the gate has no one-line reason:\n{j}"
+        );
+
+        // Save with a URL typed cannot invent the first source.
+        app.url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.token_edit = "t".into();
+        app.save_settings(&egui::Context::default());
+        assert!(
+            app.cfg.sources.is_empty(),
+            "save_settings invented a source from the URL: {:?}",
+            app.cfg.sources
+        );
+        assert_eq!(
+            app.settings_msg.as_deref(),
+            Some("no sources yet; add one under Sources")
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// Profile (b) of the issue: an existing install with a working source and
+    /// a stored credential unlocks on launch with no Test this session, so no
+    /// upgrade regression.
+    #[test]
+    fn existing_install_unlocks_the_gate_without_a_test() {
+        let (creds, dir) = isolated_state("gate-existing");
+        store::save_token_for("k-server", &seed_token()).expect("store a credential");
+        let mut app = App::with(
+            two_source_cfg(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        assert!(
+            app.source_test_ok.is_empty(),
+            "no Test has run this session"
+        );
+        assert!(
+            app.connection_token_gate(),
+            "a stored credential must satisfy the gate on launch"
+        );
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            !j.contains("the token field unlocks once there is a source"),
+            "the reason must be gone when the gate is open:\n{j}"
+        );
+        assert!(creds.borrow().iter().any(|(u, _)| u == "k-server"));
+        clear_isolated_state(&dir);
+    }
+
+    /// Review finding 2: a host added with a blank token used to be a dead
+    /// end — no credential stored, the Connection field gated shut, and a Test
+    /// that cannot pass without a token. The field is open for a source that
+    /// exists, so its first credential can still be entered, and Save stores it
+    /// under that source's name.
+    #[test]
+    fn a_blank_token_source_is_given_its_first_credential_in_the_connection_tab() {
+        let (creds, dir) = isolated_state("gate-nocred");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 1, "the host was added");
+        assert_eq!(
+            store::load_token_for("lab").0,
+            None,
+            "a blank token must store nothing"
+        );
+
+        // A source that has never had a credential needs its first one: the
+        // field is open, not gated, because there is nothing to overwrite.
+        assert!(
+            app.connection_token_gate(),
+            "a source with no credential must still be able to receive one"
+        );
+        app.settings_tab = SettingsTab::Connection;
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            !j.contains("the token field unlocks once there is a source"),
+            "the field must not show the add-a-source reason with one source:\n{j}"
+        );
+
+        app.token_edit = issued_token();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the first credential must land under the source's name"
+        );
+        assert_eq!(app.token_src, TokenSource::Keyring);
+        assert!(
+            app.token.as_deref() == Some(issued_token().as_str()),
+            "the session must use the token it just stored"
+        );
+        assert!(creds.borrow().iter().any(|(u, _)| u == "lab"));
+        clear_isolated_state(&dir);
+    }
+
+    /// A green Test on any source opens the gate, recorded per source URL so a
+    /// later failed Test on a different source cannot close it again.
+    #[test]
+    fn a_green_test_opens_the_gate_and_survives_a_failed_test_elsewhere() {
+        let (_creds, dir) = isolated_state("gate-test");
+        let mut app = App::with(two_source_cfg(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+
+        // Test source 0 to green, through the real poll path.
+        app.start_probe(0);
+        let url0 = app.cfg.sources[0].url.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok("fakehost".into())).expect("queue the result");
+        app.test_rx = Some(rx);
+        app.testing = true;
+        app.poll_source_test();
+        assert!(
+            app.is_probe_green(&url0),
+            "a green Test must be recorded for its own source URL"
+        );
+        assert!(
+            app.connection_token_gate(),
+            "a green Test must satisfy the gate"
+        );
+        // The row that passed says so, and the row that failed does not.
+        let j = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(j.contains("tested"), "no per-source green mark:\n{j}");
+
+        // A failed Test on source 1 must not erase source 0's green record
+        // (the shared source_msg/source_failure could not express this).
+        app.start_probe(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("connect timed out".into()))
+            .expect("queue the failure");
+        app.test_rx = Some(rx);
+        app.testing = true;
+        app.poll_source_test();
+        assert!(
+            app.is_probe_green(&url0),
+            "source 0's green Test was erased by a failure on source 1"
+        );
+        assert!(
+            !app.is_probe_green(&app.cfg.sources[1].url),
+            "source 1 must not be marked green by its failure"
+        );
+        assert!(
+            app.connection_token_gate(),
+            "the gate must stay open on source 0's Test"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// One pane finishes the job: Name + URL + token + Add stores the source
+    /// AND its credential under the source name, so the source connects with
+    /// no trip to the Connection tab.
+    #[test]
+    fn sources_add_row_stores_the_credential_under_the_source_name() {
+        let (creds, dir) = isolated_state("add-with-token");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = issued_token();
+        app.commit_new_source(&egui::Context::default());
+
+        assert_eq!(app.cfg.sources.len(), 1, "the host was added");
+        assert_eq!(app.cfg.sources[0].name, "lab");
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the token must land in the OS store under the source name"
+        );
+        assert!(
+            app.source_token_edit.is_empty(),
+            "the field must not keep the secret after Add"
+        );
+        assert_eq!(app.cfg.active, 0, "the first source becomes active");
+        assert!(creds.borrow().iter().any(|(u, _)| u == "lab"));
+        clear_isolated_state(&dir);
+    }
+
+    /// A blank token is allowed: add now, paste later. The source is added
+    /// with no credential, and the Connection field stays open so that "paste
+    /// later" is actually reachable (review finding 2).
+    #[test]
+    fn sources_add_row_accepts_a_blank_token_and_keeps_the_field_open() {
+        let (_creds, dir) = isolated_state("add-no-token");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 1);
+        assert_eq!(
+            store::load_token_for("lab").0,
+            None,
+            "a blank token must store nothing"
+        );
+        assert!(
+            app.connection_token_gate(),
+            "a source that exists must be able to receive its first credential"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// The add row's rejections are the same ones `validate_source()` states:
+    /// empty name, duplicate name, bad URL. The typed values survive so one
+    /// field can be fixed.
+    #[test]
+    fn sources_add_row_rejects_the_same_inputs_as_validate_source() {
+        let (_creds, dir) = isolated_state("add-reject");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        let ctx = egui::Context::default();
+
+        // Empty name.
+        app.source_name_edit = "  ".into();
+        app.source_url_edit = "ws://10.0.0.9/ws".into();
+        app.commit_new_source(&ctx);
+        assert!(app.cfg.sources.is_empty());
+        assert!(
+            app.source_msg.clone().unwrap_or_default().contains("name"),
+            "empty name not rejected: {:?}",
+            app.source_msg
+        );
+
+        // Bad URL.
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "http://not-ws/ws".into();
+        app.commit_new_source(&ctx);
+        assert!(app.cfg.sources.is_empty());
+        assert!(
+            app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains("bad URL"),
+            "bad URL not rejected: {:?}",
+            app.source_msg
+        );
+
+        // Duplicate name.
+        app.source_url_edit = "ws://10.0.0.9/ws".into();
+        app.commit_new_source(&ctx);
+        assert_eq!(app.cfg.sources.len(), 1);
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.10/ws".into();
+        app.commit_new_source(&ctx);
+        assert_eq!(app.cfg.sources.len(), 1, "duplicate name was added");
+        assert!(
+            app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains("already"),
+            "duplicate not rejected: {:?}",
+            app.source_msg
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// A token typed into the Sources add row never reaches a rendered frame,
+    /// a log line or the support summary.
+    #[test]
+    fn the_add_row_token_is_never_rendered_logged_or_summarised() {
+        let (creds, dir) = isolated_state("add-secret");
+        let log = dir.join("ebbtop.log");
+        store::set_test_log(Some(log.clone()));
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = SENTINEL.into();
+
+        // Rendered while the secret is in the field...
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            !t.iter().any(|x| x.contains(SENTINEL)),
+            "the add row rendered the token: {t:?}"
+        );
+
+        // ...and after Add, where the field is cleared.
+        app.commit_new_source(&egui::Context::default());
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            !t.iter().any(|x| x.contains(SENTINEL)),
+            "the add row rendered the token after Add: {t:?}"
+        );
+        assert!(
+            !app.support_summary_text().contains(SENTINEL),
+            "the support summary carried the token"
+        );
+
+        store::set_test_log(None);
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !written.contains(SENTINEL),
+            "the log carried the token:\n{written}"
+        );
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(SENTINEL),
+            "the credential must be the one that was stored"
+        );
+        let _ = creds;
+        clear_isolated_state(&dir);
+    }
+
+    /// The enabled field still overwrites the active source's token, and a
+    /// store refusal keeps it for the session (`TokenSource::Error`, with the
+    /// `TokenSessionOnly` note).
+    #[test]
+    fn an_open_gate_still_overwrites_the_active_token() {
+        let (creds, dir) = isolated_state("gate-overwrite");
+        store::save_token_for("lab", &seed_token()).expect("seed a credential");
+        let mut app = App::with(
+            two_source_cfg(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        assert!(app.connection_token_gate());
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        app.token_edit = issued_token();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the active source's credential must be overwritten"
+        );
+        assert_eq!(app.token_src, TokenSource::Keyring);
+        assert!(
+            app.token_edit.is_empty(),
+            "the field must be cleared after a successful save"
+        );
+        let _ = creds;
+        clear_isolated_state(&dir);
+    }
+
+    /// Issue 39 review finding 1: `save_settings()` takes `token_edit` up front,
+    /// so a later read of the field always saw an empty string and the #29
+    /// scope reset never fired. A typed token must put the source back to full
+    /// scope; a blank one must keep the read-only scope it came with.
+    #[test]
+    fn connection_save_with_a_typed_token_resets_a_read_only_source() {
+        let (_creds, dir) = isolated_state("save-scope-reset");
+        store::save_token_for("lab", &seed_token()).expect("seed a credential");
+        let mut cfg = two_source_cfg();
+        cfg.sources[1].scope = client::Scope::ReadOnly;
+        let mut app = App::with(cfg, Some(seed_token()), TokenSource::Keyring, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+
+        // A typed token is the operator's manual token: full scope again.
+        app.token_edit = issued_token();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            app.cfg.sources[1].scope,
+            client::Scope::Full,
+            "a typed token must reset the source's scope to full"
+        );
+        assert!(
+            app.token_edit.is_empty(),
+            "the field must be emptied once the token is taken"
+        );
+
+        // A blank token keeps the read-only scope: nothing was typed, so there
+        // is nothing that could have widened it.
+        app.cfg.sources[1].scope = client::Scope::ReadOnly;
+        app.token_edit.clear();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            app.cfg.sources[1].scope,
+            client::Scope::ReadOnly,
+            "a blank Save must not widen a read-only source"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// Review finding 3: a store refusal used to show `TokenSessionOnly` ("used
+    /// for this session") while keeping nothing. It now keeps the token for the
+    /// session exactly when the added source becomes the active one — the same
+    /// contract `save_settings()` keeps — and when it cannot (a second source,
+    /// where the live session belongs to another host) it says the token was
+    /// NOT stored and must be re-entered.
+    #[test]
+    fn a_store_refusal_on_add_keeps_the_token_only_when_the_source_is_active() {
+        let (_creds, dir) = isolated_state("add-store-refused");
+
+        // (a) The first source becomes active: the session keeps the token.
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        store::set_test_store_error(Some("locked keyring".into()));
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = issued_token();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 1, "the host is still added");
+        assert_eq!(
+            store::load_token_for("lab").0,
+            None,
+            "the store refused, so nothing was stored"
+        );
+        assert_eq!(
+            app.token.as_deref(),
+            Some(issued_token().as_str()),
+            "an active source's refused token must be kept for this session"
+        );
+        assert_eq!(app.token_src, TokenSource::Error("locked keyring".into()));
+        assert!(
+            !app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains("NOT saved"),
+            "the session kept the token, so the message must not say otherwise: {:?}",
+            app.source_msg
+        );
+
+        // (b) A second source does not own the live session: say it was not
+        // stored instead of implying it was.
+        app.source_name_edit = "lab2".into();
+        app.source_url_edit = "ws://10.0.0.10:45976/ws".into();
+        app.source_token_edit = seed_token();
+        app.commit_new_source(&egui::Context::default());
+        assert_eq!(app.cfg.sources.len(), 2);
+        assert_eq!(
+            app.token.as_deref(),
+            Some(issued_token().as_str()),
+            "a second host must not hijack the active session's token"
+        );
+        let msg = app.source_msg.clone().unwrap_or_default();
+        assert!(
+            msg.contains("NOT saved"),
+            "a refusal for a non-active source must say the token was not stored: {msg}"
+        );
+        store::set_test_store_error(None);
+        clear_isolated_state(&dir);
+    }
+
+    /// A store refusal on Add must not leak the token either: the message says
+    /// it was not stored, and the secret stays out of the message, the render
+    /// and the support summary.
+    #[test]
+    fn a_refused_add_row_token_is_never_rendered_logged_or_summarised() {
+        let (_creds, dir) = isolated_state("add-refused-secret");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        store::set_test_store_error(Some("locked keyring".into()));
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = SENTINEL.into();
+        app.commit_new_source(&egui::Context::default());
+        assert!(
+            !app.source_msg
+                .clone()
+                .unwrap_or_default()
+                .contains(SENTINEL),
+            "the refusal message carried the token: {:?}",
+            app.source_msg
+        );
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(
+            !t.iter().any(|x| x.contains(SENTINEL)),
+            "the refused add row rendered the token: {t:?}"
+        );
+        assert!(
+            !app.support_summary_text().contains(SENTINEL),
+            "the support summary carried the token"
+        );
+        store::set_test_store_error(None);
+        clear_isolated_state(&dir);
+    }
+
+    /// Review nit: `source_test_ok` is keyed by the normalized URL a Test ran
+    /// against, so editing the address left a green mark on a row that was
+    /// never tested. An edited URL (or a removed source) must drop the entry.
+    #[test]
+    fn an_edited_url_drops_the_stale_green_test_record() {
+        let (_creds, dir) = isolated_state("green-stale");
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+
+        let old = app.cfg.sources[1].url.clone();
+        app.source_test_ok.insert(old.clone());
+        assert!(app.is_probe_green(&old));
+
+        // Same address: the record must survive a Save that changes nothing.
+        app.url_edit = old.clone();
+        app.save_settings(&egui::Context::default());
+        assert!(
+            app.is_probe_green(&old),
+            "an unchanged address must keep its Test record"
+        );
+
+        // Edited address: the old record is gone, and the new one is not green
+        // just because the old one was.
+        app.url_edit = "ws://10.0.0.20:45976/ws".into();
+        app.save_settings(&egui::Context::default());
+        let new = app.cfg.sources[1].url.clone();
+        assert_ne!(new, old, "the address must have been edited");
+        assert!(
+            !app.is_probe_green(&old),
+            "the record for the replaced address must be dropped"
+        );
+        assert!(
+            !app.is_probe_green(&new),
+            "an edited address was never tested, so it must not be green"
+        );
+
+        // A removed source's record goes with it.
+        app.source_test_ok.insert(new.clone());
+        app.remove_source(1);
+        assert!(
+            !app.is_probe_green(&new),
+            "a removed source's Test record must not outlive it"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// Review nit: Enter in the add row's token field submits, so a keyboard
+    /// user who pastes a token does not have to walk back up to `Add`; and it
+    /// only submits once the field has lost focus to the key, never on a stray
+    /// Enter pressed while some other widget has focus.
+    #[test]
+    fn enter_in_the_add_row_token_field_submits_the_source() {
+        use crate::app::tests::a11y::Walk;
+        let (_creds, dir) = isolated_state("add-enter");
+        let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_name_edit = "lab".into();
+        app.source_url_edit = "ws://10.0.0.9:45976/ws".into();
+        app.source_token_edit = issued_token();
+
+        let mut w = Walk::new();
+        let screen = (960.0, 1000.0);
+        w.settle(&mut app, screen);
+        // Focus the token field with Tab, like a keyboard user would.
+        w.focus_matching(&mut app, screen, 40, |n| {
+            n.name() == Some("New source token")
+        })
+        .expect("the add row's token field must be a Tab stop");
+        assert!(
+            app.cfg.sources.is_empty(),
+            "focusing the field alone must not add anything"
+        );
+
+        // Enter in the field: Add fires.
+        w.frame(&mut app, screen, vec![enter_key()]);
+        assert_eq!(
+            app.cfg.sources.len(),
+            1,
+            "Enter in the token field did not submit the source"
+        );
+        assert_eq!(app.cfg.sources[0].name, "lab");
+        assert_eq!(
+            store::load_token_for("lab").0.as_deref(),
+            Some(issued_token().as_str()),
+            "the submitted source must have its credential stored"
+        );
+        assert!(
+            app.source_token_edit.is_empty(),
+            "the field must be cleared once the source is added"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// The Settings window keeps the content inside `set_max_width(620)` at
+    /// 480x420 and at 200% zoom, and the token row added by issue 39 fits in
+    /// that width. The window itself is anchored centre and is allowed to be
+    /// wider than a 480 pt viewport (pre-existing: the pairing hint measures
+    /// 615 pt on the Sources tab, measured on the base commit too), so this
+    /// pins the *content* width, which is what the layout rule names.
+    #[test]
+    fn settings_content_fits_set_max_width_at_minimum_size_and_200_percent() {
+        use crate::app::tests::a11y::Walk;
+        for zoom in [1.0f32, 2.0] {
+            for (w, h) in [(480.0f32, 420.0f32), (960.0, 1000.0), (1400.0, 1000.0)] {
+                for tab in [SettingsTab::Sources, SettingsTab::Connection] {
+                    let mut app =
+                        App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+                    app.onboard = None;
+                    app.settings_open = true;
+                    app.settings_tab = tab;
+                    let mut walk = Walk::at_zoom(zoom);
+                    let f = walk.settle(&mut app, (w, h));
+                    let (pw, _ph) = (w / zoom, h / zoom);
+                    let win = f
+                        .nodes
+                        .iter()
+                        .find(|n| n.role == egui::Role::Window)
+                        .unwrap_or_else(|| {
+                            panic!("{tab:?} at {w}x{h} zoom {zoom}: no Settings window in the tree")
+                        });
+                    let [x0, _, x1, _] = win.rect.expect("the window has bounds");
+                    let win_w = x1 - x0;
+                    // 620 content + the window's own frame padding.
+                    assert!(
+                        win_w <= 620.0 + 16.0,
+                        "{tab:?} at {w}x{h} zoom {zoom}: content exceeded set_max_width(620): \
+                         window is {win_w} pt wide"
+                    );
+                    // Every token-row label is inside the window, not clipped
+                    // out of it sideways.
+                    for label in ["Token", "Agent token"] {
+                        if let Some(n) = f.by_name(label)
+                            && let Some([lx0, _, lx1, _]) = n.rect
+                        {
+                            assert!(
+                                lx0 >= x0 - 1.0 && lx1 <= x1 + 1.0,
+                                "{tab:?} at {w}x{h} zoom {zoom}: {label:?} sits outside the \
+                                 Settings window: [{lx0}, {lx1}] vs [{x0}, {x1}]"
+                            );
+                        }
+                    }
+                    assert!(
+                        win_w <= pw.max(700.0),
+                        "{tab:?} at {w}x{h} zoom {zoom}: window {win_w} pt on a {pw} pt screen"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Sources add row is painted at 480x420 with three sources: the
+    /// `Token` label and the field's hint are on screen, and the field is a
+    /// named password input in the accessibility tree.
+    #[test]
+    fn the_sources_add_row_renders_token_and_add_at_minimum_size() {
+        use crate::app::tests::a11y::Walk;
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        let mut walk = Walk::new();
+        let f = walk.settle(&mut app, (480.0, 420.0));
+        let j = f.texts.join("\n");
+        assert!(
+            j.contains("paste the agent token now, or add and paste it later"),
+            "the add row's token hint is not painted at the minimum size:\n{j}"
+        );
+        assert!(j.contains("Add"), "the Add button is gone:\n{j}");
+        let tok = f
+            .by_name("New source token")
+            .expect("the add row's token field is not in the tree at 480x420");
+        assert_eq!(tok.role_name(), "PasswordInput");
+    }
+
+    /// A credential-store **error** keeps the field usable: the store holds
+    /// nothing, so re-entering a token is that user's only recovery path. An
+    /// env token counts as a credential the client will read. With zero sources
+    /// nothing opens the gate, whatever the store says.
+    #[test]
+    fn a_store_error_keeps_the_field_usable_and_no_source_never_opens_it() {
+        let (_creds, dir) = isolated_state("gate-src");
+        let mut app = App::with(
+            two_source_cfg(),
+            None,
+            TokenSource::Error("denied".into()),
+            None,
+        );
+        app.onboard = None;
+        assert!(
+            app.connection_token_gate(),
+            "a broken store must leave the field usable to re-enter a token"
+        );
+
+        let mut env = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        env.onboard = None;
+        assert!(
+            env.connection_token_gate(),
+            "an env token is a credential the client reads"
+        );
+
+        // A source with no credential is open too (review finding 2): the field
+        // is how the first one gets entered.
+        let mut bare = App::with(two_source_cfg(), None, TokenSource::Missing, None);
+        bare.onboard = None;
+        assert!(
+            bare.connection_token_gate(),
+            "a source with no credential must be able to receive its first one"
+        );
+
+        // Zero sources never opens the field, even with a green Test record:
+        // the Sources pane is the only way to add the first host.
+        let mut none = App::with(Config::default(), None, TokenSource::Keyring, None);
+        none.onboard = None;
+        none.source_test_ok.insert("ws://h/ws".into());
+        assert!(
+            !none.connection_token_gate(),
+            "zero sources must never open the field"
+        );
+        clear_isolated_state(&dir);
     }
 
     #[test]
@@ -9339,6 +10632,15 @@ mod tests {
     fn issued_token() -> String {
         let digit = [
             '0', 'f', '1', 'e', '2', 'd', '3', 'c', '4', 'b', '5', 'a', '6', '9', '7', '8',
+        ];
+        (0..64).map(|i| digit[i % digit.len()]).collect()
+    }
+
+    /// A different well-shaped token, for tests that need an existing stored
+    /// credential distinct from `issued_token()`.
+    fn seed_token() -> String {
+        let digit = [
+            'a', '0', 'b', '1', 'c', '2', 'd', '3', 'e', '4', 'f', '5', '6', '7', '8', '9',
         ];
         (0..64).map(|i| digit[i % digit.len()]).collect()
     }

@@ -17,9 +17,11 @@ These are public distribution identities, not secrets.
 
 Status: published. Microsoft accepted `EbbTop-0.3.2-x64.msix` and the listing
 is live at <https://apps.microsoft.com/detail/9PJJXH1SBQ23> with package
-`0.3.2.0`. The copy below is the pack for the next submission as well as the
-record of 0.3.2; read the live listing before reusing a block, because what
-Partner Center holds is what the Store serves. Publication record and readback
+`0.3.2.0`; read that back from the Store's own product data before quoting it.
+The copy below is the pack for the 0.4.1 submission, so it is not what the
+Store serves today: read the live listing before reusing a block, because what
+Partner Center holds is what the Store serves. What's new describes the move
+from the Store's 0.3.2 to 0.4.1. Publication record and readback
 commands: [SIGNING.md](SIGNING.md), "Store publication for 0.3.2".
 
 ## Languages
@@ -81,7 +83,7 @@ WHAT IT DOES NOT DO
 WHAT YOU NEED
 
 - Windows 10 version 1809 (build 17763) or newer, or Windows 11, x64.
-- The EbbTop agent on each Linux host you want to monitor (x86-64, glibc 2.39 or newer, systemd user session), or on each Apple Silicon Mac (macOS 13 or newer, per-user LaunchAgent). One published one-line script installs either package; it chooses from `uname` before downloading. No root or administrator rights are needed for the per-user service. The agent writes a token only you can read.
+- The EbbTop agent on each Linux host you want to monitor (x86-64, glibc 2.31 or newer, systemd user session), or on each Apple Silicon Mac (macOS 13 or newer, per-user LaunchAgent). One published one-line script installs either package; it chooses from `uname` before downloading. No root or administrator rights are needed for the per-user service. The agent writes a token only you can read.
 - A private path between the PC and the hosts: the same LAN, a VPN, or a tailnet. EbbTop is not a public relay and needs no port forwarding. The macOS agent requires a token and refuses a public bind address.
 
 Free and open source (MIT). The GitHub Releases page stays available for the Windows ZIP (the same app, without the Store's automatic updates), the Linux agent, the macOS agent and the macOS desktop build.
@@ -124,7 +126,7 @@ EbbTop 是一款原生的类 btop 监控工具，用于监控你自己运行的 
 你需要准备
 
 - Windows 10 版本 1809（内部版本 17763）或更新版本，或 Windows 11，x64。
-- 每台要监控的 Linux 主机（x86-64、glibc 2.39 或更新版本、systemd 用户会话），或每台 Apple Silicon Mac（macOS 13 或更新版本，按用户的 LaunchAgent）。同一个一行安装脚本会根据系统选择对应安装包，无需 root 或管理员权限；代理写出的令牌只有你能读取。
+- 每台要监控的 Linux 主机（x86-64、glibc 2.31 或更新版本、systemd 用户会话），或每台 Apple Silicon Mac（macOS 13 或更新版本，按用户的 LaunchAgent）。同一个一行安装脚本会根据系统选择对应安装包，无需 root 或管理员权限；代理写出的令牌只有你能读取。
 - 电脑与主机之间的私有网络通路：同一局域网、VPN 或 tailnet。EbbTop 不是公共中继，也不需要端口转发。macOS 代理要求令牌，并拒绝公网绑定地址。
 
 免费且开源（MIT 许可证）。GitHub Releases 页面继续提供 Windows ZIP（同一个应用，但没有 Store 的自动更新）、Linux 代理、macOS 代理和 macOS 桌面版本。
@@ -134,19 +136,19 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.3.4 提交。首个版本的说明保留在下方"往期版本"中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 667 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
-代理更新、更清晰的实时视图，以及更严格的只读权限。
+主题、可排序且显示容器名称的工作负载、设置快捷键、在同一处添加主机与令牌，以及更安静的只读配对。
 
-- 在状态栏和设置中查看每台主机的代理版本；当代理旧于应用时给出提示和确切的升级命令。
-- 使用 ebbtop-install.sh --update 原地升级代理：先暂存、探测、带备份替换，服务无法稳定启动时自动回滚。设置与令牌保持不变。
-- 可将某个进程固定在表格顶部，其他行重新排序时始终可见。
-- 图表对缺失采样的时间段绘制斜线阴影，不再用一条直线横跨中断。
-- 选中行现在清晰可读：更浅的高亮底色与白色文字，满足 WCAG 2.2 AA 对比度。
-- 发现扫描无结果时，会说明三种真实原因，并显示带复制按钮的配对命令。
-- 只读配对令牌不再能请求进程详情或日志文本；命令行中的机密信息在离开主机前会被替换。
-- 界面继续支持英文、简体中文和繁体中文；应用仍通过 Microsoft Store 更新。
+- 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存。你也可以在 themes 文件夹中用 JSON 文件添加自己的主题；有问题的文件不会被应用，并以一行说明报告。用户主题不做对比度检查。
+- 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%，以及宽窗口中的内存）即可排序，再点一次反向排序；进程表的“工作负载”列也可排序，两张表都可以点击列标题排序。工作负载打开时仍按内存占用从大到小排序。
+- 容器名称。rootless podman 容器在工作负载和进程表中显示容器名称，而不是 libpod-<id>，两处都按该名称排序。
+- Ctrl+,（macOS 上为 Cmd+,）可打开设置，文本框获得焦点时同样有效，不会输入逗号，按钮提示会显示该快捷键。
+- 在同一处添加主机和令牌：来源页的添加行同时接受两者。若凭据存储拒绝该令牌，应用会为本次会话保留它，或如实说明。
+- 只读配对更安静：进程详情与日志的拒绝每条连接只记录一次，不再每秒记录一次；只读客户端不请求详情，终止操作也以相同原因被禁用。
+
+Linux 代理现在可安装在较旧的主机上：glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）。容器名称和更安静的日志属于代理端改动，请运行 ebbtop-install.sh --update；旧版代理的令牌仍然有效。
 ```
 
 ### zh-CN Previous releases
@@ -198,7 +200,7 @@ EbbTop 是一款原生的類 btop 監控工具，用來監控你自己執行的 
 你需要準備
 
 - Windows 10 版本 1809（組建 17763）或更新版本，或 Windows 11，x64。
-- 每台要監控的 Linux 主機（x86-64、glibc 2.39 或更新版本、systemd 使用者工作階段），或每台 Apple Silicon Mac（macOS 13 或更新版本，每位使用者的 LaunchAgent）。同一個一行安裝指令會依系統選擇對應套件，不需要 root 或系統管理員權限；代理程式寫出的權杖只有你能讀取。
+- 每台要監控的 Linux 主機（x86-64、glibc 2.31 或更新版本、systemd 使用者工作階段），或每台 Apple Silicon Mac（macOS 13 或更新版本，每位使用者的 LaunchAgent）。同一個一行安裝指令會依系統選擇對應套件，不需要 root 或系統管理員權限；代理程式寫出的權杖只有你能讀取。
 - 電腦與主機之間的私有網路通路：同一個區域網路、VPN 或 tailnet。EbbTop 不是公共中繼，也不需要連接埠轉送。macOS 代理程式要求權杖，並拒絕公用綁定位址。
 
 免費且開源（MIT 授權）。GitHub Releases 頁面繼續提供 Windows ZIP（同一個應用程式，但沒有 Store 的自動更新）、Linux 代理程式、macOS 代理程式和 macOS 桌面版本。
@@ -208,19 +210,19 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.3.4 提交。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 696 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
-代理程式更新、更清晰的即時檢視，以及更嚴格的唯讀權限。
+主題、可排序且顯示容器名稱的工作負載、設定快速鍵、在同一處新增主機與權杖，以及更安靜的唯讀配對。
 
-- 在狀態列和設定中查看每台主機的代理程式版本；當代理程式舊於應用程式時提供提示和確切的升級命令。
-- 使用 ebbtop-install.sh --update 就地升級代理程式：先暫存、探測、帶備份替換，服務無法穩定啟動時自動回復。設定與權杖維持不變。
-- 可將某個處理程序固定在表格頂端，其他列重新排序時始終可見。
-- 圖表對缺少取樣的時間區間繪製斜線陰影，不再以一條直線橫跨中斷。
-- 選取的列現在清晰可讀：較淺的醒目底色與白色文字，符合 WCAG 2.2 AA 對比度。
-- 探索掃描沒有結果時，會說明三種實際原因，並顯示附複製按鈕的配對命令。
-- 唯讀配對權杖不再能要求處理程序詳細資料或日誌文字；命令列中的機密資訊在離開主機前會被替換。
-- 介面繼續支援英文、簡體中文和繁體中文；應用程式仍透過 Microsoft Store 更新。
+- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存。你也可以在 themes 資料夾中以 JSON 檔新增自己的主題；有問題的檔案不會被套用，並以一行說明回報。使用者主題不做對比度檢查。
+- 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%，以及寬視窗中的記憶體）即可排序，再點一次反向排序；處理程序表的「工作負載」欄也可排序，兩張表都可以點選欄標題排序。工作負載開啟時仍依記憶體用量由大到小排序。
+- 容器名稱。rootless podman 容器在工作負載與處理程序表中顯示容器名稱，而不是 libpod-<id>，兩處都依該名稱排序。
+- Ctrl+,（macOS 為 Cmd+,）可開啟設定，文字欄位取得焦點時同樣有效，不會輸入逗號，按鈕的懸停提示會顯示該快速鍵。
+- 在同一處新增主機和權杖：來源頁的新增列同時接受兩者。若認證存放區拒絕該權杖，應用程式會為本次工作階段保留它，或如實說明。
+- 唯讀配對更安靜：處理程序詳細資料與記錄檔的拒絕每條連線只記錄一次，不再每秒記錄一次；唯讀用戶端不要求詳細資料，終止動作也以相同原因停用。
+
+Linux 代理程式現在可安裝在較舊的主機上：glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）。容器名稱與更安靜的記錄檔屬於代理程式端變更，請執行 ebbtop-install.sh --update；舊版代理程式的權杖仍然有效。
 ```
 
 ### zh-TW Previous releases
@@ -238,21 +240,54 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ## What's new in this version
 
-Applies to the 0.3.4 submission. The first-release block is kept below it in
-"Previous releases" so a reviewer can see what the 0.3.2 Store build carried.
+Applies to the 0.4.1 submission (the Store still serves 0.3.2). Partner
+Center's What's new field takes 1500 characters; the block below is 1497. The
+0.3.2 first-release summary is kept under "Previous releases" so a
+reviewer can see what the live Store build carries. The block lists the
+0.4.0 and 0.4.1 client features a Store user gains; it is not a full
+changelog, because the field has room for the highlights only.
 
 ```
-Agent updating, a sharper live view, and a tighter read-only scope.
+Themes, sortable workloads with container names, a Settings shortcut, a host and its token in one place, and quieter read-only pairing.
 
-- See each host's agent version in the status bar, on its row under Settings > Sources and in Settings > Connection, with a notice and the exact command when that agent is older than the app.
-- Upgrade an agent in place with ebbtop-install.sh --update: staged, probed, swapped with backups, and rolled back automatically if the service does not come up stable. Settings and tokens are preserved.
-- Pin a process to the top of the table so it stays visible while everything else re-sorts.
-- Graphs hatch the exact interval where samples are missing instead of drawing a straight line across an outage.
-- The selected row is now readable: a lighter highlight and white text, meeting WCAG 2.2 AA contrast.
-- A discovery scan that finds nothing explains the three real causes and shows the pair command with a Copy button.
-- A paired (read-only) token can no longer request process detail or journal text, and secret-shaped values are redacted from command lines before they leave the host.
-- The interface remains in English, Simplified Chinese and Traditional Chinese, and the app still updates through the Microsoft Store.
+- Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved. Add your own as JSON files in the themes folder; a broken file is never applied and is reported in one line. User themes are not contrast-checked.
+- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, and Mem in a wide window) to sort, and again to reverse; the process table's Workload column sorts too (wide window), and header clicks sort both. Workloads still opens biggest memory first.
+- Container names. A rootless podman container shows its name, not libpod-<id>, in Workloads and the process table, and both sort by it.
+- Ctrl+, (Cmd+, on macOS) opens Settings, works while a text field has focus, types no comma, and the hover text names it.
+- A host and its token in one place: the Sources add row takes both. If the credential store refuses the token, the app keeps it for the session or says so.
+- Read-only pairing is quieter: process detail and journal refusals are logged once per connection, not once a second; a read-only client asks for no detail, and Kill is disabled for that reason.
+
+The Linux agent installs on older hosts: glibc 2.31+ (Debian 11+, Ubuntu 20.04+). Container names and the quieter journal are agent-side: run ebbtop-install.sh --update. Older agents keep their tokens.
 ```
+
+## How these lengths were measured
+
+Partner Center counts characters, not bytes, and a count recorded here that
+disagrees with the field limit is a false claim even when the text fits. Every
+number below was produced by decoding the shipped block and calling `len()` on
+it, so CJK text counts per character (`FENCE` is three backticks):
+
+```sh
+python3 - <<'PY'
+FENCE = chr(96) * 3
+t = open('docs/store-listing.md', encoding='utf-8').read()
+for head in ("### zh-CN What's new", "### zh-TW What's new",
+             "## What's new in this version"):
+    i = t.index(head)
+    s = t.index(FENCE + '\n', i) + len(FENCE) + 1
+    print(head, len(t[s:t.index('\n' + FENCE, s)]))
+h = t.rindex('keywords / search terms')      # the section, not this script
+s = t.index(FENCE + '\n', h) + len(FENCE) + 1
+block = t[s:t.index('\n' + FENCE, s)].replace('\n', ' ')
+e = [k.strip() for k in block.split(',') if k.strip()]
+print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
+      max(map(len, e)), 'longest', repr(max(e, key=len)))
+PY
+```
+
+Measured: en-US 1497, zh-CN 667, zh-TW 696 characters against the 1500 limit,
+and the keyword set 7 entries, 10 words and a 15-character longest entry
+(`process monitor`) against caps of 7, 21 and 40.
 
 ## Previous releases (kept for the record)
 
@@ -272,8 +307,12 @@ First Store release (0.3.2).
 Live CPU, memory, network and disk panels; GPU on Linux hosts
 Apple Silicon Mac hosts (macOS 13+) as well as Linux x86-64 hosts
 Sortable, filterable process table
+Sort by any column of the Workloads pane and the process table
 Per-process detail: command, working directory, children, threads, CPU and memory graphs
 Workload grouping by systemd unit and container on Linux hosts
+Container names for rootless podman workloads, in Workloads and the process table
+Three colour themes (dark, light, high contrast) plus your own theme files
+Settings opens with Ctrl+, or Cmd+,
 Multiple hosts in one window, switchable inline
 Pairing with a six-digit code (read-only token)
 Tokens kept in the Windows credential store
@@ -340,10 +379,11 @@ https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1440x216
 
 ## Screenshots
 
-Eleven images, all exactly 1366x768, in `docs/store-screenshots/`. The English
-scene set is what the `en-US` listing uses; the six localized ones carry the
-same scenes in the language of each storefront listing, so a Chinese listing
-never shows an English screenshot.
+Thirteen images, all exactly 1366x768, in `docs/store-screenshots/`: nine
+English scenes and the four localized ones that carry the dashboard and detail
+scene in the language of each storefront listing, so a Chinese listing never
+shows an English screenshot. The two 0.3.4-era scenes (pinned process, empty
+discovery) ship in English only.
 
 Partner Center takes a caption per image. Use these — they describe what the
 scene shows, in the language of the listing they belong to.
@@ -356,6 +396,8 @@ scene shows, in the language of the listing they belong to.
 | `process-detail-en.png` | The process detail inspector: command line with Copy, CPU time, virtual memory, start time, working directory, executable, child processes, top threads, and CPU and memory history graphs for the selected process. |
 | `pairing-discovered.png` | First run: EbbTop finds the agents on your own network, showing each host name, agent version and address. |
 | `pairing-code.png` | Pairing with a six-digit code: the app exchanges the code for a read-only token and stores it, so no token is typed by hand. |
+| `pinned-process.png` | A process pinned to the top of the table: the pinned chip beside the row count names it, and the rest of the table stays sorted by the CPU% header. |
+| `discovery-empty.png` | A discovery scan that found nothing: the three real causes, the exact ebbtop-agent --pair command, and the manual address and token fields below it. |
 
 **zh-CN**
 
@@ -377,6 +419,8 @@ scene shows, in the language of the listing they belong to.
 | `ebbtop-store-1366x768-process-detail-en.png` | A selected process: detail inspector with command line, CPU time, memory, cwd/exe, children, threads and two history graphs | en-US |
 | `ebbtop-store-1366x768-pairing-discovered.png` | Pairing wizard: agents found on this network | en-US |
 | `ebbtop-store-1366x768-pairing-code.png` | Pairing wizard: the six-digit code step | en-US |
+| `ebbtop-store-1366x768-pinned-process.png` | A pinned process held at the top of the table, with its chip | en-US |
+| `ebbtop-store-1366x768-discovery-empty.png` | Discovery scan with zero results and its coaching panel | en-US |
 | `ebbtop-store-1366x768-dashboard-zh-cn.png` | Dashboard, Simplified Chinese interface | zh-CN |
 | `ebbtop-store-1366x768-process-detail-zh-cn.png` | Process detail inspector, Simplified Chinese | zh-CN |
 | `ebbtop-store-1366x768-dashboard-zh-tw.png` | Dashboard, Traditional Chinese interface | zh-TW |
@@ -384,9 +428,9 @@ scene shows, in the language of the listing they belong to.
 
 The four unsuffixed files (`dashboard.png`, `processes.png`, `pairing-code.png`,
 `pairing-discovered.png`) are the original English scene set. `dashboard.png`
-and `dashboard-en.png` are the same scene; `processes.png` is the table without
-a selection. Keep them because the README and older notes reference them, but
-the Store listing uses the suffixed set.
+is the same scene as `dashboard-en.png` without the final workload rows;
+`processes.png` is the table without a selection. Keep them because the README
+and older notes reference them, but the Store listing uses the suffixed set.
 
 Every image is generated, not captured by hand, from the app's own offscreen
 renderer with fixture data (no real host names, addresses or tokens). Exact
@@ -547,9 +591,9 @@ configuration is missing on Microsoft's side. To see a populated dashboard:
    run `~/Library/Application Support/ebbtop-agent/bin/ebbtop-agent --pair` on
    the Mac and enter the six-digit code.
 
-Without a host, the four screenshots on the listing show the populated
-dashboard, the process table, and both steps of the pairing wizard; they are
-rendered from the shipping build, not mocked up.
+Without a host, the screenshots on the listing show the populated dashboard, the
+process table, the pinned row, the zero-result scan and both steps of the
+pairing wizard; they are rendered from the shipping build, not mocked up.
 
 The app makes no outbound connection except to the hosts the customer configures.
 The Store build has no update check and no in-app updater, because the Store
@@ -565,10 +609,12 @@ refused that action.
 
 ## Store listing keywords / search terms
 
+Partner Center caps keywords at 7 entries, 40 characters each and 21 words in
+total. This set is 7 entries, 10 words, longest entry 15 characters
+(`process monitor`):
+
 ```
-system monitor, process monitor, linux, macos, apple silicon, remote monitoring,
-btop, htop, task manager, server monitor, homelab, tailscale, process table,
-resource monitor
+linux, macos, apple silicon, system monitor, process monitor, btop, homelab
 ```
 
 ## Support and additional information
@@ -580,7 +626,7 @@ resource monitor
 | Privacy policy | `https://ebbwater.net/ebbtop/privacy.html` |
 | License | MIT (`LICENSE` in the repository) |
 | Source code | `https://github.com/Ebbwater/ebbtop` |
-| System requirements | Windows 10 1809+ / Windows 11, x64; for each machine monitored, a Linux x86-64 host (glibc 2.39+, systemd user) or an Apple Silicon Mac (macOS 13+, per-user LaunchAgent) running the EbbTop agent |
+| System requirements | Windows 10 1809+ / Windows 11, x64; for each machine monitored, a Linux x86-64 host (glibc 2.31+, systemd user) or an Apple Silicon Mac (macOS 13+, per-user LaunchAgent) running the EbbTop agent |
 | Age rating | Lowest tier; see the questionnaire guidance above |
 
 ## Pricing and availability
@@ -600,5 +646,17 @@ in-app purchases, no subscriptions, no ads.
       is the same reader the job runs; `OPTIONAL="TRUE"` failures are findings,
       not blockers).
 - [ ] Screenshots re-rendered at 1366x768 from the same commit.
-- [ ] Package uploaded **unsigned**: the Store re-signs it.
+- [ ] Unsigned MSIX submitted by the `store-publish` workflow
+      (`store-publish.yml`, which runs after a green `windows-build` for the
+      tag); the Store re-signs it. That workflow is off until the owner sets
+      `STORE_PUBLISH_ENABLED=true` and provisions the `store-publish`
+      environment (see [SIGNING.md](SIGNING.md), "Automatic Store publishing"),
+      so a manual Partner Center upload is still the fallback.
+      `verify-msix.py` and `wack-gate` must pass, and the submission summary
+      must report an accepted status (`PreProcessing`, `Certification`,
+      `Release`, `Publishing` or `Published`). The CLI prints a submission id
+      only with a failure or a certification report, so on a clean success
+      read the id from Partner Center. Being in
+      certification is a successful submission; the listing appears up to
+      three business days later.
 - [ ] Listing text above pasted; age rating questionnaire answered as above.

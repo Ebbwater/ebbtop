@@ -182,6 +182,35 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                 let d = collect_disks(&state).await;
                 let _ = send_json(&mut socket, &d).await;
             }
+            Message::Text(ref text) if text == "get_container_labels" => {
+                // Additive JSON control plane, like disks. Read-only tokens
+                // get it: it carries container names and images, no process
+                // detail, no argv, no environment.
+                //
+                // The collection is cached for 30 s and the cache stores a
+                // failure as an empty map, so a host without a container
+                // runtime costs one stat and a broken one cannot become an
+                // error loop. Source precedence lives in `containers::collect`.
+                let cached = {
+                    let cache = state.cache_container_labels.lock().await;
+                    cache
+                        .is_fresh(crate::containers::TTL)
+                        .then(|| cache.get().cloned())
+                        .flatten()
+                };
+                // Never hold the lock across the exec: two clients asking at
+                // once each pay for one list, which is cheaper than a reply
+                // serialised behind someone else's subprocess.
+                let labels = match cached {
+                    Some(v) => v,
+                    None => {
+                        let fresh = crate::containers::collect().await;
+                        state.cache_container_labels.lock().await.set(fresh.clone());
+                        fresh
+                    }
+                };
+                let _ = send_json(&mut socket, &labels).await;
+            }
             Message::Text(ref text) if text == "get_processes" => {
                 let payload = collect_processes_all(&state).await;
 

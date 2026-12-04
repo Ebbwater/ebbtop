@@ -21,7 +21,7 @@ proves that the bytes it hands over are the bytes the release published.
    refused with one line and no network access. A Rosetta shell on an arm64 Mac
    is named precisely (`arch -arm64 bash`) instead of being silently served the
    wrong package.
-2. **Preflight.** Linux: `x86_64`, glibc ≥ 2.39, a systemd user manager.
+2. **Preflight.** Linux: `x86_64`, glibc ≥ 2.31, a systemd user manager.
    macOS: `arm64`, a logged-in launchd user domain.
 3. **Release.** `latest` via the GitHub API, `--version <tag>` to pin,
    `--archive <path>` for a local tarball with no network at all.

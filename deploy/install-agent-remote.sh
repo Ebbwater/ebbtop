@@ -48,7 +48,7 @@ fi
 echo "target: $TARGET arch=$arch bind=$BIND port=$PORT"
 
 # Fresh release binary from this tree (same flags as install-agent.sh).
-(cd "$REPO" && cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu)
+(cd "$REPO" && cargo build --release --locked -p ebbtop-agent --no-default-features --features gpu,podman-db)
 
 BIN="$REPO/target/release/ebbtop-agent"
 scp ${EBBTOP_SSH_OPTS:-} "$BIN" "$TARGET:ebbtop-agent-new"

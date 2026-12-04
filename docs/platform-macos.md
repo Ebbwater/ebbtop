@@ -18,7 +18,7 @@ Nothing about that command changed. The script selects the package from
 
 | Host | Package | Service | Status |
 |---|---|---|---|
-| Linux x86_64, glibc ≥ 2.39, systemd user manager | `ebbtop-agent-linux-x86_64.tar.gz` | systemd user unit | existing behaviour, unchanged |
+| Linux x86_64, glibc ≥ 2.31, systemd user manager | `ebbtop-agent-linux-x86_64.tar.gz` | systemd user unit | existing behaviour, unchanged |
 | macOS 13+, Apple Silicon (arm64) | `ebbtop-agent-macos-arm64.tar.gz` | per-user LaunchAgent | new in this release |
 
 Refused, with one line and no network access: any other OS, any other

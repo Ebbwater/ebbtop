@@ -1,6 +1,8 @@
 //! Library interface for ebbtop_agent functionality.
 
 pub mod args;
+pub mod containers;
+pub mod containers_db;
 pub mod discovery;
 pub mod envfile;
 pub mod gpu;

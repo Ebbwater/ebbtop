@@ -1,0 +1,293 @@
+name: store-publish
+
+# Automatic Microsoft Store publishing, in its OWN workflow.
+#
+# Why it is not a job in windows-build.yml: `deploy/release/assemble.sh` refuses
+# a windows-build run whose conclusion is not `success`, and GitHub records a
+# failed job as a failed RUN conclusion (a job-level `continue-on-error` marks
+# the job green but still fails the run). Any Store problem in that workflow
+# would therefore block release assembly. Store certification takes up to
+# three business days, so a job that waited for it would block every release.
+# Separate workflows cannot influence each other's conclusion, which is the
+# property this file exists for.
+#
+# Trigger: completion of `windows-build` (tag pushes and manual dispatch). The
+# job runs only for a successful run whose head_branch is a `vX.Y.Z` tag, and
+# only when the owner has opted in with the repository variable
+# STORE_PUBLISH_ENABLED=true. A manual dispatch or non-tag run is skipped with a
+# notice; a fork, a failed run or a moved tag is refused. Neither outcome has
+# any effect on windows-build.
+#
+# The MSIX is consumed from the windows-build run that produced it (run-id +
+# github-token), and store_publish.py re-verifies its digest, BUILD version and
+# BUILD commit against the triggering run's head_sha before any Store call.
+
+on:
+  workflow_run:
+    workflows: ["windows-build"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "windows-build run id whose MSIX to publish"
+        type: string
+        required: true
+      tag:
+        description: "Release tag to publish, for example v0.4.1; defaults to the run's tag"
+        type: string
+        default: ""
+      dry_run:
+        description: "Run preflight only; no Store calls"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  store-publish:
+    name: Publish the MSIX to the Microsoft Store
+    # Opt-in, and only after a green windows-build for a release tag.
+    if: >-
+      vars.STORE_PUBLISH_ENABLED == 'true' &&
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' ||
+       github.event_name == 'workflow_dispatch')
+    environment: store-publish
+    runs-on: windows-latest
+    timeout-minutes: 45
+    concurrency:
+      group: ebbtop-store-publish
+      cancel-in-progress: false
+    env:
+      AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+      SELLER_ID: ${{ secrets.SELLER_ID }}
+      AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+      AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+      AZURE_AD_APPLICATION_CERT_B64: ${{ secrets.AZURE_AD_APPLICATION_CERT_B64 }}
+      AZURE_AD_APPLICATION_CERT_PASSWORD: ${{ secrets.AZURE_AD_APPLICATION_CERT_PASSWORD }}
+    steps:
+      # ---------------------------------------------------------------------
+      # Resolve which build run and release tag this publish is for.
+      # ---------------------------------------------------------------------
+      - name: Resolve the target run and tag
+        id: target
+        shell: pwsh
+        env:
+          # Read-only GITHUB_TOKEN for this step's run and tag-ref reads
+          # (download-artifact gets its own below). Note the Store credentials
+          # are job-level env, so they are present here too; this step only
+          # calls `gh api` on this repository and prints none of them.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runId = $env:RUN_ID
+          $tag = ''
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $runId = $env:INPUT_RUN_ID.Trim()
+            if (-not $runId) { throw 'workflow_dispatch needs run_id' }
+            $tag = $env:INPUT_TAG.Trim()
+          }
+          # Bind the decision to the run object and to git, not to the event
+          # payload alone: the run must be a successful push of a tag, and the
+          # tag must still point at the run's commit.
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$runId" | ConvertFrom-Json
+          if ($run.repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw "run $runId belongs to '$($run.repository.full_name)', not $env:GITHUB_REPOSITORY"
+          }
+          if ($run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw "run $runId built code from '$($run.head_repository.full_name)', not $env:GITHUB_REPOSITORY"
+          }
+          if ($run.conclusion -ne 'success') {
+            throw "run $runId concluded '$($run.conclusion)', not success"
+          }
+          if ($run.event -ne 'push') {
+            # A manual windows-build dispatch also fires workflow_run. It is not
+            # a release, so skip with a notice (green), never publish it.
+            "ready=false" >> $env:GITHUB_OUTPUT
+            @(
+              '### Store publish skipped',
+              '',
+              "Run $runId was a ``$($run.event)`` run, not a tag push; only a tag-push windows-build run is published.",
+              ''
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host "store publish: run $runId was a '$($run.event)' run, not a tag push; nothing to publish"
+            exit 0
+          }
+          # The run object is authoritative for the ref name; the payload's
+          # head_branch is only a fallback for an older API shape.
+          if (-not $tag) { $tag = $run.head_branch }
+          if (-not $tag) { $tag = $env:HEAD_BRANCH }
+          # A branch push is not a release: skip it rather than publish one.
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            "ready=false" >> $env:GITHUB_OUTPUT
+            @(
+              '### Store publish skipped',
+              '',
+              "The triggering run's head_branch is ``$tag``, which is not a vX.Y.Z release tag.",
+              'A branch or manual build dispatches no Store submission.',
+              ''
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host "store publish: '$tag' is not a release tag; nothing to publish"
+            exit 0
+          }
+          $ref = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" | ConvertFrom-Json
+          $sha = $ref.object.sha
+          if ($ref.object.type -eq 'tag') {
+            $sha = (gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$sha" | ConvertFrom-Json).object.sha
+          }
+          if ($sha -ne $run.head_sha) {
+            throw "tag $tag points at $sha, run $runId built $($run.head_sha)"
+          }
+          "ready=true" >> $env:GITHUB_OUTPUT
+          "run_id=$runId" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "store publish: run $runId tag $tag commit $sha"
+
+      # ---------------------------------------------------------------------
+      # Credential preflight: names only, never a value. A half-provisioned
+      # environment ends here with a notice and success.
+      # ---------------------------------------------------------------------
+      - name: Preflight the Store credentials
+        id: preflight
+        if: steps.target.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          $required = @(
+            'AZURE_AD_TENANT_ID',
+            'SELLER_ID',
+            'AZURE_AD_APPLICATION_CLIENT_ID'
+          )
+          $credential = @(
+            @('AZURE_AD_APPLICATION_CERT_B64', 'AZURE_AD_APPLICATION_CERT_PASSWORD'),
+            @('AZURE_AD_APPLICATION_SECRET')
+          )
+          $missing = @()
+          foreach ($name in $required) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              $missing += $name
+            }
+          }
+          $hasCredential = $false
+          foreach ($pair in $credential) {
+            $allSet = $true
+            foreach ($name in $pair) {
+              if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+                $allSet = $false
+              }
+            }
+            if ($allSet) { $hasCredential = $true }
+          }
+          if (-not $hasCredential) {
+            $missing += 'AZURE_AD_APPLICATION_CERT_B64 + AZURE_AD_APPLICATION_CERT_PASSWORD'
+            $missing += '(or) AZURE_AD_APPLICATION_SECRET'
+          }
+          if ($missing.Count -gt 0) {
+            $notice = @(
+              '### Store publish skipped: credentials are not provisioned',
+              '',
+              'STORE_PUBLISH_ENABLED is set, but these are empty:',
+              ''
+            ) + ($missing | ForEach-Object { "- ``$_``" }) + @(
+              '',
+              'Nothing was published and no Store call was made. This is not a',
+              'release failure: API publishing is independent of the release',
+              'artifacts, and assemble.sh never reads this workflow.',
+              'Provision the `store-publish` environment and its secrets',
+              '(docs/SIGNING.md, "Automatic Store publishing"), then re-run this',
+              'workflow for the tag.'
+            )
+            $notice | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host 'store publish preflight: credentials missing; skipping publish'
+            foreach ($name in $missing) { Write-Host "  missing: $name" }
+            "ready=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          Write-Host 'store publish preflight: all required credentials present'
+          "ready=true" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        if: steps.preflight.outputs.ready == 'true'
+        with:
+          # The tag's own scripts, so the wrapper that publishes is the one
+          # reviewed with the package being published.
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        if: steps.preflight.outputs.ready == 'true'
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        if: steps.preflight.outputs.ready == 'true'
+        with:
+          # Artifact names end in the tag (tag builds) or the run number
+          # (dispatch runs), so match the prefix and let preflight pick.
+          pattern: EbbTop-Store-msix-*
+          run-id: ${{ steps.target.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: msix
+          merge-multiple: true
+
+      - uses: microsoft/microsoft-store-apppublisher@v1.1
+        if: steps.preflight.outputs.ready == 'true'
+
+      - name: Materialize certificate
+        if: steps.preflight.outputs.ready == 'true' && env.AZURE_AD_APPLICATION_CERT_B64 != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes(
+            (Join-Path $env:RUNNER_TEMP 'ebbtop-store-cert.pfx'),
+            [Convert]::FromBase64String($env.AZURE_AD_APPLICATION_CERT_B64))
+          "AZURE_AD_APPLICATION_CERT_PATH=$(Join-Path $env:RUNNER_TEMP 'ebbtop-store-cert.pfx')" >> $env:GITHUB_ENV
+
+      - name: Publish to the Store
+        id: publish
+        if: steps.preflight.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          STORE_PUBLISH_TAG: ${{ steps.target.outputs.tag }}
+          STORE_PUBLISH_COMMIT: ${{ steps.target.outputs.sha }}
+          STORE_PUBLISH_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $extra = @()
+          if ($env:STORE_PUBLISH_DRY_RUN -eq 'true') { $extra += '--dry-run' }
+          $summary = Join-Path $env:RUNNER_TEMP 'store-publish-summary.md'
+          python deploy/windows/msix/store_publish.py `
+            --artifact-dir msix `
+            --tag $env:STORE_PUBLISH_TAG `
+            --product-id 9PJJXH1SBQ23 `
+            --expect-commit $env:STORE_PUBLISH_COMMIT `
+            --summary-file $summary @extra
+          if ($LASTEXITCODE -ne 0) { throw "store_publish.py exited $LASTEXITCODE" }
+
+      - name: Write the run summary
+        # Only when this run actually attempted a publish: a skipped branch run
+        # already wrote its own notice in the first step.
+        if: always() && steps.target.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          # Success writes the block from the wrapper (status, submission id,
+          # digest). A failure gets a pointer instead: the log holds the reason
+          # and this workflow never gates a release.
+          $summary = Join-Path $env:RUNNER_TEMP 'store-publish-summary.md'
+          if (Test-Path $summary) {
+            Get-Content $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } else {
+            @(
+              '### Microsoft Store publish did not complete',
+              '',
+              'No submission summary was produced; read the "Publish to the',
+              'Store" step log for the reason. Release artifacts are unaffected:',
+              'this workflow is independent of windows-build.',
+              ''
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
