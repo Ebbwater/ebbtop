@@ -136,19 +136,21 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 667 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 586 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
 
 ```
-主题、可排序且显示容器名称的工作负载、设置快捷键、在同一处添加主机与令牌，以及更安静的只读配对。
+自 0.3.2 以来的新功能：主题、可排序的工作负载、容器名称、固定进程，以及更方便地添加主机。
 
-- 主题。设置新增“主题”标签页：深色（默认，颜色不变）、浅色和高对比度，选择后立即生效并保存。你也可以在 themes 文件夹中用 JSON 文件添加自己的主题；有问题的文件不会被应用，并以一行说明报告。用户主题不做对比度检查。
-- 可排序的工作负载。点击“工作负载”的任意一列（工作负载、进程数、CPU%、MEM%，以及宽窗口中的内存）即可排序，再点一次反向排序；进程表的“工作负载”列也可排序，两张表都可以点击列标题排序。工作负载打开时仍按内存占用从大到小排序。
-- 容器名称。rootless podman 容器在工作负载和进程表中显示容器名称，而不是 libpod-<id>，两处都按该名称排序。
-- Ctrl+,（macOS 上为 Cmd+,）可打开设置，文本框获得焦点时同样有效，不会输入逗号，按钮提示会显示该快捷键。
-- 在同一处添加主机和令牌：来源页的添加行同时接受两者。若凭据存储拒绝该令牌，应用会为本次会话保留它，或如实说明。
-- 只读配对更安静：进程详情与日志的拒绝每条连接只记录一次，不再每秒记录一次；只读客户端不请求详情，终止操作也以相同原因被禁用。
-
-Linux 代理现在可安装在较旧的主机上：glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）。容器名称和更安静的日志属于代理端改动，请运行 ebbtop-install.sh --update；旧版代理的令牌仍然有效。
+- 主题。设置新增“主题”选项卡：深色（默认）、浅色和高对比度，选择后立即生效并保存。你也可以用 JSON 文件添加自己的主题；有问题的文件不会被应用。在 Windows 中切换深色与浅色模式不再重置颜色，浅色主题的图表线条也更易辨认。
+- 可排序的工作负载。点击“工作负载”的任意一列即可排序，再点一次反向排序。在宽窗口中，进程表的“工作负载”列也可排序，用鼠标点击进程表的任意列标题现在也会排序。
+- 容器名称。rootless podman 容器显示容器名称，而不是 libpod-<id>，并按该名称排序（需要 0.4.1 代理）。
+- 固定进程，使其始终显示在表格顶部；进程退出时应用会注明。
+- 断开连接的时段会在图表上以阴影标出，而不是画成一条平线。
+- Ctrl+, 可打开设置，在文本框中输入时同样有效。
+- 在来源页的同一处添加主机和令牌。若凭据存储拒绝该令牌，应用会为本次会话保留它，或如实说明。
+- 扫描主机未找到任何代理时，应用会列出可能的原因和确切的配对命令。
+- 代理版本。状态栏、设置和来源页显示代理版本；代理过旧时会提示，并给出确切的升级命令。
+- 只读配对。以只读方式配对的客户端不再请求进程详情；进程详情会说明原因，终止操作也被禁用。
 ```
 
 ### zh-CN Previous releases
@@ -210,19 +212,21 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 696 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 622 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
 
 ```
-主題、可排序且顯示容器名稱的工作負載、設定快速鍵、在同一處新增主機與權杖，以及更安靜的唯讀配對。
+自 0.3.2 以來的新功能：主題、可排序的工作負載、容器名稱、固定處理程序，以及更方便地新增主機。
 
-- 主題。設定新增「主題」索引標籤：深色（預設，顏色不變）、淺色與高對比度，選擇後立即生效並儲存。你也可以在 themes 資料夾中以 JSON 檔新增自己的主題；有問題的檔案不會被套用，並以一行說明回報。使用者主題不做對比度檢查。
-- 可排序的工作負載。點選「工作負載」的任一欄（工作負載、處理程序數、CPU%、MEM%，以及寬視窗中的記憶體）即可排序，再點一次反向排序；處理程序表的「工作負載」欄也可排序，兩張表都可以點選欄標題排序。工作負載開啟時仍依記憶體用量由大到小排序。
-- 容器名稱。rootless podman 容器在工作負載與處理程序表中顯示容器名稱，而不是 libpod-<id>，兩處都依該名稱排序。
-- Ctrl+,（macOS 為 Cmd+,）可開啟設定，文字欄位取得焦點時同樣有效，不會輸入逗號，按鈕的懸停提示會顯示該快速鍵。
-- 在同一處新增主機和權杖：來源頁的新增列同時接受兩者。若認證存放區拒絕該權杖，應用程式會為本次工作階段保留它，或如實說明。
-- 唯讀配對更安靜：處理程序詳細資料與記錄檔的拒絕每條連線只記錄一次，不再每秒記錄一次；唯讀用戶端不要求詳細資料，終止動作也以相同原因停用。
-
-Linux 代理程式現在可安裝在較舊的主機上：glibc 2.31 或更新版本（Debian 11+、Ubuntu 20.04+）。容器名稱與更安靜的記錄檔屬於代理程式端變更，請執行 ebbtop-install.sh --update；舊版代理程式的權杖仍然有效。
+- 主題。設定新增「主題」索引標籤：深色（預設）、淺色與高對比度，選擇後立即生效並儲存。你也可以用 JSON 檔新增自己的主題；有問題的檔案不會被套用。在 Windows 中切換深色與淺色模式不再重設顏色，淺色主題的圖表線條也更容易辨識。
+- 可排序的工作負載。點選「工作負載」的任一欄即可排序，再點一次反向排序。在寬視窗中，處理程序表的「工作負載」欄也可排序，用滑鼠點選處理程序表的任一欄標題現在也會排序。
+- 容器名稱。rootless podman 容器顯示容器名稱，而不是 libpod-<id>，並依該名稱排序（需要 0.4.1 代理程式）。
+- 固定處理程序，使其一直顯示在表格頂端；處理程序結束時應用程式會註明。
+- 中斷連線的時段會在圖表上以陰影標示，而不是畫成一條平線。
+- Ctrl+, 可開啟設定，在文字欄位中輸入時同樣有效。
+- 在來源頁的同一處新增主機和權杖。若認證存放區拒絕該權杖，應用程式會為本次工作階段保留它，或如實說明。
+- 掃描主機找不到任何代理程式時，應用程式會列出可能的原因和確切的配對指令。
+- 代理程式版本。狀態列、設定與來源頁顯示代理程式版本；代理程式過舊時會提示，並提供確切的升級指令。
+- 唯讀配對。以唯讀方式配對的用戶端不再要求處理程序詳細資料；詳細資料窗格會說明原因，終止動作也會停用。
 ```
 
 ### zh-TW Previous releases
@@ -241,23 +245,30 @@ Linux 代理程式現在可安裝在較舊的主機上：glibc 2.31 或更新版
 ## What's new in this version
 
 Applies to the 0.4.1 submission (the Store still serves 0.3.2). Partner
-Center's What's new field takes 1500 characters; the block below is 1497. The
+Center's What's new field takes 1500 characters; the block below is 1456. The
 0.3.2 first-release summary is kept under "Previous releases" so a
-reviewer can see what the live Store build carries. The block lists the
-0.4.0 and 0.4.1 client features a Store user gains; it is not a full
-changelog, because the field has room for the highlights only.
+reviewer can see what the live Store build carries.
+
+Format rule for every submission: the block lists **app changes only** since the
+version the Store currently serves (agent, installer and release tooling are out:
+a Store user gets only the app). It opens with one line, `New since <Store
+version>: <highlights>.`, then one `- Topic. What changed.` bullet per feature,
+merging every release in between. Keep it at or under 1500 characters, and keep
+zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-Themes, sortable workloads with container names, a Settings shortcut, a host and its token in one place, and quieter read-only pairing.
+New since 0.3.2: themes, sortable workloads, container names, pinning, and an easier way to add a host.
 
-- Themes. Settings gains a Theme tab: Dark (the default, colours unchanged), Light and High contrast, applied at once and saved. Add your own as JSON files in the themes folder; a broken file is never applied and is reported in one line. User themes are not contrast-checked.
-- Sortable workloads. Click any Workloads column (Workload, PIDs, CPU%, MEM%, and Mem in a wide window) to sort, and again to reverse; the process table's Workload column sorts too (wide window), and header clicks sort both. Workloads still opens biggest memory first.
-- Container names. A rootless podman container shows its name, not libpod-<id>, in Workloads and the process table, and both sort by it.
-- Ctrl+, (Cmd+, on macOS) opens Settings, works while a text field has focus, types no comma, and the hover text names it.
-- A host and its token in one place: the Sources add row takes both. If the credential store refuses the token, the app keeps it for the session or says so.
-- Read-only pairing is quieter: process detail and journal refusals are logged once per connection, not once a second; a read-only client asks for no detail, and Kill is disabled for that reason.
-
-The Linux agent installs on older hosts: glibc 2.31+ (Debian 11+, Ubuntu 20.04+). Container names and the quieter journal are agent-side: run ebbtop-install.sh --update. Older agents keep their tokens.
+- Themes. Settings has a Theme tab: Dark (the default), Light and High contrast, applied at once and saved. Add your own as JSON files; a broken file is never applied. Switching Windows between dark and light mode no longer resets the colours, and Light theme graph lines are easier to read.
+- Sortable workloads. Click any Workloads column to sort, and again to reverse. In a wide window the process table's Workload column sorts too, and a mouse click on any process table header now sorts it.
+- Container names. Rootless podman containers show their name instead of libpod-<id>, and sort by it (needs agent 0.4.1).
+- Pin a process to keep it at the top of the table; the app says when it exits.
+- Time spent disconnected is shaded on the graphs, not drawn as a flat line.
+- Ctrl+, opens Settings, even while you type in a field.
+- Add a host and its token in one place, on the Sources tab. If the credential store refuses the token, the app keeps it for the session or says so.
+- When a host scan finds nothing, the app names likely causes and the exact pairing command.
+- Agent version. The status bar, Settings and Sources show the agent's version, and an outdated agent gets a notice with the exact upgrade command.
+- Read-only pairing. A client paired read-only no longer asks for process detail; the detail pane says why, and Kill is disabled.
 ```
 
 ## How these lengths were measured
@@ -285,7 +296,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 1497, zh-CN 667, zh-TW 696 characters against the 1500 limit,
+Measured: en-US 1456, zh-CN 586, zh-TW 622 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
