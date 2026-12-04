@@ -400,8 +400,13 @@ exclude it yourself.
 **The Microsoft Store is the signed channel.** EbbTop is packaged as an MSIX
 for the Store, and Microsoft re-signs it with a Microsoft certificate during
 publishing, so a Store install carries a trusted signature and no SmartScreen
-reputation problem. The package is built and certified by the `store-package`
-and `wack-gate` jobs; submission through Partner Center is the owner's step.
+reputation problem. The `store-package` and `wack-gate` jobs gate a
+`store-publish` job that commits the unsigned MSIX to Store product
+`9PJJXH1SBQ23` and polls to PUBLISHED. The owner approves by tagging; no
+listing or metadata changes are made. A manual `workflow_dispatch` with `tag`
+set and `dry_run` false also publishes. Publishing uses an owner-provisioned
+dedicated Entra application with the Partner Center Manager role; its
+certificate or secret lives in GitHub secrets.
 See [the Store listing pack](docs/store-listing.md) for the listing copy and
 [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
 
