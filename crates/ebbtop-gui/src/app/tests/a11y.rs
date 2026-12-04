@@ -1282,11 +1282,15 @@ fn a11y_key_command_comma_opens_settings() {
     app.url_edit = "ws://unsaved".into();
     app.token_edit = "typed-token".into();
     let f = w.settle(&mut app, SCREEN);
+    // The grid draws a `Agent URL` label beside a field that also carries that
+    // accessible name, so the lookup pins the role: the node this test focuses
+    // is the input, and a label that happens to arrive in the same frame delta
+    // must not be mistaken for it.
     let agent_url = f
         .nodes
         .iter()
-        .find(|n| n.name() == Some("Agent URL"))
-        .expect("the Settings connection fields must be in the tree");
+        .find(|n| n.role == egui::Role::TextInput && n.name() == Some("Agent URL"))
+        .expect("the Settings connection URL input must be in the tree");
     let target = agent_url.id;
     w.frame(
         &mut app,

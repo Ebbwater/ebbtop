@@ -432,6 +432,51 @@ pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, label: &str) {
     p.galley(pos, galley, text());
 }
 
+/// Which second line the guidance draws for `url`: a `wss://` address takes
+/// `NetNoteWss` (monitoring cannot use it), anything else is the plain-`ws://`
+/// case, where the reader is told what a VPN/tailnet protects and what a shared
+/// LAN exposes. Split out from the drawing so the choice is testable without a
+/// frame, and so no surface can pick a different rule.
+pub fn network_note_address_key(url: &str) -> crate::l10n::Key {
+    if url.trim().to_ascii_lowercase().starts_with("wss://") {
+        crate::l10n::Key::NetNoteWss
+    } else {
+        crate::l10n::Key::NetNotePrivate
+    }
+}
+
+/// Connection-time network guidance, drawn identically on every surface that
+/// takes a credential: the wizard (once, above both entry routes), Settings >
+/// Sources (once under the manual add row and once under the pairing address,
+/// because those are separate fields) and Settings > Connection. Both the
+/// pairing-code path and the manual-token path send the same secret the same
+/// way, so the wording is one function and cannot drift between them.
+///
+/// `url` decides the second line and nothing else. A `wss://` address cannot be
+/// monitored by this build — `ebbtop-core` builds `tokio-tungstenite` with its
+/// default `connect`/`handshake` features only, so there is no TLS backend and
+/// the connect fails with `TlsFeatureNotEnabled` — so that line says so and
+/// names the one hop that does speak TLS: pairing, an `https://` request through
+/// `reqwest` with rustls. Every other address gets the statement that a
+/// VPN/tailnet tunnel protects the traffic while a shared LAN exposes the token
+/// and the pairing code — the app cannot observe which one it is on, so it
+/// names both and lets the reader match their own network. Never phrased as a
+/// reassurance: the shipped transport is plain `ws://` and says so.
+pub fn network_note(ui: &mut Ui, locale: crate::l10n::Locale, url: &str) {
+    use crate::l10n::{self, Key};
+    let key = network_note_address_key(url);
+    ui.add_space(2.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(l10n::text(locale, Key::NetNoteTransport))
+                .small()
+                .color(dim()),
+        )
+        .wrap(),
+    );
+    ui.add(egui::Label::new(RichText::new(l10n::text(locale, key)).small().color(dim())).wrap());
+}
+
 /// One classified failure, drawn the same way on every surface (E4): the
 /// class as a red headline, one concrete next action, then the scrubbed
 /// detail in monospace. Callers pass an already-classified, already-scrubbed
@@ -629,6 +674,127 @@ mod tests {
         let ctx = egui::Context::default();
         crate::app::apply_style(&ctx, &p, false);
         ctx.global_style().visuals.clone()
+    }
+
+    /// The connection-time guidance picks its second line from the address
+    /// alone: `wss://` is the unsupported-monitoring case, and everything else
+    /// is the plain-`ws://` case that must warn about a shared LAN. Case and
+    /// surrounding whitespace (a pasted address) must not flip it, and an
+    /// empty field falls back to the plain case — the shipped transport —
+    /// never to a claim the build cannot keep.
+    #[test]
+    fn network_note_picks_its_second_line_from_the_address() {
+        use crate::l10n::Key;
+        for wss in ["wss://h:1/ws", "  WSS://H:1/ws ", "wss://h"] {
+            assert_eq!(network_note_address_key(wss), Key::NetNoteWss, "{wss:?}");
+        }
+        for plain in [
+            "",
+            "h",
+            "h:45976",
+            "ws://h:45976/ws",
+            "  ws://h ",
+            "http://h",
+            "wssx://h",
+        ] {
+            assert_eq!(
+                network_note_address_key(plain),
+                Key::NetNotePrivate,
+                "{plain:?} must take the VPN/shared-LAN line"
+            );
+        }
+        // Regression for the shipped lie: the wss:// line promised that "your
+        // own TLS endpoint encrypts the traffic", but ebbtop-core builds
+        // tokio-tungstenite with no TLS feature, so a wss:// monitor socket
+        // fails outright (`TlsFeatureNotEnabled`). The line must say monitoring
+        // is unsupported and point at the one hop that really is TLS: pairing.
+        let w = crate::l10n::text(crate::l10n::Locale::English, Key::NetNoteWss);
+        assert!(w.contains("not supported"), "must not read as working: {w}");
+        assert!(
+            w.contains("no TLS feature"),
+            "must name the missing feature: {w}"
+        );
+        assert!(
+            w.contains("https://"),
+            "must name the https pairing hop: {w}"
+        );
+        assert!(
+            !w.contains("encrypts the traffic"),
+            "must not promise encryption the client cannot do: {w}"
+        );
+    }
+
+    /// The guidance paints two lines and paints them in every locale, on the
+    /// same audited `dim`-on-panel pair the rest of the secondary text uses
+    /// (so it introduces no new contrast claim), and the plain-`ws://` line
+    /// says both "VPN or tailnet" and "shared LAN" — the app cannot observe
+    /// which network it is on, so both readings have to be present.
+    #[test]
+    fn network_note_draws_two_lines_in_every_locale() {
+        use crate::l10n::{self, Key, Locale};
+        for loc in Locale::ALL {
+            for (url, want) in [
+                ("ws://h:45976/ws", Key::NetNotePrivate),
+                ("wss://h", Key::NetNoteWss),
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(560.0, 200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = egui::Context::default().run_ui(input, |ui| {
+                    network_note(ui, loc, url);
+                });
+                out.textures_delta.clear();
+                let painted = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+                    fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+                        match s {
+                            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                            egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, out)),
+                            _ => {}
+                        }
+                    }
+                    let mut o = vec![];
+                    shapes.iter().for_each(|c| walk(&c.shape, &mut o));
+                    o
+                };
+                let painted = painted(&out.shapes);
+                assert!(
+                    painted
+                        .iter()
+                        .any(|t| t == l10n::text(loc, Key::NetNoteTransport)),
+                    "{loc}: transport line missing: {painted:?}"
+                );
+                assert!(
+                    painted.iter().any(|t| t == l10n::text(loc, want)),
+                    "{loc}/{url}: second line missing: {painted:?}"
+                );
+                assert_eq!(painted.len(), 2, "{loc}/{url}: {painted:?}");
+            }
+        }
+        let en = l10n::text(Locale::English, Key::NetNotePrivate);
+        for word in ["VPN", "tailnet", "shared LAN"] {
+            assert!(en.contains(word), "the plain case must name {word:?}: {en}");
+        }
+        // The shipped transport is stated, never softened into a reassurance.
+        let t = l10n::text(Locale::English, Key::NetNoteTransport);
+        let lower = t.to_lowercase();
+        assert!(t.contains("ws://") && lower.contains("no tls"), "{t}");
+
+        // The guidance is `.small()`, so AA's 4.5:1 applies (not the 3:1 large
+        // text allowance) and it paints `dim` on the window fill. That is the
+        // already-audited "secondary text in a panel" pair — re-measure it per
+        // shipped theme so a new paint site cannot ride on a stale number.
+        for b in theme::BUILTIN {
+            let got = contrast(b.palette.dim, b.palette.box_fill);
+            assert!(
+                got >= 4.5,
+                "{}: the network note is {got:.2}:1 on the window fill, below AA",
+                b.id
+            );
+        }
     }
 
     /// One text pair the GUI paints: (what, fg, bg, AA minimum).
