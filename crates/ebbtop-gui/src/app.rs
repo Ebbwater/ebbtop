@@ -2375,14 +2375,20 @@ impl App {
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
                                 let (label, hover) = workload_display(&g.key, st, loc);
-                                ui.add(egui::Label::new(mono(
-                                    label,
-                                    if active { w::accent() } else { w::text() },
-                                )))
+                                ui.add(
+                                    egui::Label::new(mono(
+                                        label,
+                                        if active { w::accent() } else { w::text() },
+                                    ))
+                                    .selectable(false),
+                                )
                                 .on_hover_text(hover);
                             });
                             row.col(|ui| {
-                                ui.label(mono(g.pids.to_string(), w::dim()));
+                                ui.add(
+                                    egui::Label::new(mono(g.pids.to_string(), w::dim()))
+                                        .selectable(false),
+                                );
                             });
                             row.col(|ui| {
                                 w::cpu_bar_cell(
@@ -2392,11 +2398,20 @@ impl App {
                                 );
                             });
                             row.col(|ui| {
-                                ui.label(mono(format!("{memf:5.1}"), w::heat(memf / 100.0)));
+                                ui.add(
+                                    egui::Label::new(mono(
+                                        format!("{memf:5.1}"),
+                                        w::heat(memf / 100.0),
+                                    ))
+                                    .selectable(false),
+                                );
                             });
                             if !narrow {
                                 row.col(|ui| {
-                                    ui.label(mono(view::bytes(g.mem_bytes), w::dim()));
+                                    ui.add(
+                                        egui::Label::new(mono(view::bytes(g.mem_bytes), w::dim()))
+                                            .selectable(false),
+                                    );
                                 });
                             }
                             if row.response().clicked() {
@@ -2697,28 +2712,42 @@ impl App {
                             let pinned_here = self.pinned.is_some_and(|(pid, start)| {
                                 pid == r.pid && start == r.start_time_ms
                             });
-                            ui.label(mono(
-                                r.pid.to_string(),
-                                if pinned_here { w::accent() } else { w::dim() },
-                            ));
+                            ui.add(
+                                egui::Label::new(mono(
+                                    r.pid.to_string(),
+                                    if pinned_here { w::accent() } else { w::dim() },
+                                ))
+                                .selectable(false),
+                            );
                         });
                         row.col(|ui| {
-                            ui.label(mono(r.name.clone(), w::text()));
+                            ui.add(
+                                egui::Label::new(mono(r.name.clone(), w::text())).selectable(false),
+                            );
                         });
                         if !narrow {
                             row.col(|ui| {
-                                ui.label(mono(
-                                    r.user.clone(),
-                                    if r.user == "root" {
-                                        w::warn()
-                                    } else {
-                                        w::dim()
-                                    },
-                                ));
+                                ui.add(
+                                    egui::Label::new(mono(
+                                        r.user.clone(),
+                                        if r.user == "root" {
+                                            w::warn()
+                                        } else {
+                                            w::dim()
+                                        },
+                                    ))
+                                    .selectable(false),
+                                );
                             });
                         }
                         row.col(|ui| {
-                            ui.label(mono(view::state_letter(&r.state).into(), w::dim()));
+                            ui.add(
+                                egui::Label::new(mono(
+                                    view::state_letter(&r.state).into(),
+                                    w::dim(),
+                                ))
+                                .selectable(false),
+                            );
                         });
                         row.col(|ui| {
                             w::cpu_bar_cell(
@@ -2728,16 +2757,25 @@ impl App {
                             );
                         });
                         row.col(|ui| {
-                            ui.label(mono(format!("{memf:5.1}"), w::heat(memf / 100.0)));
+                            ui.add(
+                                egui::Label::new(mono(
+                                    format!("{memf:5.1}"),
+                                    w::heat(memf / 100.0),
+                                ))
+                                .selectable(false),
+                            );
                         });
                         if !narrow {
                             row.col(|ui| {
-                                ui.label(mono(view::bytes(r.mem_bytes), w::dim()));
+                                ui.add(
+                                    egui::Label::new(mono(view::bytes(r.mem_bytes), w::dim()))
+                                        .selectable(false),
+                                );
                             });
                             row.col(|ui| {
                                 let (label, hover) =
                                     workload_display(row_wk.unwrap_or(""), st, loc);
-                                ui.add(egui::Label::new(mono(label, w::dim())))
+                                ui.add(egui::Label::new(mono(label, w::dim())).selectable(false))
                                     .on_hover_text(hover);
                             });
                         }
@@ -4948,6 +4986,7 @@ mod tests {
     };
 
     mod a11y;
+    mod i53;
     mod l10n;
 
     fn fake_state(app: &App, now: u64) {
