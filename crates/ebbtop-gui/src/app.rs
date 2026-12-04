@@ -2273,9 +2273,16 @@ impl App {
         let mut open = !self.cfg.collapsed_workloads;
         let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
         let mut scroll = LinkedTable::NONE;
-        w::panel(
+        // The heading carries the accounting note as hover text and as the
+        // AccessKit description, not as a longer title: the pane sits centred,
+        // and a long second clause runs under a floating Settings window at
+        // 960 px. The note is what tells a reader the memory columns are a sum
+        // over a cgroup boundary rather than the container runtime's own
+        // figure (issue 58).
+        w::panel_with_note(
             ui,
             l10n::text(loc, Key::PanelTitleWorkloads),
+            l10n::text(loc, Key::HoverWorkloadRss),
             &mut open,
             |ui| {
                 let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
@@ -2313,11 +2320,18 @@ impl App {
                             ),
                             (l10n::text(loc, Key::ColPids), view::WorkloadSortKey::Pids),
                             (l10n::text(loc, Key::ColCpuPct), view::WorkloadSortKey::Cpu),
-                            (l10n::text(loc, Key::ColMemPct), view::WorkloadSortKey::Mem),
+                            (
+                                l10n::text(loc, Key::ColWorkloadRssPct),
+                                view::WorkloadSortKey::Mem,
+                            ),
                         ];
                         if !narrow {
-                            cols.push((l10n::text(loc, Key::ColMem), view::WorkloadSortKey::Mem));
+                            cols.push((
+                                l10n::text(loc, Key::ColWorkloadRss),
+                                view::WorkloadSortKey::Mem,
+                            ));
                         }
+                        let rss_hover = l10n::text(loc, Key::HoverWorkloadRss);
                         for (name, key) in &cols {
                             h.col(|ui| {
                                 let on = sort.0 == *key;
@@ -2337,7 +2351,7 @@ impl App {
                                 // on top, and the cell response reports
                                 // `contains_pointer` but never `clicked` (so a
                                 // handler on the cell response never fires).
-                                let resp = ui
+                                let mut resp = ui
                                     .add(
                                         egui::Label::new(
                                             RichText::new(txt).monospace().strong().color(if on {
@@ -2349,6 +2363,14 @@ impl App {
                                         .sense(egui::Sense::click()),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                // The two memory headers are one sort key, and
+                                // the number under them is a sum, not the
+                                // container's own memory: say so on hover (and
+                                // in the AccessKit description, which is what a
+                                // screen reader announces).
+                                if *key == view::WorkloadSortKey::Mem {
+                                    resp = resp.on_hover_text(rss_hover);
+                                }
                                 if resp.clicked() {
                                     sort = if on {
                                         (*key, !sort.1)
@@ -9654,8 +9676,8 @@ mod tests {
         let first = frame(&ctx, &mut app, w, h, vec![]);
         assert_eq!(pane_order(&first), ["alpha", "charlie", "bravo"]);
         let t = texts(&first);
-        assert!(t.iter().any(|x| x == "MEM%▼"), "active MEM% header: {t:?}");
-        assert!(t.iter().any(|x| x == "MEM▼"), "active MEM header: {t:?}");
+        assert!(t.iter().any(|x| x == "RSS%▼"), "active RSS% header: {t:?}");
+        assert!(t.iter().any(|x| x == "RSS▼"), "active RSS header: {t:?}");
         assert!(t.iter().any(|x| x == "Workload"), "inactive header: {t:?}");
 
         // Workload header: text defaults A-Z, second click reverses.
@@ -9678,13 +9700,13 @@ mod tests {
         assert_eq!(pane_order(&after), ["alpha", "charlie", "bravo"]);
         assert!(texts(&after).iter().any(|x| x == "CPU%▲"));
 
-        // MEM% and MEM are one key: clicking either sorts on memory, both
+        // RSS% and RSS are one key: clicking either sorts on the RSS sum, both
         // headers carry the glyph, and the CPU header goes plain again.
-        let after = click_header(&ctx, &mut app, w, h, "MEM", 0);
+        let after = click_header(&ctx, &mut app, w, h, "RSS%", 0);
         assert_eq!(pane_order(&after), ["alpha", "charlie", "bravo"]);
         let t = texts(&after);
-        assert!(t.iter().any(|x| x == "MEM%▼"), "MEM% follows MEM: {t:?}");
-        assert!(t.iter().any(|x| x == "MEM▼"), "MEM header: {t:?}");
+        assert!(t.iter().any(|x| x == "RSS%▼"), "RSS% follows RSS: {t:?}");
+        assert!(t.iter().any(|x| x == "RSS▼"), "RSS header: {t:?}");
         // The pane's CPU header is the first CPU% text and must be plain.
         let cpu_header = t
             .iter()
@@ -9751,24 +9773,285 @@ mod tests {
 
         let first = frame(&ctx, &mut app, w, h, vec![]);
         let t = texts(&first);
+        // The full "RSS" header is hidden with its column; "RSS%▼" is a
+        // different string, so the exact-match checks stay unambiguous.
         assert!(
-            !t.iter().any(|x| x == "MEM" || x == "MEM▼" || x == "MEM▲"),
-            "the Mem column must be hidden at 520 px: {t:?}"
+            !t.iter().any(|x| x == "RSS" || x == "RSS▼" || x == "RSS▲"),
+            "the RSS column must be hidden at 520 px: {t:?}"
         );
         assert_eq!(pane_order(&first), ["alpha", "charlie", "bravo"]);
 
-        // The default key is Mem, whose own column is hidden here; MEM% shares
+        // The default key is Mem, whose own column is hidden here; RSS% shares
         // that key, so it carries the glyph and the order still reads as
-        // memory-descending.
+        // RSS-descending.
         assert!(
-            t.iter().any(|x| x == "MEM%▼"),
-            "the memory key must still show on MEM%: {t:?}"
+            t.iter().any(|x| x == "RSS%▼"),
+            "the memory key must still show on RSS%: {t:?}"
         );
         let after = click_header(&ctx, &mut app, w, h, "Workload", 0);
         assert_eq!(pane_order(&after), ["alpha", "bravo", "charlie"]);
         let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
         assert_eq!(pane_order(&after), ["bravo", "charlie", "alpha"]);
         assert_eq!(app.workload_filter, None);
+    }
+
+    /// Issue 58: the roll-up's memory columns are labelled as an RSS sum, and
+    /// the two visible processes in one boundary plus one outside it must read
+    /// as: the sum of the two inside, sorted biggest-memory-first, with the
+    /// third in its own group. The heading and the memory headers carry the
+    /// explanation, so a reader can tell the number apart from the container
+    /// runtime's own accounting without leaving the UI.
+    #[test]
+    fn workload_rss_sum_is_labelled_and_sums_only_its_own_boundary() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        let now = client::now_ms();
+        app.onboard = None;
+        let base = "/user.slice/user-4242.slice/user@4242.service/app.slice";
+        let mk = |pid: u32, name: &str, cg: String, mem: u64| Process {
+            pid,
+            name: name.into(),
+            cpu_usage: 1.0,
+            mem_bytes: mem,
+            user: "alex".into(),
+            state: "Sleeping".into(),
+            start_time_ms: 1_700_000_000_000 + pid as u64,
+            cgroup: cg,
+        };
+        let rows = vec![
+            // Two processes inside demo-db.service: 300 MiB + 100 MiB.
+            mk(2001, "db-1", format!("{base}/demo-db.service"), 300 << 20),
+            mk(
+                2002,
+                "conmon",
+                format!("{base}/demo-db.service/runtime"),
+                100 << 20,
+            ),
+            // One process outside it, in its own unit: 700 MiB, the biggest.
+            mk(2003, "api", format!("{base}/demo-api.service"), 700 << 20),
+        ];
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            s.apply(Event::Connected, now);
+            // A real host total, so the RSS% column is a percentage rather than
+            // the degenerate `mem_total == 0` fallback.
+            s.apply(
+                Event::Metrics {
+                    m: Metrics {
+                        sampled_at_ms: now,
+                        cpu_total: 10.0,
+                        cpu_per_core: vec![10.0; 4],
+                        mem_total: 4 << 30,
+                        mem_used: 2 << 30,
+                        swap_total: 0,
+                        swap_used: 0,
+                        hostname: "demo-host".into(),
+                        cpu_temp_c: None,
+                        disks: vec![],
+                        networks: vec![],
+                        gpus: None,
+                        load_avg: None,
+                        cpu_model: None,
+                        uptime_s: None,
+                        disk_io: vec![],
+                        agent_version: None,
+                        boot_nonce: None,
+                    },
+                    recv_ms: now,
+                },
+                now,
+            );
+            s.apply(
+                Event::Processes {
+                    p: Processes {
+                        process_count: rows.len() as u64,
+                        rows,
+                        sampled_at_ms: now,
+                    },
+                    recv_ms: now,
+                },
+                now,
+            );
+        }
+        // The aggregation itself is unchanged: two groups, the 700 MiB unit
+        // first, the 400 MiB two-process sum second.
+        {
+            let shared = app.shared();
+            let s = shared.lock().unwrap();
+            assert_eq!(s.workloads.len(), 2, "one group per boundary");
+            assert_eq!(s.workloads[0].key, "demo-api.service");
+            assert_eq!(s.workloads[0].mem_bytes, 700 << 20);
+            assert_eq!(s.workloads[0].pids, 1);
+            assert_eq!(s.workloads[1].key, "demo-db.service");
+            assert_eq!(s.workloads[1].mem_bytes, 400 << 20);
+            assert_eq!(s.workloads[1].pids, 2);
+        }
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let first = frame(&ctx, &mut app, 1200.0, 1000.0, vec![]);
+        let t = texts(&first);
+        // The heading keeps its short title (a longer note would run under a
+        // centred Settings window); the explanation is its hover text, proved
+        // by `workload_rss_tooltip_explains_the_sum_on_hover`.
+        assert!(
+            t.iter().any(|x| x.starts_with("v workloads")),
+            "the roll-up heading changed: {t:?}"
+        );
+        // The roll-up's memory columns are RSS; the process table keeps MEM%,
+        // because one process's memory is not a boundary sum.
+        assert!(t.iter().any(|x| x == "RSS%▼"), "roll-up RSS% header: {t:?}");
+        assert!(t.iter().any(|x| x == "RSS▼"), "roll-up RSS header: {t:?}");
+        assert!(
+            t.iter().any(|x| x == "MEM%" || x == "MEM%▼"),
+            "the process table lost its MEM% column: {t:?}"
+        );
+        // Both group totals are painted, biggest first, and the shared helper
+        // formats the sum the way every other byte count is formatted. The
+        // group order is read from the roll-up rows only: stop at the pane's
+        // bottom, because the process table below repeats the workload labels.
+        let pane_bottom = text_rects(&first)
+            .into_iter()
+            .find(|(t, _)| t == "v proc")
+            .map(|(_, r)| r.top())
+            .expect("the process table title must be painted");
+        let mut labelled: Vec<(f32, String)> = text_rects(&first)
+            .into_iter()
+            .filter(|(t, r)| r.top() < pane_bottom && (t == "demo-api" || t == "demo-db"))
+            .map(|(t, r)| (r.top(), t))
+            .collect();
+        labelled.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let order: Vec<String> = labelled.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            order,
+            ["demo-api", "demo-db"],
+            "groups must read biggest-RSS first: {t:?}"
+        );
+        // The RSS% cell is a share of host memory: 700 MiB of 4 GiB is 17.1%.
+        assert!(
+            t.iter().any(|x| x == " 17.1"),
+            "the biggest group's RSS% is missing: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x == "  9.8"),
+            "the two-process group's RSS% (400 MiB of 4 GiB) is missing: {t:?}"
+        );
+        // The roll-up's memory cells carry the SUMS: 700 MiB for the single
+        // process outside, 400 MiB for the two inside (300 + 100), formatted by
+        // the shared helper every other byte count uses.
+        let rollup_cells: Vec<String> = text_rects(&first)
+            .into_iter()
+            .filter(|(_, r)| r.top() < pane_bottom)
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            rollup_cells.iter().any(|x| x == &view::bytes(700 << 20)),
+            "the outside process's group total is missing: {rollup_cells:?}"
+        );
+        assert!(
+            rollup_cells.iter().any(|x| x == &view::bytes(400 << 20)),
+            "the two-process sum is missing: {rollup_cells:?}"
+        );
+        // ... and the pane never prints a single member's bytes as a total: the
+        // members' own 300 MiB / 100 MiB appear only in the process table below.
+        assert!(
+            !rollup_cells.iter().any(|x| x == &view::bytes(300 << 20)),
+            "a member's own bytes leaked as a group total: {rollup_cells:?}"
+        );
+        assert!(
+            !rollup_cells.iter().any(|x| x == &view::bytes(100 << 20)),
+            "a member's own bytes leaked as a group total: {rollup_cells:?}"
+        );
+    }
+
+    /// Issue 58: the memory headers' tooltip is the explanation, and it is
+    /// reachable with a real hover (the same pattern as the age chip), in every
+    /// locale. It also lands in the AccessKit description, so a screen reader
+    /// gets it without a pointer.
+    #[test]
+    fn workload_rss_tooltip_explains_the_sum_on_hover() {
+        use crate::app::tests::a11y::Walk;
+        use crate::l10n::{self, Key, Locale};
+        for loc in Locale::ALL {
+            let mut app = App::with(
+                Config {
+                    language: loc.id().to_string(),
+                    ..Config::default()
+                },
+                Some("t".into()),
+                TokenSource::Env,
+                None,
+            );
+            app.onboard = None;
+            let now = client::now_ms();
+            sortable_workloads(&app, now);
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            let want = l10n::text(loc, Key::HoverWorkloadRss);
+            // The two memory headers carry the description, not just the words.
+            let described: Vec<&str> = f
+                .nodes
+                .iter()
+                .filter(|n| n.name().is_some_and(|s| s.starts_with("RSS")))
+                .filter_map(|n| n.description.as_deref())
+                .collect();
+            assert_eq!(
+                described.len(),
+                2,
+                "{loc}: both RSS headers must carry the description: {:?}",
+                f.tree_text()
+            );
+            for d in described {
+                assert_eq!(d, want, "{loc}: the header description changed");
+            }
+            // The pane heading carries it too, so the meaning is reachable
+            // before a reader works out which column to hover.
+            let heading = f
+                .nodes
+                .iter()
+                .find(|n| {
+                    n.name().is_some_and(|s| {
+                        s.starts_with("v ") && s.contains(l10n::text(loc, Key::PanelTitleWorkloads))
+                    })
+                })
+                .unwrap_or_else(|| panic!("{loc}: no workloads heading in the tree"));
+            assert_eq!(
+                heading.description.as_deref(),
+                Some(want),
+                "{loc}: the heading lost its RSS description"
+            );
+            // A real hover paints it, with tooltips forced on.
+            let mut walk = Walk::new();
+            walk.ctx.all_styles_mut(|s| {
+                s.interaction.tooltip_delay = 0.0;
+                s.interaction.show_tooltips_only_when_still = false;
+            });
+            let f = walk.settle(&mut app, (1200.0, 1000.0));
+            let header = f
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => {
+                        let s = t.galley.text().to_string();
+                        s.starts_with("RSS").then(|| (s, t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .next()
+                .unwrap_or_else(|| panic!("{loc}: no RSS header painted"));
+            let pos = header.1.center();
+            walk.frame(
+                &mut app,
+                (1200.0, 1000.0),
+                vec![egui::Event::PointerMoved(pos)],
+            );
+            let painted = walk.frame(&mut app, (1200.0, 1000.0), vec![]);
+            assert!(
+                painted.texts.iter().any(|t| t.contains(want)),
+                "{loc}: hovering the RSS header painted no explanation: {:?}",
+                painted.texts
+            );
+        }
     }
 
     // ---- Linked tables: group scroll, independent inner scrolls, hover ----

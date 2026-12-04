@@ -304,7 +304,7 @@ pub fn title_font(style: &egui::Style) -> egui::FontId {
 /// (`open` false = collapsed, content is skipped so frame cost drops
 /// and siblings reflow). Arrow is ASCII (proportional lacks ▼/▶).
 pub fn panel(ui: &mut Ui, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
-    panel_with_model(ui, title, None, open, add);
+    panel_full(ui, title, None, None, open, add);
 }
 
 /// `panel` plus a hardware model on the title line, e.g. `v cpu · i7-9750H`.
@@ -318,6 +318,35 @@ pub fn panel_with_model(
     ui: &mut Ui,
     title: &str,
     model: Option<&str>,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    panel_full(ui, title, model, None, open, add);
+}
+
+/// `panel` with an explanation attached to the title line.
+///
+/// The note is NOT drawn into the title: a long second clause grows the
+/// header and, on a centred pane, runs under a floating Settings window at
+/// 960 px (the a11y render test counts that as colliding text). It instead
+/// rides the title label as hover text, which also sets the AccessKit
+/// description, so a pointer and a screen reader both get it while the header
+/// keeps its width.
+pub fn panel_with_note(
+    ui: &mut Ui,
+    title: &str,
+    note: &str,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    panel_full(ui, title, None, Some(note), open, add);
+}
+
+fn panel_full(
+    ui: &mut Ui,
+    title: &str,
+    model: Option<&str>,
+    note: Option<&str>,
     open: &mut bool,
     add: impl FnOnce(&mut Ui),
 ) {
@@ -346,6 +375,12 @@ pub fn panel_with_model(
             // one hit target, and `sense(click)` still gives the pointer cursor.
             let resp = ui.add(egui::Label::new(job).truncate().sense(Sense::click()));
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            // An attached explanation rides the header as hover text, which
+            // also becomes its AccessKit description (see `panel_with_note`).
+            let resp = match note.map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) => resp.on_hover_text(n),
+                None => resp,
+            };
             if resp.clicked() {
                 *open = !*open;
             }

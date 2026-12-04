@@ -761,7 +761,7 @@ fn a11y_workload_sort_headers_are_named_and_tab_reachable() {
     // The fixture sorts memory-first, so those two headers carry the glyph.
     // The text of a Label is also emitted as a child TextRun node, so pick the
     // control (the node that reports the Click action), not the run.
-    for name in ["Workload", "PIDs", "CPU%", "MEM%▼", "MEM▼"] {
+    for name in ["Workload", "PIDs", "CPU%", "RSS%▼", "RSS▼"] {
         let node = f
             .nodes
             .iter()
@@ -781,7 +781,7 @@ fn a11y_workload_sort_headers_are_named_and_tab_reachable() {
             stops.push(name.to_string());
         }
     }
-    for want in ["Workload", "PIDs", "CPU%", "MEM%▼", "MEM▼"] {
+    for want in ["Workload", "PIDs", "CPU%", "RSS%▼", "RSS▼"] {
         assert!(
             stops.iter().any(|s| s == want),
             "Tab never landed on the {want:?} header: {stops:?}"

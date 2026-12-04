@@ -28,7 +28,7 @@ missing locale is a compile error rather than a silent English fallback.
 | Kill confirmation and its outcome: dialog title, the whole consequence sentence, TERM / INT / Cancel, the queue note and the agent's success/refusal note | `kill_dialog()`, `queue_kill()`, `status_bar()` |
 | Status bar: connection state word, host / no-source label, the agent-version chip and its unknown word, age and its tooltip (lag, sample time, tick p95, reconnects), down-and-retry and attempt notes, the update prompt, Settings / Dense / source-picker labels | `status_bar()` |
 | Top panels: CPU, GPU, memory, network and disk titles, cores / load / uptime, meter labels (Used, Swap, Load, VRAM), interface and disk pickers, peak lines, "measuring", "waiting for data" | `cpu_box()`, `gpu_box()`, `mem_box()`, `net_box()`, `disk_box()` |
-| Workload roll-up and the workload chip: title, its column headers (each is also a sort header — the `▲`/`▼` glyph is appended to the same string, so no new key), the row's unresolved-name hover, and the chip's painted close affordance | `workloads_box()`, `proc_box()`, `workload_display()` |
+| Workload roll-up and the workload chip: title (its hover text explains the RSS sum accounting), its column headers (each is also a sort header — the `▲`/`▼` glyph is appended to the same string, so no new key; the two memory headers carry the same explanation as their hover text and AccessKit description), the row's unresolved-name hover, and the chip's painted close affordance | `workloads_box()`, `proc_box()`, `workload_display()` |
 | Process table and detail pane: filter, count, chip, sample time, column headers, Kill / Copy and the facts rows, children/thread blocks, empty states, and the read-only explanation ("detail unavailable for a read-only paired token", the same reason on the disabled Kill action) | `proc_box()`, `proc_detail_box()`, `kill_gate()` |
 | Updater dialogs (updater builds only): available / downloading / ready / failed, their bodies, Download update / Later / Restart / Check again, and the status-bar prompt | `update_dialog()`, `settings_updates()`, `status_bar()` |
 | GUI-facing support and log actions: "Open logs" failures and the support-summary copy note | `store::open_logs()`, `support_summary_action()`, `open_logs_note()` |
@@ -56,7 +56,8 @@ missing locale is a compile error rather than a silent English fallback.
   list renders it verbatim, like host data (the built-in ids `dark`, `light`
   and `contrast` appear as data in the pane's shadowing note); a theme file's
   parse diagnostic is an English log line by design, so a user can paste it;
-- units and identifiers: `CPU`, `GPU`, `PID`, `CPU%`, `MEM%`, `TERM`, `INT`,
+- units and identifiers: `CPU`, `GPU`, `PID`, `CPU%`, `MEM%`, `RSS`, `RSS%`,
+  `TERM`, `INT`,
   `5m` / `60s`, `SIGTERM`, `ws://`, `UDP 45978`, `EBBTOP_AGENT_DISCOVERY`, the
   key chords `Ctrl+,` / `⌘,` (they name the keys to press, so only the sentence
   around them is localized), and every command the user is told to run.

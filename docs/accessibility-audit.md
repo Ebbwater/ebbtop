@@ -88,8 +88,11 @@ Documented tab order (dashboard, no selection), 13 named stops before the table:
 1. `Settings` 2. `Dense` 3. `5m` 4. `60s` 5. pane title `v cpu · <model>`
 6. `v gpu · <model>` 7. `v mem` 8. `v disk` 9. `v net` 10. network-interface
 picker `ComboBox` (shows the fixture NIC) 11. `log scale` check box 12. the
-splitter (anonymous, see A-8) 13. `v workloads`, then the workload rows, that
-pane's five sort headers, the filter field, the process table's sort headers and
+splitter (anonymous, see A-8) 13. `v workloads` (its hover text and AccessKit
+description explain the RSS-sum accounting), then the
+workload rows, that pane's five sort headers (the two memory headers carry the
+same explanation), the filter field, the
+process table's sort headers and
 every visible process row. The disk picker (`ComboBox`, per-volume) only appears
 when the host reports more than one volume, so the one-disk fixture never renders
 it.
