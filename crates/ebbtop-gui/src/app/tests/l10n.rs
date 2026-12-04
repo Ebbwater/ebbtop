@@ -75,6 +75,8 @@ const UNTRANSLATED_BY_DESIGN: &[Key] = &[
     Key::ColState,
     Key::ColCpuPct,
     Key::ColMemPct,
+    Key::ColWorkloadRss,
+    Key::ColWorkloadRssPct,
 ];
 
 // ------------------------------------------------------------------ tests ---
@@ -1175,13 +1177,19 @@ fn l10n_top_panels_and_workloads_localized_both_scripts() {
             Key::ColWorkload,
             Key::ColPids,
             Key::ColCpuPct,
-            Key::ColMemPct,
+            Key::ColWorkloadRssPct,
+            Key::ColWorkloadRss,
         ] {
             assert!(
                 text.contains(l10n::text(loc, key)),
                 "{loc}: roll-up header {key:?} missing"
             );
         }
+        // The heading keeps its short title; the explanation is its hover text.
+        assert!(
+            text.contains(l10n::text(loc, Key::PanelTitleWorkloads)),
+            "{loc}: roll-up title missing"
+        );
     }
 
     // English control: the base lowercase panel titles and meter labels.
@@ -1192,6 +1200,50 @@ fn l10n_top_panels_and_workloads_localized_both_scripts() {
             text.contains(expected),
             "English dashboard lost {expected:?}"
         );
+    }
+}
+
+/// The roll-up's column layout survives compact density in every locale: the
+/// `RSS`/`RSS%` tokens are Latin in all three, so Dense must not push them into
+/// each other or clip them, and the narrow (four-column) layout must still show
+/// the RSS% header it sorts on.
+#[test]
+fn l10n_workload_columns_fit_compact_density_in_every_locale() {
+    for loc in Locale::ALL {
+        for (w, h) in [(960.0f32, 1040.0f32), (520.0, 1000.0)] {
+            let mut app = dash_in(loc);
+            app.cfg.compact = true;
+            let mut walk = Walk::new();
+            // Compact density is a spacing change applied by `apply_style`, so
+            // restyle the harness context the way the Dense toggle does.
+            style_with(&walk.ctx, true);
+            l10n::install_fonts(&walk.ctx, loc);
+            let f = walk.settle(&mut app, (w, h));
+            let (visible, _clipped) = f.text_census();
+            assert!(visible > 0, "{loc} at {w}px compact: nothing painted");
+            let joined = f.texts.join("\n");
+            assert!(
+                joined.contains(l10n::text(loc, Key::ColWorkloadRssPct)),
+                "{loc} at {w}px compact: the RSS% header is missing"
+            );
+            // RSS and RSS% are the same three characters in every locale, so a
+            // collision here would be a layout bug, not a translation gap.
+            let hits = f
+                .visible_texts()
+                .into_iter()
+                .filter(|(_, t)| t.starts_with("RSS"))
+                .count();
+            assert!(hits >= 1, "{loc} at {w}px compact: no RSS header painted");
+            let overlaps: Vec<String> = f
+                .visible_text_overlaps()
+                .into_iter()
+                .filter(|s| s.contains("RSS"))
+                .collect();
+            assert!(
+                overlaps.is_empty(),
+                "{loc} at {w}px compact: RSS headers collide: {overlaps:?}"
+            );
+        }
     }
 }
 

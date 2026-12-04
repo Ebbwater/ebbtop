@@ -580,6 +580,24 @@ strings! {
 
     // ---- Workload roll-up -------------------------------------------------
     ColPids => ("PIDs", "进程数", "處理程序數"),
+    // The roll-up's memory columns are a SUM over the boundary's visible
+    // processes, which is a different number from a container's own memory
+    // accounting, so they do not reuse the process table's per-row MEM/MEM%.
+    // Both stay canonical Latin tokens, like CPU% and MEM%: RSS is the unit
+    // name, not prose, and translating it would widen a 64 pt column in one
+    // locale only (`docs/l10n-scope.md`).
+    ColWorkloadRss => ("RSS", "RSS", "RSS"),
+    ColWorkloadRssPct => ("RSS%", "RSS%", "RSS%"),
+    // The tooltip (and AccessKit description) on the roll-up heading and on
+    // both memory column headers: what the number is, and why it disagrees with
+    // the container runtime's total. It is a hover/description rather than
+    // extra title text because a long title at 960 px runs under a centred
+    // Settings window, which the a11y render test (correctly) flags.
+    HoverWorkloadRss => (
+        "Process RSS sum: the summed resident set of the visible processes in this cgroup boundary. Shared pages are counted once per process, and helper processes outside the boundary are not counted, so this total can read higher or lower than the container's own memory.",
+        "进程常驻内存（RSS）总和：此 cgroup 边界内可见进程的常驻内存之和。共享内存页按每个进程分别计算，边界之外的辅助进程不计入，因此该总和可能高于或低于容器自身的内存用量。",
+        "處理程序常駐記憶體（RSS）總和：此 cgroup 邊界內可見處理程序的常駐記憶體之和。共用的記憶體分頁依每個處理程序分別計算，邊界之外的輔助處理程序不計入，因此該總和可能高於或低於容器本身的記憶體用量。"
+    ),
     HoverContainerCreated => ("created {}", "创建于 {}", "建立於 {}"),
     HoverUnresolvedContainer => (
         "name not resolved yet; the runtime did not report this container",
