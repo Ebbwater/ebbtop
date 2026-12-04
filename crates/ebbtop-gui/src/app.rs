@@ -1,7 +1,6 @@
 //! The window. Reads shared `State`, which the client task updates.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,6 +16,7 @@ use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc;
 
+use crate::connection::{self as setup, CredentialWrite, ProbeResult, Probes, TestedInput};
 use crate::discovery::{self, PairAction, PairOutcome, Pairing};
 use crate::l10n::{self, Key, Locale};
 use crate::store::{self, Config, TokenSource};
@@ -267,13 +267,14 @@ struct Onboard {
     msg: Option<String>,
     rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     testing: bool,
-    /// Triple (name, normalized URL, cleaned token) of the last green Test.
-    /// `Save and connect` is gated on this matching the current fields.
-    tested: Option<(String, String, String)>,
-    /// Triple the in-flight probe is testing (set at spawn, checked at poll).
-    probe_for: Option<(String, String, String)>,
+    /// Session record of this pane's connection Tests, keyed by
+    /// [`TestedInput`]: the input a Test is in flight for and the inputs it
+    /// passed for. Save is gated on a pass for exactly the current fields
+    /// ([`setup::save_eligible`]); a pass for values the user has since edited
+    /// (or for a host this pane no longer holds) can never unlock it.
+    probes: Probes<TestedInput>,
     /// Last failed Test, classified: what happened and the next action.
-    /// Never unlocks Save (that is `tested`); cleared at the next Test.
+    /// Never unlocks Save (only `probes` does); cleared at the next Test.
     failure: Option<client::Diagnosis>,
     /// Discovery step: the scan controls and the agents it found.
     discovery: discovery::Discovery,
@@ -301,8 +302,7 @@ impl std::fmt::Debug for Onboard {
             .field("token", &(!self.token.is_empty()).then_some("***"))
             .field("msg", &self.msg)
             .field("testing", &self.testing)
-            .field("tested", &self.tested.as_ref().map(|(n, _, _)| n))
-            .field("probe_for", &self.probe_for.as_ref().map(|(n, _, _)| n))
+            .field("probes", &self.probes)
             .field("failure", &self.failure)
             .field("discovery", &self.discovery)
             .field("pair", &self.pair)
@@ -310,6 +310,13 @@ impl std::fmt::Debug for Onboard {
             .field("issued_name", &self.issued_name)
             .finish()
     }
+}
+
+/// Record that the wizard's Test is in flight for these exact fields. The
+/// result can only ever be recorded against this identity, which is what keeps
+/// an edit made while the Test runs from being covered by it.
+fn start_onboard_probe(ob: &mut Onboard, name: &str, url: &str, token: &str) {
+    ob.probes.start(TestedInput::new(name, url, token));
 }
 
 impl Onboard {
@@ -324,6 +331,22 @@ impl Onboard {
         } else {
             typed
         }
+    }
+
+    /// The pane has been pointed at a different host than the one a Test is in
+    /// flight for (a discovered agent was picked, or a pairing exchange
+    /// landed). Two layers, because either alone would let a completion
+    /// surface against the wrong host:
+    ///
+    /// * the in-flight Test's channel is dropped, so a late result has no
+    ///   reader and is never even looked at;
+    /// * `reset` clears the record, so the poll's own guard (it reports only
+    ///   when a settled result returns the input it was started for) refuses
+    ///   anything that still arrives.
+    fn take_new_host(&mut self) {
+        self.rx = None;
+        self.testing = false;
+        self.probes.reset();
     }
 }
 
@@ -392,18 +415,19 @@ pub struct App {
     /// cleared either way once `Add` has run.
     source_token_edit: String,
     source_msg: Option<String>,
-    /// Sources tab: normalized URL of every source whose own `Test` came back
-    /// green this session. Session-only by design (issue 39 comment): a
+    /// Sources tab: connection Tests this session, keyed by the normalized URL
+    /// each Test ran against. Session-only by design (issue 39 comment): a
     /// persisted "verified" flag would survive a token rotation on the agent.
     /// Shown as the per-source "tested" mark; it no longer gates the Connection
     /// tab, which opens as soon as a source exists.
-    source_test_ok: HashSet<String>,
+    source_probes: Probes<String>,
     /// Last failed Test for a saved source (Sources tab), classified.
     source_failure: Option<client::Diagnosis>,
-    /// In-flight connection test (Settings Sources tab) and the normalized URL
-    /// it was started for, so a green result can be recorded per source.
+    /// In-flight connection test (Settings Sources tab). Which source it was
+    /// started for is `source_probes`' pending key, so a result is recorded
+    /// against the URL that was probed, never against whichever source is
+    /// active when it lands.
     test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    test_for: Option<String>,
     testing: bool,
     onboard: Option<Onboard>,
     kill_confirm: Option<KillConfirm>,
@@ -643,10 +667,9 @@ impl App {
             source_url_edit: String::new(),
             source_token_edit: String::new(),
             source_msg: None,
-            source_test_ok: HashSet::new(),
+            source_probes: Probes::default(),
             source_failure: None,
             test_rx: None,
-            test_for: None,
             testing: false,
             onboard: if first_run {
                 Some(Onboard::default())
@@ -2831,23 +2854,22 @@ impl App {
     /// user typed replaces it and is the operator's manual (full-scope) token.
     fn onboard_scope(&self) -> client::Scope {
         match self.onboard.as_ref() {
-            Some(ob) if client::clean_token(&ob.token).is_empty() => ob.issued_scope,
-            _ => client::Scope::Full,
+            Some(ob) => {
+                setup::saved_scope(!client::clean_token(&ob.token).is_empty(), ob.issued_scope)
+            }
+            None => client::Scope::Full,
         }
     }
 
-    /// Current wizard triple: (trimmed name, normalized URL or "", effective
-    /// token). Used to gate Save on a green Test of these exact values. A
-    /// token issued by `/pair` stands in for the token field, so a paired
-    /// host never needs its secret retyped or rendered.
-    fn onboard_current(&self) -> (String, String, String) {
+    /// Identity of the wizard's current fields (trimmed name, normalized URL,
+    /// effective token). Save is gated on a pass for exactly these values, and
+    /// a running Test is keyed by them. A token issued by `/pair` stands in for
+    /// the token field, so a paired host never needs its secret retyped or
+    /// rendered.
+    fn onboard_current(&self) -> TestedInput {
         match self.onboard.as_ref() {
-            Some(ob) => (
-                ob.name.trim().to_string(),
-                client::normalize_base_url(&ob.url).unwrap_or_default(),
-                ob.effective_token(),
-            ),
-            None => (String::new(), String::new(), String::new()),
+            Some(ob) => TestedInput::new(&ob.name, &ob.url, &ob.effective_token()),
+            None => TestedInput::default(),
         }
     }
 
@@ -2918,7 +2940,10 @@ impl App {
         let url = s.url.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.test_rx = Some(rx);
-        self.test_for = Some(url.clone());
+        // The source this Test is for, held on the shared `Probes` record
+        // rather than beside the channel, so a result is only ever recorded
+        // against the URL it was probed for.
+        self.source_probes.start(url.clone());
         self.testing = true;
         self.source_msg = None;
         self.source_failure = None;
@@ -2943,19 +2968,14 @@ impl App {
                 // The URL this test was started for, not whatever the active
                 // source is now: a switch mid-test must not mark the wrong
                 // source green.
-                let tested = self.test_for.take();
                 match r {
                     Ok(host) => {
-                        if let Some(u) = tested {
-                            self.source_test_ok.insert(u);
-                        }
+                        self.source_probes.settle(ProbeResult::Passed);
                         self.source_failure = None;
                         self.source_msg = Some(l10n::fmt(self.loc(), Key::ConnectedTo, &[&host]));
                     }
                     Err(e) => {
-                        if let Some(u) = tested {
-                            self.source_test_ok.remove(&u);
-                        }
+                        self.source_probes.settle(ProbeResult::Failed);
                         let d = client::Diagnosis::from_error(&client::redact(
                             e,
                             self.token.as_deref(),
@@ -2974,7 +2994,7 @@ impl App {
     /// Whether the Sources tab has connected to this normalized URL
     /// successfully this session (drives the row's green "tested" mark).
     fn is_probe_green(&self, url: &str) -> bool {
-        self.source_test_ok.contains(url)
+        self.source_probes.passed(url)
     }
 
     /// Drop a URL's green Test record. The record is keyed by the normalized
@@ -2982,12 +3002,10 @@ impl App {
     /// mark for an endpoint that was never tested. Called whenever a source's
     /// URL changes or the source goes away.
     fn forget_probe_green(&mut self, url: &str) {
-        self.source_test_ok.remove(url);
-        // A Test still in flight was started for this address; clear the key so
-        // it cannot be recorded again for a URL nobody owns any more.
-        if self.test_for.as_deref() == Some(url) {
-            self.test_for = None;
-        }
+        // Drops the record and, in the same transition, a Test still in flight
+        // for this address: a late success for a URL nobody owns any more is
+        // never recorded.
+        self.source_probes.abandon(url);
     }
 
     /// The Connection tab's credential gate, derived and never persisted
@@ -3049,7 +3067,10 @@ impl App {
             ob.testing = true;
             ob.msg = None;
             ob.failure = None;
-            ob.probe_for = Some((name.trim().to_string(), normalized.clone(), tok.clone()));
+            // Keyed before the spawn so the result can only be recorded
+            // against the fields it probed (the normalized address, which is
+            // what the source row stores).
+            start_onboard_probe(ob, &name, &normalized, &tok);
         }
         rt.spawn(async move {
             let r =
@@ -3058,16 +3079,24 @@ impl App {
         });
     }
 
-    /// The Save gate, one definition for the button and for Save itself:
-    /// a green Test of exactly these values, all of them present.
+    /// The Save gate, one definition for the button and for Save itself: a
+    /// green Test of exactly these values, all of them present
+    /// ([`setup::save_eligible`]).
     fn onboard_save_gate(&self) -> bool {
         let current = self.onboard_current();
-        let tested = self.onboard.as_ref().and_then(|ob| ob.tested.clone());
-        tested.is_some()
-            && tested == Some(current.clone())
-            && !current.0.is_empty()
-            && !current.1.is_empty()
-            && !current.2.is_empty()
+        let probes = self.onboard.as_ref().map(|ob| &ob.probes);
+        probes.is_some_and(|p| setup::save_eligible(&current, p))
+    }
+
+    /// Why the wizard's Save is locked while a Test did pass: the fields were
+    /// edited after the green Test, so the pass no longer covers them. One
+    /// definition for the note drawn beside the button.
+    fn onboard_pass_is_stale(&self) -> bool {
+        let current = self.onboard_current();
+        match self.onboard.as_ref() {
+            Some(ob) => ob.probes.has_pass() && !setup::save_eligible(&current, &ob.probes),
+            None => false,
+        }
     }
 
     /// Wizard save: requires a green Test of the exact current values, then
@@ -3081,8 +3110,13 @@ impl App {
             }
             return;
         }
-        let current = self.onboard_current();
-        let (name, _, tok) = current;
+        // The identity the green Test was recorded for: name trimmed, token
+        // cleaned. It is the value saved, so Save cannot store something other
+        // than what was tested.
+        let (name, tok) = {
+            let current = self.onboard_current();
+            (current.name, current.token)
+        };
         if tok.is_empty() {
             let msg = l10n::text(loc, Key::NoteNoCredential).to_string();
             if let Some(ob) = self.onboard.as_mut() {
@@ -3108,12 +3142,15 @@ impl App {
             .active_source()
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        match store::save_token_for(&user, &tok) {
-            Ok(()) => self.token_src = TokenSource::Keyring,
-            Err(e) => {
-                self.token_src = TokenSource::Error(e.to_string());
-                store::append_log("onboarding: token kept for this session only");
-            }
+        // The source just saved is the one the session connects to, so a
+        // refused store can still keep the token for this session.
+        let written = CredentialWrite::new(
+            true,
+            store::save_token_for(&user, &tok).map_err(|e| e.to_string()),
+        );
+        self.token_src = written.token_source();
+        if written.reason().is_some() {
+            store::append_log("onboarding: token kept for this session only");
         }
         // A paired host whose name the user changed keeps one entry: the one
         // under the name actually saved. Drop the pairing-time entry.
@@ -3158,13 +3195,14 @@ impl App {
         self.source_url_edit.clear();
         self.source_token_edit.clear();
         self.source_msg = Some(l10n::fmt(loc, Key::AddedSource, &[&name]));
-        // A store refusal: remember why, and tell the truth about what was kept
-        // once the source's role is settled below.
-        let mut refused: Option<String> = None;
-        if !token.is_empty()
-            && let Err(e) = store::save_token_for(&name, &token)
-        {
-            refused = Some(e.to_string());
+        // A store refusal: remember the result, and tell the truth about what
+        // was kept once the source's role is settled below.
+        let written = if token.is_empty() {
+            None
+        } else {
+            Some(store::save_token_for(&name, &token).map_err(|e| e.to_string()))
+        };
+        if written.as_ref().is_some_and(|w| w.is_err()) {
             store::append_log("source add: credential store refused the token");
         }
         let _ = store::save_config(&self.cfg);
@@ -3175,15 +3213,21 @@ impl App {
             // session token afterwards — never before, or it is discarded.
             self.use_active_source(ctx);
         }
-        if let Some(e) = refused {
-            let active = self.cfg.active_source().map(|s| s.name.as_str()) == Some(&name);
-            if active {
-                // Same keep-for-session contract as `save_settings()`.
-                self.token = Some(token.clone());
-                self.token_src = TokenSource::Error(e);
-                self.start_client(ctx);
-            } else {
-                self.source_msg = Some(l10n::fmt(loc, Key::TokenNotStored, &[&e]));
+        if let Some(result) = written {
+            // Whether this add owns the live session is what decides the truth
+            // of the message, so it is settled here rather than at the store.
+            let live = self.cfg.active_source().map(|s| s.name.as_str()) == Some(&name);
+            match CredentialWrite::new(live, result) {
+                CredentialWrite::Stored => {}
+                CredentialWrite::Session(reason) => {
+                    // Same keep-for-session contract as `save_settings()`.
+                    self.token = Some(token.clone());
+                    self.token_src = TokenSource::Error(reason);
+                    self.start_client(ctx);
+                }
+                CredentialWrite::NotStored(reason) => {
+                    self.source_msg = Some(l10n::fmt(loc, Key::TokenNotStored, &[&reason]));
+                }
             }
         }
     }
@@ -3245,9 +3289,11 @@ impl App {
             ob.issued = Some(out.token);
             ob.issued_name = Some(name.clone());
             ob.issued_scope = client::Scope::from_wire(&out.scope);
-            // A different host cannot inherit an earlier green Test.
-            ob.tested = None;
-            ob.probe_for = None;
+            // A different host: nothing this pane recorded or started belongs
+            // to it, so a late result for the old host is never read at all —
+            // it must not report a connection, a failure or a log line for the
+            // host that is on screen now.
+            ob.take_new_host();
             ob.failure = None;
             ob.msg = Some(if stored {
                 l10n::fmt(loc, Key::PairedSavedOnboarding, &[&name])
@@ -3396,28 +3442,39 @@ impl App {
                 Some(r) => {
                     ob.testing = false;
                     ob.rx = None;
-                    match r {
-                        Ok(host) => {
-                            ob.tested = ob.probe_for.clone();
-                            ob.failure = None;
-                            ob.msg = Some(l10n::fmt(loc, Key::ConnectedTo, &[&host]));
-                            store::append_log("onboarding test ok");
-                        }
-                        Err(e) => {
-                            // `probe_once` already drops the token; scrub the
-                            // query form too, then classify. The log line is
-                            // the scrubbed class + detail, never the token.
-                            let d = client::Diagnosis::from_error(&client::redact(
-                                e,
-                                self.token.as_deref(),
-                            ));
-                            store::append_log(&format!("onboarding {}", d.log_line()));
-                            ob.tested = None;
-                            ob.msg = None;
-                            ob.failure = Some(d);
+                    // A completion whose Test was abandoned (the pane took on
+                    // another host while this one was in flight) settles
+                    // against nothing. Reporting it would show a connection —
+                    // or a failure, and a log line — for a host the user is no
+                    // longer looking at, so it is dropped here instead.
+                    let result = match &r {
+                        Ok(_) => ProbeResult::Passed,
+                        Err(_) => ProbeResult::Failed,
+                    };
+                    // Recorded against the input the Test was started for, so
+                    // an edit made while it ran is not covered by its result.
+                    if ob.probes.settle_single(result).is_some() {
+                        match r {
+                            Ok(host) => {
+                                ob.failure = None;
+                                ob.msg = Some(l10n::fmt(loc, Key::ConnectedTo, &[&host]));
+                                store::append_log("onboarding test ok");
+                            }
+                            Err(e) => {
+                                // `probe_once` already drops the token; scrub
+                                // the query form too, then classify. The log
+                                // line is the scrubbed class + detail, never
+                                // the token.
+                                let d = client::Diagnosis::from_error(&client::redact(
+                                    e,
+                                    self.token.as_deref(),
+                                ));
+                                store::append_log(&format!("onboarding {}", d.log_line()));
+                                ob.msg = None;
+                                ob.failure = Some(d);
+                            }
                         }
                     }
-                    ob.probe_for = None;
                 }
                 None if ob.rx.is_none() => ob.testing = false,
                 None => {}
@@ -3473,7 +3530,12 @@ impl App {
                             ob.url = a.url();
                             ob.msg = None;
                             ob.failure = None;
-                            ob.tested = None;
+                            // A different host: it inherits neither an earlier
+                            // pass nor a Test still running for the old one.
+                            // The in-flight Test's channel goes with it, so its
+                            // late completion is ignored rather than reported
+                            // (success or failure) against this host.
+                            ob.take_new_host();
                         }
                         store::append_log("discovery: agent picked");
                     }
@@ -3515,17 +3577,18 @@ impl App {
                 // Snapshot for the gated Save button; computed before the
                 // mutable borrow of the wizard fields below.
                 let current = self.onboard_current();
-                let tested = self.onboard.as_ref().and_then(|ob| ob.tested.clone());
+                let assumed = if current.url.is_empty() {
+                    None
+                } else {
+                    Some(current.url.clone())
+                };
+                let tok_warn = client::token_warning(&current.token).is_some();
+                // The gate and the stale note are the shared transitions'
+                // answers, so the button, the note and Save cannot disagree.
                 let can_save = self.onboard_save_gate();
                 // A green Test for values the user has since edited: Save is
                 // still locked, and the note says exactly why.
-                let stale_test = tested.is_some() && !can_save;
-                let assumed = if current.1.is_empty() {
-                    None
-                } else {
-                    Some(current.1.clone())
-                };
-                let tok_warn = client::token_warning(&current.2).is_some();
+                let stale_test = self.onboard_pass_is_stale();
                 {
                     let ob = self.onboard.as_mut().expect("wizard open");
                     let mut token_edited = false;
@@ -4583,10 +4646,9 @@ impl App {
             // caught by the first refusal, which downgrades the session.
             // Read the value taken at the top, never `token_edit`: the take
             // above empties the field, so a read here always saw nothing and
-            // the reset never fired (#39 review finding 1).
-            if !t.is_empty() {
-                s.scope = client::Scope::Full;
-            }
+            // the reset never fired (#39 review finding 1). The rule itself is
+            // shared with the wizard's Save (`setup::saved_scope`).
+            s.scope = setup::saved_scope(!t.is_empty(), s.scope);
         }
         if url_changed {
             self.forget_probe_green(&old_url);
@@ -4601,14 +4663,15 @@ impl App {
                 .active_source()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            match store::save_token_for(&user, &t) {
-                Ok(()) => self.token_src = TokenSource::Keyring,
-                Err(e) => {
-                    // Keep it for this session; say so instead of failing silently.
-                    self.token_src = TokenSource::Error(e.to_string());
-                    self.settings_msg =
-                        Some(l10n::fmt(loc, Key::TokenSessionOnly, &[&e.to_string()]));
-                }
+            // This pane edits the source the session is connected to, so a
+            // refused store keeps the token for this session (and says so).
+            let written = CredentialWrite::new(
+                true,
+                store::save_token_for(&user, &t).map_err(|e| e.to_string()),
+            );
+            self.token_src = written.token_source();
+            if let Some(e) = written.reason() {
+                self.settings_msg = Some(l10n::fmt(loc, Key::TokenSessionOnly, &[e]));
             }
         }
         self.start_client(ctx);
@@ -7341,7 +7404,7 @@ mod tests {
         );
         app.onboard = None;
         assert!(
-            app.source_test_ok.is_empty(),
+            !app.source_probes.has_pass(),
             "no Test has run this session"
         );
         assert!(
@@ -7461,6 +7524,150 @@ mod tests {
             app.connection_token_gate(),
             "the gate must stay open on source 0's Test"
         );
+        clear_isolated_state(&dir);
+    }
+
+    /// A Test still in flight when the address is edited must not mark the new
+    /// address green: the pass is keyed by the URL that was probed, and the
+    /// edit abandons it. Settings never gates Save on a Test, so this is about
+    /// the row's honest mark, not a lock.
+    #[test]
+    fn a_stale_completion_after_an_edited_address_marks_nothing_green() {
+        let (_creds, dir) = isolated_state("settings-stale-completion");
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let probed = app.cfg.sources[1].url.clone();
+        app.start_probe(1);
+        // The address is edited and saved while the Test is in flight.
+        app.url_edit = "ws://192.0.2.20:45976/ws".into();
+        app.save_settings(&egui::Context::default());
+        let now = app.cfg.sources[1].url.clone();
+        assert_ne!(now, probed, "setup: the address changed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok("oldhost".into()))
+            .expect("queue the stale result");
+        app.test_rx = Some(rx);
+        app.testing = true;
+        app.poll_source_test();
+        assert!(
+            !app.is_probe_green(&probed),
+            "the replaced address keeps no mark"
+        );
+        assert!(
+            !app.is_probe_green(&now),
+            "an address never tested must not be marked green by a stale result"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// Settings' Save is not gated on a Test (the wizard's is): the two entry
+    /// points deliberately differ there, and the shared transitions must not
+    /// have quietly imported the wizard's lock.
+    #[test]
+    fn settings_save_is_not_gated_on_a_test() {
+        let (_creds, dir) = isolated_state("settings-ungated");
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        assert!(!app.source_probes.has_pass(), "no Test has run");
+        app.url_edit = "ws://192.0.2.30:45976/ws".into();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            app.cfg.sources[1].url, "ws://192.0.2.30:45976/ws",
+            "Settings' Save must not wait for a Test"
+        );
+        assert_eq!(app.settings_msg, None, "an ungated Save is not an error");
+        clear_isolated_state(&dir);
+    }
+
+    /// Read-only pairing through both entry points keeps its scope: the wizard
+    /// carries the `/pair` scope into the saved source, and a Settings Save that
+    /// types nothing must not widen it.
+    #[test]
+    fn a_read_only_pairing_keeps_its_scope_through_both_entry_points() {
+        let (_creds, dir) = isolated_state("read-only-pairing");
+        // Wizard: pair, Test, Save.
+        let mut wizard = wizard_app();
+        wizard.onboard_paired(
+            "host-a",
+            "ws://192.0.2.10:45976/ws",
+            PairOutcome {
+                token: issued_token(),
+                host: "host-a".into(),
+                agent_version: "0.2.8".into(),
+                scope: "read_only".into(),
+            },
+        );
+        deliver_probe(&mut wizard, Ok("host-a".into()));
+        let _ = render(&mut wizard, 960.0, 1000.0);
+        wizard.onboard_save(&egui::Context::default());
+        assert_eq!(
+            wizard.cfg.sources[0].scope,
+            client::Scope::ReadOnly,
+            "the wizard must carry the /pair scope"
+        );
+
+        // Settings: a blank Save on that source keeps the scope as it is.
+        let mut app = App::with(
+            wizard.cfg.clone(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        app.url_edit = "ws://192.0.2.10:45976/ws".into();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            app.cfg.sources[0].scope,
+            client::Scope::ReadOnly,
+            "a blank Save must not widen a read-only source"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// A refused store on the Connection tab keeps the token for the session
+    /// (the source it writes is the live one) and says where the credential is.
+    #[test]
+    fn a_keychain_refusal_in_settings_keeps_the_token_for_the_session() {
+        let (creds, dir) = isolated_state("settings-refused");
+        store::save_token_for("source-b", &seed_token()).expect("seed a credential");
+        let mut app = App::with(
+            two_source_cfg(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        store::set_test_store_error(Some("locked keyring".into()));
+        app.token_edit = issued_token();
+        app.save_settings(&egui::Context::default());
+
+        assert_eq!(
+            app.token.as_deref(),
+            Some(issued_token().as_str()),
+            "the session must use the token it could not store"
+        );
+        assert_eq!(app.token_src, TokenSource::Error("locked keyring".into()));
+        let msg = app.settings_msg.clone().unwrap_or_default();
+        assert!(
+            msg.contains("this session only") && msg.contains("locked keyring"),
+            "the refusal must say the token is session-only and why: {msg}"
+        );
+        assert_eq!(
+            store::load_token_for("source-b").0.as_deref(),
+            Some(seed_token().as_str()),
+            "the refused write must leave the stored credential alone"
+        );
+        store::set_test_store_error(None);
+        let _ = creds;
         clear_isolated_state(&dir);
     }
 
@@ -7794,7 +8001,7 @@ mod tests {
         clear_isolated_state(&dir);
     }
 
-    /// Review nit: `source_test_ok` is keyed by the normalized URL a Test ran
+    /// Review nit: the pass record is keyed by the normalized URL a Test ran
     /// against, so editing the address left a green mark on a row that was
     /// never tested. An edited URL (or a removed source) must drop the entry.
     #[test]
@@ -7806,7 +8013,8 @@ mod tests {
         app.settings_tab = SettingsTab::Connection;
 
         let old = app.cfg.sources[1].url.clone();
-        app.source_test_ok.insert(old.clone());
+        app.source_probes.start(old.clone());
+        app.source_probes.settle(ProbeResult::Passed);
         assert!(app.is_probe_green(&old));
 
         // Same address: the record must survive a Save that changes nothing.
@@ -7833,7 +8041,8 @@ mod tests {
         );
 
         // A removed source's record goes with it.
-        app.source_test_ok.insert(new.clone());
+        app.source_probes.start(new.clone());
+        app.source_probes.settle(ProbeResult::Passed);
         app.remove_source(1);
         assert!(
             !app.is_probe_green(&new),
@@ -8011,7 +8220,8 @@ mod tests {
         // the Sources pane is the only way to add the first host.
         let mut none = App::with(Config::default(), None, TokenSource::Keyring, None);
         none.onboard = None;
-        none.source_test_ok.insert("ws://h/ws".into());
+        none.source_probes.start("ws://h/ws".into());
+        none.source_probes.settle(ProbeResult::Passed);
         assert!(
             !none.connection_token_gate(),
             "zero sources must never open the field"
@@ -10492,24 +10702,40 @@ mod tests {
     /// Simulate the runtime task answering the in-flight Test with `r`. The
     /// app polls it on the next frame, exactly as it polls a real probe.
     fn deliver_probe(app: &mut App, r: Result<String, String>) {
-        let probe_for = app.onboard_current();
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(r).expect("queue the probe result");
+        let current = app.onboard_current();
         let ob = app.onboard.as_mut().expect("wizard open");
         ob.rx = Some(rx);
         ob.testing = true;
-        ob.probe_for = Some(probe_for);
+        start_onboard_probe(ob, &current.name, &current.url, &current.token);
     }
 
     /// The wizard's probe channel, kept open so a completion can be made to
     /// land after the user has edited the fields.
     fn start_stale_probe(app: &mut App) -> std::sync::mpsc::Sender<Result<String, String>> {
-        let probe_for = app.onboard_current();
+        let current = app.onboard_current();
         let (tx, rx) = std::sync::mpsc::channel();
         let ob = app.onboard.as_mut().expect("wizard open");
         ob.rx = Some(rx);
         ob.testing = true;
-        ob.probe_for = Some(probe_for);
+        start_onboard_probe(ob, &current.name, &current.url, &current.token);
+        tx
+    }
+
+    /// Force a completion onto the wizard's poll with no Test behind it: the
+    /// channel is attached without a `start`, so the poll's `pending` guard is
+    /// the only thing standing between it and the frame. This is the second
+    /// layer of the abandoned-Test rule (a result that lands after `reset`).
+    fn deliver_unsolicited(
+        app: &mut App,
+        r: Result<String, String>,
+    ) -> std::sync::mpsc::Sender<Result<String, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(r).expect("queue the unsolicited result");
+        let ob = app.onboard.as_mut().expect("wizard open");
+        ob.rx = Some(rx);
+        ob.testing = true;
         tx
     }
 
@@ -10654,9 +10880,10 @@ mod tests {
         fill_wizard(&mut app, "h", "ws://127.0.0.1:1/ws", SENTINEL);
         deliver_probe(&mut app, Ok("fakehost".into()));
         let _ = render(&mut app, 960.0, 1000.0); // green Test lands here
-        assert_eq!(
-            app.onboard.as_ref().and_then(|ob| ob.tested.clone()),
-            Some(app.onboard_current()),
+        assert!(
+            app.onboard
+                .as_ref()
+                .is_some_and(|ob| ob.probes.passed(&app.onboard_current())),
             "green Test should be recorded for these exact values"
         );
         // Edit the token: the Test no longer covers what Save would store.
@@ -10685,14 +10912,10 @@ mod tests {
             .expect("deliver stale completion");
         let t = render(&mut app, 960.0, 1000.0);
         let j = joined(&t);
-        let tested = app
-            .onboard
-            .as_ref()
-            .and_then(|ob| ob.tested.clone())
-            .expect("the green Test is recorded");
-        assert_ne!(
-            Some(tested),
-            Some(app.onboard_current()),
+        let probes = &app.onboard.as_ref().expect("wizard open").probes;
+        assert!(probes.has_pass(), "the green Test is recorded");
+        assert!(
+            !probes.passed(&app.onboard_current()),
             "a stale completion must not cover edited values"
         );
         assert!(
@@ -10707,6 +10930,319 @@ mod tests {
             !app.onboard_save_gate(),
             "a stale completion must not unlock Save"
         );
+    }
+
+    /// The same rule as the edited-token case, for the other field a Test is
+    /// keyed by: an address edited while the Test is in flight is not covered
+    /// by its result, and the note says why Save is still locked.
+    #[test]
+    fn editing_the_address_after_a_green_test_keeps_save_locked() {
+        let mut app = wizard_app();
+        fill_wizard(&mut app, "h", "ws://127.0.0.1:1/ws", SENTINEL);
+        deliver_probe(&mut app, Ok("fakehost".into()));
+        let _ = render(&mut app, 960.0, 1000.0);
+        assert!(app.onboard_save_gate(), "setup: the Test passed");
+
+        app.onboard.as_mut().unwrap().url = "ws://127.0.0.1:2/ws".into();
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            !app.onboard_save_gate(),
+            "an edited address must not pass the old Test"
+        );
+        assert!(
+            t.contains("fields changed since the last green Test"),
+            "no stale note after editing the address:\n{t}"
+        );
+        // The pass is still recorded, so the pane can explain the lock instead
+        // of looking like no Test ever ran.
+        assert!(app.onboard.as_ref().unwrap().probes.has_pass());
+    }
+
+    /// A Test the user ran again replaces the one already in flight: the
+    /// abandoned probe's result has nowhere to land, so it can neither unlock
+    /// Save nor mark the run Test green.
+    #[test]
+    fn a_replaced_test_cannot_land_its_completion() {
+        let mut app = wizard_app();
+        fill_wizard(&mut app, "h", "ws://127.0.0.1:1/ws", SENTINEL);
+        let abandoned = start_stale_probe(&mut app);
+        // The user edits the address and runs Test again: the second Test owns
+        // the channel now, exactly as `onboard_test()` replaces it.
+        app.onboard.as_mut().unwrap().url = "ws://127.0.0.9:45976/ws".into();
+        let second = app.onboard_current();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let ob = app.onboard.as_mut().expect("wizard open");
+            ob.rx = Some(rx);
+            ob.testing = true;
+            start_onboard_probe(ob, &second.name, &second.url, &second.token);
+        }
+        // The abandoned probe now answers green. Replacing `rx` dropped the
+        // channel it would land on, which is the point: there is no reader, so
+        // the result can neither unlock Save nor mark the run Test green.
+        assert!(
+            abandoned.send(Ok("firsthost".into())).is_err(),
+            "the replaced probe must have no receiver left"
+        );
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            !app.onboard_save_gate(),
+            "an abandoned probe's completion must not unlock Save:\n{t}"
+        );
+        assert!(
+            !app.onboard.as_ref().unwrap().probes.has_pass(),
+            "nothing was recorded for the second Test yet"
+        );
+
+        // The run Test's own result is the one that counts.
+        tx.send(Ok("secondhost".into()))
+            .expect("deliver the live completion");
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            app.onboard_save_gate(),
+            "the Test that owns the channel must unlock Save:\n{t}"
+        );
+        assert!(t.contains("connected: secondhost"), "wrong host:\n{t}");
+    }
+
+    /// Picking a discovered host while a Test is in flight abandons that Test:
+    /// its late completion — green or failed — must not be reported on the
+    /// wizard, must not mark the new host tested, and must not write a log
+    /// line. Walked through the real entry point (the "Use this host" click),
+    /// for both result kinds.
+    #[test]
+    fn a_discovery_pick_ignores_the_abandoned_tests_completion() {
+        for late in [
+            Ok::<String, String>("oldhost".into()),
+            Err("get_metrics: connect failed ws://192.0.2.10:45976/ws".to_string()),
+        ] {
+            let (_creds, dir) = isolated_state("pick-abandon");
+            let log = dir.join("ebbtop.log");
+            store::set_test_log(Some(log.clone()));
+            let mut app = wizard_app();
+            fill_wizard(&mut app, "old", "ws://192.0.2.10:45976/ws", SENTINEL);
+            {
+                let ob = app.onboard.as_mut().expect("wizard open");
+                ob.discovery.agents = vec![agent("host-a", "0.2.8", "192.0.2.15", 45976)];
+                ob.discovery.finished = true;
+            }
+            let abandoned = start_stale_probe(&mut app);
+
+            let ctx = egui::Context::default();
+            style(&ctx);
+            let (w, h) = (960.0f32, 1000.0f32);
+            frame(&ctx, &mut app, w, h, vec![]);
+            let shapes = frame(&ctx, &mut app, w, h, vec![]);
+            let target = text_rects(&shapes)
+                .into_iter()
+                .find(|(s, _)| s == "Use this host")
+                .unwrap_or_else(|| panic!("no Use this host control: {:?}", texts(&shapes)))
+                .1
+                .center();
+            let btn = |pressed: bool| egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(
+                &ctx,
+                &mut app,
+                w,
+                h,
+                vec![egui::Event::PointerMoved(target)],
+            );
+            frame(&ctx, &mut app, w, h, vec![btn(true)]);
+            let _ = frame(&ctx, &mut app, w, h, vec![btn(false)]);
+
+            let ob = app.onboard.as_ref().expect("wizard open");
+            assert_eq!(ob.url, "ws://192.0.2.15:45976/ws", "setup: host picked");
+            // Layer 1: the abandoned Test's channel went with the host.
+            assert!(
+                abandoned.send(late.clone()).is_err(),
+                "the abandoned Test must have no receiver left: {late:?}"
+            );
+            // Layer 2: even a completion forced onto the poll settles against
+            // nothing, because the record was reset.
+            let _ = deliver_unsolicited(&mut app, late.clone());
+            let t = joined(&texts(&frame(&ctx, &mut app, w, h, vec![])));
+            for bad in ["connected: oldhost", "Connection failed", "192.0.2.10"] {
+                assert!(
+                    !t.contains(bad),
+                    "{late:?}: a completion for the left host surfaced ({bad}):\n{t}"
+                );
+            }
+            let ob = app.onboard.as_ref().expect("wizard open");
+            assert!(!ob.probes.has_pass(), "no Test passed for the new host");
+            assert!(ob.failure.is_none(), "no failure belongs to the new host");
+            assert!(!app.onboard_save_gate(), "Save must stay locked");
+            let written = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(
+                !written.contains("onboarding test ok") && !written.contains("probe "),
+                "{late:?}: the abandoned completion was logged:\n{written}"
+            );
+            store::set_test_log(None);
+            clear_isolated_state(&dir);
+        }
+    }
+
+    /// The pairing entry point applies the same rule: a `/pair` exchange that
+    /// lands on a different host abandons the Test in flight for the previous
+    /// one, so neither a late success nor a late error is reported or logged
+    /// against the newly paired host.
+    #[test]
+    fn a_pairing_exchange_ignores_the_abandoned_tests_completion() {
+        for late in [
+            Ok::<String, String>("oldhost".into()),
+            Err("get_metrics: connect failed ws://192.0.2.10:45976/ws".to_string()),
+        ] {
+            let (creds, dir) = isolated_state("pair-abandon");
+            let log = dir.join("ebbtop.log");
+            store::set_test_log(Some(log.clone()));
+            let mut app = wizard_app();
+            fill_wizard(&mut app, "old", "ws://192.0.2.10:45976/ws", SENTINEL);
+            let abandoned = start_stale_probe(&mut app);
+
+            app.onboard_paired(
+                "host-a",
+                "ws://192.0.2.15:45976/ws",
+                PairOutcome {
+                    token: issued_token(),
+                    host: "host-a".into(),
+                    agent_version: "0.2.8".into(),
+                    scope: "read_only".into(),
+                },
+            );
+            assert!(
+                abandoned.send(late.clone()).is_err(),
+                "the abandoned Test must have no receiver left: {late:?}"
+            );
+            let _ = deliver_unsolicited(&mut app, late.clone());
+            let t = joined(&render(&mut app, 960.0, 1000.0));
+            for bad in ["connected: oldhost", "Connection failed", "192.0.2.10"] {
+                assert!(
+                    !t.contains(bad),
+                    "{late:?}: a completion for the left host surfaced ({bad}):\n{t}"
+                );
+            }
+            let ob = app.onboard.as_ref().expect("wizard open");
+            assert!(
+                !ob.probes.has_pass(),
+                "a pairing must not inherit the old host's Test"
+            );
+            assert!(
+                ob.failure.is_none(),
+                "no failure belongs to the paired host"
+            );
+            assert!(!app.onboard_save_gate(), "Save stays locked until a Test");
+            let written = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(
+                !written.contains("onboarding test ok") && !written.contains("probe "),
+                "{late:?}: the abandoned completion was logged:\n{written}"
+            );
+            store::set_test_log(None);
+            let _ = creds;
+            clear_isolated_state(&dir);
+        }
+    }
+
+    /// The platform store refusing on the wizard's Save must not block a first
+    /// run: the source is saved, the session keeps the token, and the client is
+    /// told that is where the credential lives now.
+    #[test]
+    fn a_keychain_refusal_on_wizard_save_keeps_the_token_for_the_session() {
+        let (creds, dir) = isolated_state("onboard-refused");
+        store::set_test_store_error(Some("locked keyring".into()));
+        let mut app = wizard_app();
+        let token = issued_token();
+        fill_wizard(&mut app, "source-b", "ws://192.0.2.9:45976/ws", &token);
+        deliver_probe(&mut app, Ok("labhost".into()));
+        let _ = render(&mut app, 960.0, 1000.0);
+        assert!(app.onboard_save_gate(), "setup: the Test passed");
+
+        app.onboard_save(&egui::Context::default());
+        assert!(app.onboard.is_none(), "a refused store must not block Save");
+        assert_eq!(app.cfg.sources.len(), 1, "the source was saved");
+        assert_eq!(
+            store::load_token_for("source-b").0,
+            None,
+            "the store refused, so nothing was stored"
+        );
+        assert_eq!(
+            app.token.as_deref(),
+            Some(token.as_str()),
+            "the session must keep the token it could not store"
+        );
+        assert_eq!(app.token_src, TokenSource::Error("locked keyring".into()));
+        assert!(
+            !app.support_summary_text().contains(&token),
+            "the support summary carried the token"
+        );
+        store::set_test_store_error(None);
+        let _ = creds;
+        clear_isolated_state(&dir);
+    }
+
+    /// A source switch while a Test is in flight must not mark the source that
+    /// becomes active green: the result belongs to the URL it was probed for.
+    #[test]
+    fn a_source_switch_mid_test_does_not_mark_the_other_source_green() {
+        let (_creds, dir) = isolated_state("switch-mid-test");
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        let tested = app.cfg.sources[0].url.clone();
+        let other = app.cfg.sources[1].url.clone();
+        app.start_probe(0);
+        // The user switches the active source before the Test lands.
+        app.cfg.active = 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok("host0".into())).expect("queue the result");
+        app.test_rx = Some(rx);
+        app.testing = true;
+        app.poll_source_test();
+        assert!(
+            app.is_probe_green(&tested),
+            "the pass belongs to the source the Test was started for"
+        );
+        assert!(
+            !app.is_probe_green(&other),
+            "the switch must not credit the new active source with the pass"
+        );
+        clear_isolated_state(&dir);
+    }
+
+    /// An upgrade keeps working: a credential stored by an earlier version is
+    /// read back on launch, with no Test this session, and a Save that types
+    /// nothing must not drop it.
+    #[test]
+    fn an_existing_stored_credential_survives_an_upgrade_and_a_blank_save() {
+        let (creds, dir) = isolated_state("upgrade-cred");
+        store::save_token_for("source-b", &seed_token()).expect("seed a stored credential");
+        let mut app = App::with(
+            two_source_cfg(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        assert!(
+            !app.source_probes.has_pass(),
+            "no Test has run this session"
+        );
+        assert_eq!(app.token.as_deref(), Some(seed_token().as_str()));
+
+        // A blank Save (address untouched, no token typed) must leave the
+        // credential exactly where it was.
+        app.url_edit = app.cfg.sources[1].url.clone();
+        app.save_settings(&egui::Context::default());
+        assert_eq!(
+            store::load_token_for("source-b").0.as_deref(),
+            Some(seed_token().as_str()),
+            "a blank Save dropped the stored credential"
+        );
+        assert_eq!(app.token_src, TokenSource::Keyring);
+        let _ = creds;
+        clear_isolated_state(&dir);
     }
 
     #[test]
@@ -11284,7 +11820,7 @@ mod tests {
         // The user pastes a token instead: the typed value is what Test/Save
         // will use, and the paired credential stops standing in.
         app.onboard.as_mut().unwrap().token = "typed-token".into();
-        assert_eq!(app.onboard_current().2, "typed-token");
+        assert_eq!(app.onboard_current().token, "typed-token");
         assert!(
             !app.onboard_save_gate(),
             "an edit after pairing cannot inherit a Test"
