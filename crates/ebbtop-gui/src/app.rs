@@ -3430,6 +3430,17 @@ impl App {
                 }
                 ui.set_max_width(560.0);
                 ui.label(l10n::text(loc, Key::OnbIntro));
+                // Connection-time guidance, above both entry routes: the scan
+                // and the manual fields send the same token over the same
+                // plain ws:// transport, so the note names the transport once
+                // and asks the reader to match their own network. The address
+                // field below decides its second line (wss:// vs plain).
+                let note_url = self
+                    .onboard
+                    .as_ref()
+                    .map(|ob| ob.url.clone())
+                    .unwrap_or_default();
+                w::network_note(ui, loc, &note_url);
                 ui.add_space(4.0);
 
                 // (1) Discovery: find an agent on this segment, or skip it.
@@ -4118,6 +4129,12 @@ impl App {
                 );
             }
         });
+        // Connection-time guidance for the manual-token path, drawn beside
+        // the address it describes (the add row's URL field). The pairing
+        // block below carries its own copy beside its own address, so a
+        // reader never has to scroll to a different pane to learn what the
+        // transport protects.
+        w::network_note(ui, loc, &self.source_url_edit);
         if add_now {
             self.commit_new_source(ctx);
         }
@@ -4163,6 +4180,11 @@ impl App {
                 manual_pair = true;
             }
         });
+        // Guidance for the pairing path, directly under the address field it
+        // describes — the same placement the manual add row above uses, so the
+        // note sits beside its own field instead of stacking into the block of
+        // notes ahead of the scan controls.
+        w::network_note(ui, loc, &self.pair_addr_edit);
         let mut pair_start = false;
         let mut pair_cancel = false;
         if let Some(p) = self.pair_new.as_mut() {
@@ -4422,6 +4444,10 @@ impl App {
             });
             ui.add_space(4.0);
         }
+        // Connection-time guidance for the token this tab can overwrite: the
+        // same transport fact the wizard and Sources carry, beside the URL
+        // field that decides its second line.
+        w::network_note(ui, loc, &self.url_edit);
         // The credential gate (issue 39, corrected for review finding 2): it is
         // closed only with zero sources, where Save has nothing to write onto
         // and adding the first host is the Sources pane's job. Any source opens
@@ -10232,6 +10258,199 @@ mod tests {
 
     fn joined(t: &[String]) -> String {
         t.join("\n")
+    }
+
+    // ---- Connection-time network guidance (issue 60) --------------------
+    //
+    // The note has to be on every surface that takes a credential, above both
+    // entry routes, and it has to survive the compact window: the wizard is
+    // not resizable, so two extra wrapped lines must not push an action past
+    // the edge at 480x420.
+
+    fn net_transport() -> &'static str {
+        crate::l10n::text(Locale::English, Key::NetNoteTransport)
+    }
+
+    /// The wizard draws the note before either route, and the URL field picks
+    /// its second line: plain on the shipped default, the unsupported-monitoring
+    /// line once the address says wss://. No credential is entered for this, so
+    /// the note is present on the very first frame — before a reader has chosen
+    /// a route at all.
+    #[test]
+    fn wizard_shows_network_guidance_before_either_route() {
+        let mut app = wizard_app();
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(t.contains(net_transport()), "transport line missing:\n{t}");
+        assert!(
+            t.contains(crate::l10n::text(Locale::English, Key::NetNotePrivate)),
+            "the empty address must take the plain ws:// line:\n{t}"
+        );
+        // Both routes are offered on the same frame as the note.
+        for s in ["Find agents on this network", "Test", "Use a pairing code"] {
+            assert!(t.contains(s), "route {s:?} missing:\n{t}");
+        }
+
+        fill_wizard(&mut app, "h", "wss://h:45976/ws", SENTINEL);
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            t.contains(crate::l10n::text(Locale::English, Key::NetNoteWss)),
+            "a wss:// address must take the unsupported-monitoring line:\n{t}"
+        );
+        assert!(
+            !t.contains(crate::l10n::text(Locale::English, Key::NetNotePrivate)),
+            "the shared-LAN warning is wrong on a wss:// address:\n{t}"
+        );
+    }
+
+    /// Settings carries it on both credential surfaces: the manual add row
+    /// (followed by the pairing block, which has its own copy) and the
+    /// Connection tab, which can overwrite the active source's token. Each is
+    /// driven by its own field, not by the other pane's text.
+    #[test]
+    fn settings_shows_network_guidance_on_both_credential_surfaces() {
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+
+        app.settings_tab = SettingsTab::Sources;
+        app.source_url_edit = "ws://10.0.0.5:45976/ws".into();
+        app.pair_addr_edit.clear();
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            t.matches(net_transport()).count() >= 2,
+            "the Sources tab must carry the note for the manual row AND the pair block:\n{t}"
+        );
+        // The add row's field drives one, the pair field the other: point the
+        // pair address at wss:// and the manual row at plain ws:// and both
+        // lines must appear at once.
+        app.pair_addr_edit = "wss://h:45976/ws".into();
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            t.contains(crate::l10n::text(Locale::English, Key::NetNoteWss)),
+            "the pair block's wss:// address did not reach its own note:\n{t}"
+        );
+        assert!(
+            t.contains(crate::l10n::text(Locale::English, Key::NetNotePrivate)),
+            "the manual row's plain address lost its own note:\n{t}"
+        );
+
+        app.settings_tab = SettingsTab::Connection;
+        app.url_edit = "ws://10.0.0.7:45976/ws".into();
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            t.contains(net_transport()),
+            "Connection tab has no note:\n{t}"
+        );
+        assert!(
+            t.contains(crate::l10n::text(Locale::English, Key::NetNotePrivate)),
+            "the Connection tab's address did not reach the note:\n{t}"
+        );
+        app.url_edit = "wss://h:45976/ws".into();
+        let t = joined(&render(&mut app, 960.0, 1000.0));
+        assert!(
+            t.contains(crate::l10n::text(Locale::English, Key::NetNoteWss)),
+            "the Connection tab must follow its address too:\n{t}"
+        );
+    }
+
+    /// Compact window: the wizard is a fixed 560 pt window and is not
+    /// resizable, so the two guidance lines must wrap inside that width
+    /// rather than widen the window or push a control off it — in both address
+    /// states, because the `wss://` line is the longer one and a fix that only
+    /// measures the plain line would miss it.
+    ///
+    /// At 480x420 the *whole* body is painted at a negative left offset on a
+    /// settled frame — a 560 pt window centred on a 480 pt screen — and it
+    /// already is on `main` (`Add your first host...` sits at x=-40 with no
+    /// note present). So the bar here is not "nothing is ever off-screen at
+    /// 480"; it is "the note adds nothing": it starts at the same origin as the
+    /// intro line beside it and is no wider than the window's content width,
+    /// and the action row is still painted. The two larger sizes are held to
+    /// full containment.
+    #[test]
+    fn network_guidance_fits_the_compact_wizard() {
+        // Painted galleys carry the soft-wrap newlines, so match on text with
+        // the whitespace squeezed out rather than on the verbatim string.
+        fn squash(s: &str) -> String {
+            s.chars().filter(|c| !c.is_whitespace()).collect()
+        }
+        for url in ["ws://10.0.0.5:45976/ws", "wss://10.0.0.5:45976/ws"] {
+            for (w, h) in [(960.0f32, 1000.0f32), (480.0, 420.0), (640.0, 480.0)] {
+                let mut app = wizard_app();
+                fill_wizard(&mut app, "h", url, SENTINEL);
+                let ctx = egui::Context::default();
+                style(&ctx);
+                // Three frames on one context: the window's first frame is the
+                // layout pass, and a single frame paints no body on a fresh
+                // context (the same reason `render_age` settles).
+                let mut shapes = vec![];
+                for _ in 0..3 {
+                    shapes = frame(&ctx, &mut app, w, h, vec![]);
+                }
+                let rects = text_rects(&shapes);
+                let find = |needle: &str| {
+                    let want = squash(needle);
+                    let head: String = want.chars().take(32).collect();
+                    rects
+                        .iter()
+                        .find(|(s, _)| squash(s).starts_with(&head))
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("{w}x{h} {url}: {needle:?} is not painted"))
+                };
+                // The note is drawn, both lines, at the wizard's own text origin.
+                let transport = find(crate::l10n::text(Locale::English, Key::NetNoteTransport));
+                let second = find(crate::l10n::text(
+                    Locale::English,
+                    crate::widgets::network_note_address_key(url),
+                ));
+                let intro = find("Add your first host.");
+                // `Label::wrap` sizes the galley to the available width, so a
+                // painted line's `width()` is the wrap width, not the ink. What
+                // can be measured is the right edge: it must stay inside the
+                // window's 560 pt content column (the body starts at the intro
+                // line's x, which is negative at 480x420) and the note must
+                // stay above the action row instead of pushing it.
+                let content_right = intro.left() + 560.0;
+                for r in [transport, second] {
+                    assert!(
+                        (r.left() - intro.left()).abs() < 1.0,
+                        "{w}x{h} {url}: the note is not at the body's text origin: note {r:?} vs intro {intro:?}"
+                    );
+                    assert!(
+                        r.right() <= content_right,
+                        "{w}x{h} {url}: a note line ends at {:.0} pt, past the 560 pt body (right edge {content_right:.0})",
+                        r.right()
+                    );
+                }
+                assert!(
+                    second.top() >= transport.top() && transport.bottom() <= second.top() + 1.0,
+                    "{w}x{h} {url}: the two note lines are not stacked: {transport:?} {second:?}"
+                );
+                // The action row survives: the note did not displace it.
+                let mut actions = 0;
+                for action in ["Test", "Save and connect", "Use a pairing code", "Skip"] {
+                    let r = find(action);
+                    assert!(
+                        r.bottom() > second.bottom(),
+                        "{w}x{h} {url}: {action:?} sits at {r:?}, not below the note {second:?}"
+                    );
+                    assert!(
+                        r.right() <= content_right + 1.0,
+                        "{w}x{h} {url}: {action:?} is pushed past the 560 pt body: {r:?}"
+                    );
+                    actions += 1;
+                }
+                assert_eq!(actions, 4);
+                if w >= 640.0 {
+                    for (t, r) in rects {
+                        assert!(
+                            r.left() >= -1.0 && r.right() <= w + 1.0,
+                            "{w}x{h} {url}: text overflows the screen: {t:?} at {r:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
