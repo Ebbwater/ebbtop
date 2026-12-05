@@ -1,0 +1,5 @@
+# The U1 research packet is read as text and hashed on both sides of a
+# handoff. Pin the stored form so a checkout with core.autocrlf=true does
+# not present different bytes to a moderator than the commit holds.
+scripts/research/rehearsal_fixture.py text eol=lf
+docs/research/u1/*.md text eol=lf
