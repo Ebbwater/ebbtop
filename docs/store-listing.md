@@ -527,9 +527,11 @@ sorted rows), and with a row selected the Pin control holds that row at the top 
 the table (also bound to the P key, which stays inert while a text field has the
 keyboard). A column header sorts its table when clicked, and the same header is a
 Tab stop whose Space key sorts it too. The selected process opens a detail pane
-whose Kill action is reachable with Tab and opened with Space. In the kill
-confirmation, Tab and Space choose the signal and run it. Every step of the
-first-run wizard (host name, address, token, pairing code) can be reached and
+whose Kill action is reachable with Tab and opened with Space. The kill
+confirmation takes the keyboard when it opens, with the signal choice already
+focused, so Tab and Space pick the signal and run it without walking the table
+behind it. Settings likewise takes the keyboard on its active tab when it opens.
+Every step of the first-run wizard (host name, address, token, pairing code) can be reached and
 activated from the keyboard. Settings also opens with the standard keyboard
 chord (Ctrl+, on Windows and Linux, ⌘, on macOS) from anywhere in the window,
 with the same chord named in the Settings button's hover text; it does not type
@@ -565,8 +567,10 @@ the memory and disk panes keep some values below the visible area, where only a
 mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
 kill being refused) is not announced automatically, and no language hint is
 passed to the screen reader, so a reader may use the wrong voice for Chinese
-text. Each limitation is a recorded gap with a retained test in the audit behind
-this statement.
+text. Controls are drawn compact: buttons, drop-downs and table rows are about
+20 to 22 pixels high, under the 24-pixel pointer target WCAG 2.2 asks for, so
+this app does not claim that criterion. Each limitation above is a recorded gap
+with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant" or "screen-reader
