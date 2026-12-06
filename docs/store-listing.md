@@ -15,14 +15,20 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
-Status: published. Microsoft accepted `EbbTop-0.3.2-x64.msix` and the listing
-is live at <https://apps.microsoft.com/detail/9PJJXH1SBQ23> with package
-`0.3.2.0`; read that back from the Store's own product data before quoting it.
-The copy below is the pack for the 0.4.1 submission, so it is not what the
-Store serves today: read the live listing before reusing a block, because what
+Status: the Store serves `EbbTop-0.4.1` for this product (read from the
+catalog on 2026-12-06: `Ebbwater.EbbTop_0.4.1.0_x64__46f4w9xy8kqdr`). The copy
+below is the pack for the **0.4.2** submission, so it is not what the Store
+serves today: read the live listing before reusing a block, because what
 Partner Center holds is what the Store serves. What's new describes the move
-from the Store's 0.3.2 to 0.4.1. Publication record and readback
-commands: [SIGNING.md](SIGNING.md), "Store publication for 0.3.2".
+from the Store's 0.4.1 to 0.4.2. Re-derive the served version before quoting
+it:
+
+```sh
+curl -s 'https://displaycatalog.mp.microsoft.com/v7.0/products/9PJJXH1SBQ23?market=US&languages=en-us&fieldsTemplate=Details' \
+  | python3 -c 'import json,sys; p=json.load(sys.stdin)["Product"]; print(p["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["Packages"][0]["PackageFullName"])'
+```
+
+Publication record and readback commands: [SIGNING.md](SIGNING.md).
 
 ## Languages
 
@@ -136,21 +142,16 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 586 个字符。首个版本的说明保留在下方“往期版本”中，便于查看 0.3.2 Store 版本包含的内容。
+适用于 **0.4.2** 提交（Store 目前提供 0.4.1，取自目录）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 339 个字符。往期版本的说明保留在下方“往期版本”中。
 
 ```
-自 0.3.2 以来的新功能：主题、可排序的工作负载、容器名称、固定进程，以及更方便地添加主机。
+自 0.4.1 以来的新功能：可依赖的连接设置，以及更清楚的工作负载数字。
 
-- 主题。设置新增“主题”选项卡：深色（默认）、浅色和高对比度，选择后立即生效并保存。你也可以用 JSON 文件添加自己的主题；有问题的文件不会被应用。在 Windows 中切换深色与浅色模式不再重置颜色，浅色主题的图表线条也更易辨认。
-- 可排序的工作负载。点击“工作负载”的任意一列即可排序，再点一次反向排序。在宽窗口中，进程表的“工作负载”列也可排序，用鼠标点击进程表的任意列标题现在也会排序。
-- 容器名称。rootless podman 容器显示容器名称，而不是 libpod-<id>，并按该名称排序（需要 0.4.1 代理）。
-- 固定进程，使其始终显示在表格顶部；进程退出时应用会注明。
-- 断开连接的时段会在图表上以阴影标出，而不是画成一条平线。
-- Ctrl+, 可打开设置，在文本框中输入时同样有效。
-- 在来源页的同一处添加主机和令牌。若凭据存储拒绝该令牌，应用会为本次会话保留它，或如实说明。
-- 扫描主机未找到任何代理时，应用会列出可能的原因和确切的配对命令。
-- 代理版本。状态栏、设置和来源页显示代理版本；代理过旧时会提示，并给出确切的升级命令。
-- 只读配对。以只读方式配对的客户端不再请求进程详情；进程详情会说明原因，终止操作也被禁用。
+- 保存只接受经过测试的值。测试通过后修改名称、地址或令牌，保存会保持锁定，直到你测试新的值。在你离开之后才完成的测试会被丢弃，不会提示一个你已经不再查看的主机。
+- 已保存的令牌在升级后仍然保留。启动时会读回令牌，在“连接”选项卡上直接保存不会再危及它。
+- 每个需要输入凭据的地方都会在旁边说明传输方式。本构建的监控使用未加密的明文 ws://，因此应用会说明代理应放在 VPN 或 tailnet 上，并提示共享网络会暴露什么。
+- 工作负载的合计说明了它合计的内容。汇总已标注为进程内存之和，不会被误认为容器自身的内存。
+- 点击工作负载名称会打开按该工作负载筛选的进程表，而不是隐藏这些行。
 ```
 
 ### zh-CN Previous releases
@@ -212,21 +213,16 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 0.4.1 提交（Store 目前提供 0.3.2）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 622 個字元。首個版本的說明保留在下方「往期版本」中，便於查看 0.3.2 Store 版本包含的內容。
+適用於 **0.4.2** 提交（Store 目前提供 0.4.1，取自目錄）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 350 個字元。往期版本的說明保留在下方「往期版本」中。
 
 ```
-自 0.3.2 以來的新功能：主題、可排序的工作負載、容器名稱、固定處理程序，以及更方便地新增主機。
+自 0.4.1 以來的新功能：可依賴的連線設定，以及更清楚的工作負載數字。
 
-- 主題。設定新增「主題」索引標籤：深色（預設）、淺色與高對比度，選擇後立即生效並儲存。你也可以用 JSON 檔新增自己的主題；有問題的檔案不會被套用。在 Windows 中切換深色與淺色模式不再重設顏色，淺色主題的圖表線條也更容易辨識。
-- 可排序的工作負載。點選「工作負載」的任一欄即可排序，再點一次反向排序。在寬視窗中，處理程序表的「工作負載」欄也可排序，用滑鼠點選處理程序表的任一欄標題現在也會排序。
-- 容器名稱。rootless podman 容器顯示容器名稱，而不是 libpod-<id>，並依該名稱排序（需要 0.4.1 代理程式）。
-- 固定處理程序，使其一直顯示在表格頂端；處理程序結束時應用程式會註明。
-- 中斷連線的時段會在圖表上以陰影標示，而不是畫成一條平線。
-- Ctrl+, 可開啟設定，在文字欄位中輸入時同樣有效。
-- 在來源頁的同一處新增主機和權杖。若認證存放區拒絕該權杖，應用程式會為本次工作階段保留它，或如實說明。
-- 掃描主機找不到任何代理程式時，應用程式會列出可能的原因和確切的配對指令。
-- 代理程式版本。狀態列、設定與來源頁顯示代理程式版本；代理程式過舊時會提示，並提供確切的升級指令。
-- 唯讀配對。以唯讀方式配對的用戶端不再要求處理程序詳細資料；詳細資料窗格會說明原因，終止動作也會停用。
+- 儲存只接受經過測試的值。測試通過後修改名稱、位址或權杖，儲存會保持鎖定，直到你測試新的值。在你離開之後才完成的測試會被捨棄，不會提示一個你已經不再檢視的主機。
+- 已儲存的權杖在升級後仍然保留。啟動時會讀回權杖，在「連線」索引標籤上直接儲存不會再危及它。
+- 每個需要輸入認證的地方都會在旁邊說明傳輸方式。本組建的監控使用未加密的明文 ws://，因此應用程式會說明代理程式應放在 VPN 或 tailnet 上，並提示共用網路會暴露什麼。
+- 工作負載的合計說明了它合計的內容。彙總已標註為處理程序記憶體之和，不會被誤認為容器本身的記憶體。
+- 點選工作負載名稱會開啟依該工作負載篩選的處理程序表，而不是隱藏這些列。
 ```
 
 ### zh-TW Previous releases
@@ -242,12 +238,36 @@ EbbTop 由汐度（Ebbwater）開發。
 - Store 版本透過 Microsoft Store 更新。
 ```
 
+### What's new for 0.4.2: where it comes from
+
+Every bullet is a GUI change in `v0.4.1..v0.4.2`, checked against the tree
+rather than the release notes alone:
+
+| Bullet | Issue | Evidence |
+|---|---|---|
+| Save accepts only what Test tested | #59 | `crates/ebbtop-gui/src/connection.rs`: the shared transition set, and `a_typed_token_is_full_scope_and_a_blank_one_keeps_the_carried_scope` |
+| Saved token survives an upgrade | #59 | same file; blank Save keeps the carried scope, plus the upgrade-credential test |
+| Transport named beside every credential | #60 | `l10n.rs` `NetNoteTransport` / `NetNotePrivate` / `NetNoteWss`; the wizard and Settings draw the matching line |
+| Workloads total labelled as a process-memory sum | #58 | `l10n.rs` `ColWorkloadRss` + `ColWorkloadRssPct`, and the `Process RSS sum` description |
+| Clicking a workload name filters | #53 | `app.rs` `workload_filter` set on the row-name click, `app/tests/i53.rs` |
+
+Left out by the standing rule, because a Store user gets only the app:
+the packaged unit dropping `ProtectHostname` (#67), `--io-sample` (#57), and
+the Store checkout license fix (#52).
+
+Two things deliberately are **not** in this block. The dialog-focus change
+from #70 is an accessibility fix with no visible feature to describe, and it
+ships with the statement below. The 24-pixel pointer-target limitation is a
+known limitation, so it belongs in that paragraph, not in What's new.
+
 ## What's new in this version
 
-Applies to the 0.4.1 submission (the Store still serves 0.3.2). Partner
-Center's What's new field takes 1500 characters; the block below is 1456. The
-0.3.2 first-release summary is kept under "Previous releases" so a
-reviewer can see what the live Store build carries.
+Applies to the **0.4.2** submission (the Store currently serves 0.4.1, read
+from the catalog). Partner Center's What's new field takes 1500 characters;
+the block below is 945. A release between 0.4.1 and 0.4.2 tags that carried
+no app change is not listed: agent, installer and release tooling stay out
+by the rule below. Each earlier release's block is kept under "Previous
+releases".
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -257,18 +277,13 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.3.2: themes, sortable workloads, container names, pinning, and an easier way to add a host.
+New since 0.4.1: connection settings you can rely on, and clearer workload numbers.
 
-- Themes. Settings has a Theme tab: Dark (the default), Light and High contrast, applied at once and saved. Add your own as JSON files; a broken file is never applied. Switching Windows between dark and light mode no longer resets the colours, and Light theme graph lines are easier to read.
-- Sortable workloads. Click any Workloads column to sort, and again to reverse. In a wide window the process table's Workload column sorts too, and a mouse click on any process table header now sorts it.
-- Container names. Rootless podman containers show their name instead of libpod-<id>, and sort by it (needs agent 0.4.1).
-- Pin a process to keep it at the top of the table; the app says when it exits.
-- Time spent disconnected is shaded on the graphs, not drawn as a flat line.
-- Ctrl+, opens Settings, even while you type in a field.
-- Add a host and its token in one place, on the Sources tab. If the credential store refuses the token, the app keeps it for the session or says so.
-- When a host scan finds nothing, the app names likely causes and the exact pairing command.
-- Agent version. The status bar, Settings and Sources show the agent's version, and an outdated agent gets a notice with the exact upgrade command.
-- Read-only pairing. A client paired read-only no longer asks for process detail; the detail pane says why, and Kill is disabled.
+- Save accepts only what Test tested. Change a name, address or token after a green Test and Save stays locked until you test the new values. A Test that finishes after you have moved on is discarded, not announced for a host you are no longer looking at.
+- Your saved token survives an upgrade. It is read back on launch, and a blank Save on the Connection tab no longer puts it at risk.
+- Every place that takes a credential now names the transport beside it. Monitoring is plain unencrypted ws:// in this build, so the app says the agent belongs on a VPN or tailnet and warns what a shared network exposes.
+- The Workloads total says what it sums. The roll-up is labelled as a sum of process memory, so it is not mistaken for a container's own memory.
+- Clicking a workload name opens the process table filtered to that workload, instead of hiding the rows.
 ```
 
 ## How these lengths were measured
@@ -301,6 +316,24 @@ and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
 ## Previous releases (kept for the record)
+
+### 0.4.1
+
+```
+New since 0.3.2: themes, sortable workloads, container names, pinning, and an easier way to add a host.
+
+- Themes. Settings has a Theme tab: Dark (the default), Light and High contrast, applied at once and saved. Add your own as JSON files; a broken file is never applied. Switching Windows between dark and light mode no longer resets the colours, and Light theme graph lines are easier to read.
+- Sortable workloads. Click any Workloads column to sort, and again to reverse. In a wide window the process table's Workload column sorts too, and a mouse click on any process table header now sorts it.
+- Container names. Rootless podman containers show their name instead of libpod-<id>, and sort by it (needs agent 0.4.1).
+- Pin a process to keep it at the top of the table; the app says when it exits.
+- Time spent disconnected is shaded on the graphs, not drawn as a flat line.
+- Ctrl+, opens Settings, even while you type in a field.
+- Add a host and its token in one place, on the Sources tab. If the credential store refuses the token, the app keeps it for the session or says so.
+- When a host scan finds nothing, the app names likely causes and the exact pairing command.
+- Agent version. The status bar, Settings and Sources show the agent's version, and an outdated agent gets a notice with the exact upgrade command.
+- Read-only pairing. A client paired read-only no longer asks for process detail; the detail pane says why, and Kill is disabled.
+```
+### 0.3.2
 
 ```
 First Store release (0.3.2).
