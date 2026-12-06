@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -444,7 +445,7 @@ class PublishTests(unittest.TestCase):
             encoding="utf-8",
         )
         script.chmod(0o755)
-        return str(script)
+        return self.launcher(script)
 
     def fake_failing_cli(self, subcommand, message, exit_code=1):
         """A fake msstore that fails one subcommand with a real-looking error.
@@ -469,7 +470,35 @@ class PublishTests(unittest.TestCase):
             encoding="utf-8",
         )
         script.chmod(0o755)
-        return str(script)
+        return self.launcher(script)
+
+    def launcher(self, script):
+        """Run the fake through this interpreter, on every OS.
+
+        The fakes are `.py` files written with a shebang and made executable,
+        which works on Linux and macOS and fails on Windows: CreateProcess
+        cannot start a `.py` file, so every test that reaches the CLI would die
+        with "not a valid Win32 application" in the one job that publishes.
+        stdlib only, no shell, so the wrapper's own subprocess.run behaviour is
+        what these tests exercise.
+        """
+        shim = self.dir / "fake-cli-shim.py"
+        shim.write_text(
+            "import runpy, sys\n"
+            f"sys.argv[0] = {str(script)!r}\n"
+            f"runpy.run_path({str(script)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            cmd = self.dir / "fake-cli.cmd"
+            cmd.write_text(f'@"{sys.executable}" "{shim}" %*\r\n', encoding="utf-8")
+            return str(cmd)
+        shell = self.dir / "fake-cli.sh"
+        shell.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{shim}" "$@"\n', encoding="utf-8"
+        )
+        shell.chmod(0o755)
+        return str(shell)
 
     def cli_log(self):
         if not self.cli_log_path.exists():
