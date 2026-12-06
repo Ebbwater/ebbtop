@@ -211,10 +211,48 @@ fn probe_command() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ebbtop-agent --io-sample <secs> [--io-sample-mode io|baseline]
+/// [--io-sample-top N] [--io-sample-pids 1,2]` (issue #57 prototype).
+///
+/// Prints one JSON object per second: how many pids the pass saw, how many
+/// `/proc/<pid>/io` files it could open, how long the pass took, and the
+/// top rows by block-layer bytes per second. `baseline` runs the same walk
+/// without opening `io`, which is the same-population overhead comparison.
+///
+/// Counters are block-layer bytes (`read_bytes`/`write_bytes`), not device
+/// throughput and not syscall bytes; see `io_rate` for the difference.
+fn io_sample_command() -> anyhow::Result<()> {
+    let secs = arg_value("--io-sample")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30);
+    let mode = arg_value("--io-sample-mode").unwrap_or_else(|| "io".to_string());
+    let read_io = match mode.as_str() {
+        "io" => true,
+        "baseline" => false,
+        other => {
+            eprintln!("ebbtop-agent: --io-sample-mode must be io or baseline, got {other}");
+            std::process::exit(2);
+        }
+    };
+    let top = arg_value("--io-sample-top")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(10);
+    let watch: Vec<u32> = arg_value("--io-sample-pids")
+        .map(|v| v.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    eprintln!("ebbtop-agent: io-sample secs={secs} mode={mode} top={top} watch={watch:?}");
+    ebbtop_agent::io_sample::sample_loop(secs, read_io, top, &watch)
+        .map_err(|e| anyhow::anyhow!("io-sample: {e}"))
+}
+
 async fn async_main() -> anyhow::Result<()> {
     if arg_flag("--version") || arg_flag("-V") {
         println!("ebbtop-agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    if arg_flag("--io-sample") {
+        return io_sample_command();
     }
 
     if arg_flag("--pair") {

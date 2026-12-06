@@ -6,6 +6,8 @@ pub mod containers_db;
 pub mod discovery;
 pub mod envfile;
 pub mod gpu;
+pub mod io_rate;
+pub mod io_sample;
 pub mod kill;
 pub mod metrics;
 pub mod pairing;
