@@ -415,7 +415,14 @@ class PublishTests(unittest.TestCase):
         FAKE_STATUS          fallback for any of the three
         """
         defaults = {"FAKE_STATUS": "Submission Status = Published"}
-        env_patch = mock.patch.dict(os.environ, {**defaults, **status_env})
+        # Windows omits an empty variable from a child's environment, so the
+        # fake cannot tell "set to empty" from "absent". Record the empty
+        # keys explicitly, which survives on every platform.
+        merges = {**defaults, **status_env}
+        merges["FAKE_EMPTY_KEYS"] = ",".join(
+            k for k, v in status_env.items() if v == ""
+        )
+        env_patch = mock.patch.dict(os.environ, merges)
         env_patch.start()
         self.addCleanup(env_patch.stop)
         script = self.dir / "fake-msstore.py"
@@ -432,11 +439,18 @@ class PublishTests(unittest.TestCase):
             "was_published = 'publish' in log.read_text(encoding='utf-8').split()\n"
             "stream = sys.stderr if os.environ.get('FAKE_STATUS_STREAM') == 'stderr' else sys.stdout\n"
             "fallback = os.environ.get('FAKE_STATUS', 'Submission Status = Published')\n"
+            "def answer(key):\n"
+            "    # A key the test set to '' means print nothing. Windows drops\n"
+            "    # empty variables from a child's environment, so absence has to\n"
+            "    # be distinguishable from emptiness by an explicit marker.\n"
+            "    if os.environ.get('FAKE_EMPTY_KEYS', '').find(key) >= 0:\n"
+            "        return ''\n"
+            "    return os.environ.get(key, fallback)\n"
             "if sub == 'submission' and action == 'status':\n"
             "    key = 'FAKE_POST_STATUS' if was_published else 'FAKE_PRE_STATUS'\n"
-            "    print(os.environ.get(key, fallback), file=stream)\n"
+            "    print(answer(key), file=stream)\n"
             "elif sub == 'publish':\n"
-            "    msg = os.environ.get('FAKE_PUBLISH_STATUS', fallback)\n"
+            "    msg = answer('FAKE_PUBLISH_STATUS')\n"
             "    if msg:\n"
             "        print(msg, file=stream)\n"
             f"    raise SystemExit({int(publish_exit)})\n"
@@ -486,8 +500,7 @@ class PublishTests(unittest.TestCase):
             return str(script)
         shim = self.dir / "fake-cli-shim.py"
         shim.write_text(
-            "import runpy, sys, pathlib\n"
-            f"pathlib.Path({str(self.dir / 'SHIM_ARGV.txt')!r}).open('a',encoding='utf-8').write(repr(sys.argv[1:]) + chr(10))\n"
+            "import runpy, sys\n"
             f"sys.argv[0] = {str(script)!r}\n"
             f"runpy.run_path({str(script)!r}, run_name='__main__')\n",
             encoding="utf-8",
@@ -693,38 +706,6 @@ class PublishTests(unittest.TestCase):
         })
         with self.assertRaises(PublishError):
             publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
-
-    def test_DIAG_unreadable_after_commit(self):
-        """Temporary: make the Windows values appear in the failure text."""
-        fake = self.fake_cli({
-            "FAKE_PRE_STATUS": "Submission Status = Published",
-            "FAKE_PUBLISH_STATUS": "",
-            "FAKE_POST_STATUS": "Error!",
-        })
-        seen = []
-        real = store_publish._run_cli
-        def spy(cmd, label, timeout=None, *, creds=None):
-            out = real(cmd, label, timeout, creds=creds)
-            seen.append((label, list(cmd), out, store_publish.parse_status(out).outcome))
-            return out
-        raised = False
-        try:
-            with mock.patch.object(store_publish, "_run_cli", side_effect=spy):
-                store_publish.publish(
-                    self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
-        except PublishError:
-            raised = True
-        shim_argv = self.dir / "SHIM_ARGV.txt"
-        self.assertTrue(
-            raised,
-            "DIAG raised=%r shim_argv=%r log=%r calls=%r"
-            % (
-                raised,
-                shim_argv.read_text(encoding="utf-8") if shim_argv.exists() else "MISSING",
-                self.cli_log(),
-                seen,
-            ),
-        )
 
     def test_not_submitted_after_commit_fails_closed(self):
         fake = self.fake_cli({
