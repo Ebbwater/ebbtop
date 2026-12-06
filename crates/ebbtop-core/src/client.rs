@@ -911,6 +911,50 @@ mod tests {
     use super::*;
     use crate::wire::KillSignal;
 
+    /// The guidance strings in `ebbtop-gui` tell the reader that `wss://` cannot
+    /// be monitored and that the monitoring socket carries no TLS. That is only
+    /// true because this crate builds `tokio-tungstenite` with its default
+    /// `connect`/`handshake` features and no TLS backend. Pin the *behaviour*
+    /// rather than the manifest text: against a socket that really accepts, a
+    /// `wss://` handshake must fail at the TLS upgrade with
+    /// `TlsFeatureNotEnabled`. If a TLS feature is ever added, this fails and the
+    /// guidance has to be rewritten with it — which is the point: the UI claim
+    /// and the build cannot drift apart.
+    ///
+    /// The listener matters: tungstenite dials TCP *before* it upgrades to TLS,
+    /// so pointing at a closed port (`127.0.0.1:1`) fails with
+    /// `ConnectionRefused` and never reaches the check this test is about. A
+    /// bound-but-silent listener makes the TLS step the first thing that can
+    /// fail, which is the case a real `wss://` address hits.
+    #[test]
+    fn wss_is_not_supported_by_this_build() {
+        use tokio_tungstenite::tungstenite::Error;
+        use tokio_tungstenite::tungstenite::error::UrlError;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind a local port");
+        let port = listener.local_addr().expect("local addr").port();
+        // The kernel completes the TCP handshake from the listen backlog, so no
+        // accept() is needed; the listener just has to stay bound.
+        // `connect_async` is what `probe_once` and the poll loop call, so this is
+        // the real path, not a stand-in.
+        let err = rt
+            .block_on(async {
+                tokio_tungstenite::connect_async(format!("wss://127.0.0.1:{port}/ws")).await
+            })
+            .expect_err("wss:// must not connect in a build with no TLS feature");
+        match err {
+            Error::Url(UrlError::TlsFeatureNotEnabled) => {}
+            other => panic!("expected TlsFeatureNotEnabled, got {other:?}"),
+        }
+        drop(listener);
+    }
+
     #[test]
     fn token_is_query_encoded() {
         let u = connect_url("ws://h:1/ws", Some("a b&c")).unwrap();

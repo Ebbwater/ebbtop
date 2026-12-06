@@ -25,6 +25,7 @@ missing locale is a compile error rather than a silent English fallback.
 | Settings → Theme: the intro line, the three built-in theme names, the two notes (user themes are not contrast-checked; a file named like a built-in replaces it), the folder hint, Open theme folder / Reload / Save as file, the reload and save confirmations, and the theme-file error line | `settings_theme()` |
 | Discovery scanner: scan/cancel controls, the honest scope limit, the empty state, the per-agent row and "use this host" | `discovery::Discovery::draw()` |
 | Pairing prompt: title, address hint, code field and its accessible name, Pair / Cancel, the busy state, and every classified pairing refusal | `discovery::Pairing::draw()`, `l10n::pair_failure_keys` |
+| Connection-time network guidance: the shipped-transport line (plain `ws://`, no TLS on the monitoring socket, so `wss://` cannot connect) and the second line chosen by the address (`wss://` names unsupported monitoring and the `https://` pairing hop; anything else names both the VPN/tailnet case and the shared-LAN exposure of the token and pairing code) | `widgets::network_note()` (drawn in `onboarding()`, `settings_sources()`' add row and pair block, and `settings_connection()`) |
 | Kill confirmation and its outcome: dialog title, the whole consequence sentence, TERM / INT / Cancel, the queue note and the agent's success/refusal note | `kill_dialog()`, `queue_kill()`, `status_bar()` |
 | Status bar: connection state word, host / no-source label, the agent-version chip and its unknown word, age and its tooltip (lag, sample time, tick p95, reconnects), down-and-retry and attempt notes, the update prompt, Settings / Dense / source-picker labels | `status_bar()` |
 | Top panels: CPU, GPU, memory, network and disk titles, cores / load / uptime, meter labels (Used, Swap, Load, VRAM), interface and disk pickers, peak lines, "measuring", "waiting for data" | `cpu_box()`, `gpu_box()`, `mem_box()`, `net_box()`, `disk_box()` |
@@ -149,6 +150,10 @@ would be caught by the font-coverage test, not by this assertion.)
 | thread | 线程 | 執行緒 |
 | memory | 内存 | 記憶體 |
 | network | 网络 | 網路 |
+| LAN (shared) | 局域网 | 區域網路 |
+| VPN / tailnet | VPN / tailnet | VPN / tailnet |
+| tunnel | 隧道 | 通道 |
+| TLS / certificate | TLS / 证书 | TLS / 憑證 |
 | disk | 磁盘 | 磁碟 |
 | interface | 网络接口 | 網路介面 |
 | token | 令牌 | 權杖 |

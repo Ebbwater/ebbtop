@@ -514,6 +514,85 @@ fn l10n_render_all_locales_480x420() {
     }
 }
 
+/// Issue 60: the connection-time guidance is part of the localized slice, not
+/// English leaked into a Chinese wizard. Each locale paints its own copy of
+/// both lines, in the wizard (before a route is chosen) and in Settings on the
+/// surfaces that take a credential — the Sources tab's two blocks and the
+/// Connection tab — and it holds the compact 480x420 frame in both address
+/// states (`wss://` paints the longer second line).
+#[test]
+fn l10n_network_guidance_is_localized_on_every_credential_surface() {
+    // A wrapped galley carries the soft-wrap newlines, so compare with the
+    // whitespace removed: a CJK line can break between any two characters.
+    fn squash(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    fn has(hay: &str, needle: &str) -> bool {
+        squash(hay).contains(&squash(needle))
+    }
+
+    for loc in Locale::ALL {
+        let mut walk = Walk::new();
+        // Wizard, both address states, at the normal size and at the fixed
+        // compact frame: the second line swaps with the address and nothing
+        // else does.
+        for (url, want, drop) in [
+            ("", Key::NetNotePrivate, Key::NetNoteWss),
+            ("wss://h:45976/ws", Key::NetNoteWss, Key::NetNotePrivate),
+        ] {
+            let mut wiz = wizard_in(loc);
+            if let Some(ob) = wiz.onboard.as_mut() {
+                ob.name = "h".into();
+                ob.url = url.into();
+            }
+            for (w, h) in [(960.0, 1000.0), (480.0, 420.0)] {
+                let joined = painted_with(&mut walk, &mut wiz, w, h);
+                for key in [Key::NetNoteTransport, want] {
+                    assert!(
+                        has(&joined, l10n::text(loc, key)),
+                        "{loc} {w}x{h} {url:?}: the wizard lost {key:?}: {joined:.400}"
+                    );
+                }
+                assert!(
+                    !has(&joined, l10n::text(loc, drop)),
+                    "{loc} {w}x{h} {url:?}: the wrong second line {drop:?} is painted"
+                );
+                assert!(
+                    has(&joined, l10n::text(loc, Key::BtnSaveConnect)),
+                    "{loc} {w}x{h} {url:?}: the save row did not survive the note"
+                );
+            }
+        }
+
+        // Settings: both credential surfaces, in this locale.
+        let mut app = app_in(loc);
+        app.settings_open = true;
+        for tab in [SettingsTab::Sources, SettingsTab::Connection] {
+            app.settings_tab = tab;
+            let joined = painted_with(&mut walk, &mut app, 960.0, 1000.0);
+            assert!(
+                has(&joined, l10n::text(loc, Key::NetNoteTransport)),
+                "{loc}: {tab:?} has no transport line: {joined:.400}"
+            );
+            let second = has(&joined, l10n::text(loc, Key::NetNotePrivate))
+                || has(&joined, l10n::text(loc, Key::NetNoteWss));
+            assert!(second, "{loc}: {tab:?} has no second line: {joined:.400}");
+        }
+    }
+
+    // And the English copy is the audited one: it states the plain transport
+    // and both network cases rather than claiming safety.
+    let t = l10n::text(Locale::English, Key::NetNoteTransport);
+    assert!(
+        t.contains("ws://") && t.to_lowercase().contains("no tls"),
+        "{t}"
+    );
+    let p = l10n::text(Locale::English, Key::NetNotePrivate);
+    for word in ["VPN", "tailnet", "shared LAN", "read the token"] {
+        assert!(p.contains(word), "the plain case must name {word:?}: {p}");
+    }
+}
+
 /// The same frames at the normal size, plus the rendered-ink check: the CJK
 /// glyphs of painted Chinese runs are rasterized into the glyph atlas (a real
 /// ink box, not tofu). This is the headless substitute for a wgpu screenshot.

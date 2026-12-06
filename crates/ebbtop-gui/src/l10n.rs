@@ -719,7 +719,34 @@ strings! {
     PairBusy => ("asking the host for a token…", "正在向主机申请令牌…", "正在向主機申請權杖…"),
     PairAddrBad => ("cannot pair with this address: {}", "无法与此地址配对：{}", "無法與此位址配對：{}"),
     PairStartFailed => ("could not start the exchange: {}", "无法开始配对交换：{}", "無法開始配對交換：{}"),
-
+    // ---- Connection-time network guidance --------------------------------
+    // Three strings, two drawn per surface: the shipped-transport fact is
+    // always shown, and the address picks the second line. `ebbtop-core` builds
+    // `tokio-tungstenite` with its default `connect`/`handshake` features and no
+    // TLS backend, so a `wss://` address cannot be *monitored* at all
+    // (`TlsFeatureNotEnabled`); the only TLS-capable hop is pairing, which goes
+    // over `https://` through `reqwest` with rustls. The `wss://` line says that
+    // instead of promising encryption, and the plain line names the
+    // VPN/tailnet case plus what a shared LAN exposes (token *and* pairing
+    // code). No local check can tell a VPN from an office LAN, so the wording
+    // asks the reader to match their own network; it never claims safety.
+    // Wording is kept to two short sentences per line: the wizard is a fixed
+    // 560 pt window, so every extra clause is another wrapped row at 480x420.
+    NetNoteTransport => (
+        "Plain ws:// with the token in the query string. No TLS in this build: the client and the agent both lack it, so wss:// cannot connect.",
+        "明文 ws://，令牌通过查询字符串发送。本构建没有 TLS：客户端与代理都没有，因此无法连接 wss://。",
+        "明文 ws://，權杖透過查詢字串傳送。本組建沒有 TLS：用戶端與代理程式都沒有，因此無法連線 wss://。"
+    ),
+    NetNotePrivate => (
+        "A VPN or tailnet tunnel protects this; on a shared LAN (office, hotel, cafe) anyone on that segment can read the token and the pairing code.",
+        "在加密的 VPN 或 tailnet 中由隧道保护；在共享局域网（办公室、酒店、咖啡馆）中，同网段的任何人都能读取令牌和配对码。",
+        "在加密的 VPN 或 tailnet 中由通道保護；在共用區域網路（辦公室、飯店、咖啡廳）中，同網段的任何人都能讀取權杖和配對碼。"
+    ),
+    NetNoteWss => (
+        "wss:// is not supported for monitoring: the client has no TLS feature, so it cannot open that socket. Pairing is the only TLS hop \u{2014} a wss:// address pairs over https:// \u{2014} then the monitor needs a plain ws:// address on a VPN or tailnet.",
+        "本构建不支持用 wss:// 监控：客户端没有 TLS 功能，无法建立该连接。配对是唯一支持 TLS 的环节——wss:// 地址通过 https:// 配对——随后的监控仍需 VPN 或 tailnet 上的明文 ws:// 地址。",
+        "本組建不支援以 wss:// 監控：用戶端沒有 TLS 功能，無法建立該連線。配對是唯一支援 TLS 的環節——wss:// 位址透過 https:// 配對——隨後的監控仍需 VPN 或 tailnet 上的明文 ws:// 位址。"
+    ),
     // ---- Classified pairing failures (English must equal core) -----------
     PairNoPendingCodeHeadline => (
         "No pairing code is waiting on that host",
