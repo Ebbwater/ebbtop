@@ -37,6 +37,11 @@ use crate::store::TokenSource;
 
 /// Identity of one connection Test: the exact values a green result covers.
 ///
+/// The wizard's Save path normalizes the address the way the source will store
+/// it. The Settings panes key on the address text already stored for the row,
+/// which is the same text their Test ran against, so both are self-consistent
+/// even though only the wizard normalizes here.
+///
 /// Name and address are normalized the way the source will store them, so the
 /// identity Save compares against is the identity that was probed. The token is
 /// the *effective* one (a `/pair`-issued token stands in for an empty field), so
@@ -72,9 +77,12 @@ impl std::fmt::Debug for TestedInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never the token: this type reaches `Onboard`'s `Debug`, which can
         // reach a log (same rule as the wizard struct itself).
+        // The address can carry a query string, and a pasted
+        // `ws://h/ws?token=...` must not reach a log through this either.
+        let url = self.url.split('?').next().unwrap_or("");
         f.debug_struct("TestedInput")
             .field("name", &self.name)
-            .field("url", &self.url)
+            .field("url", &url)
             .field("token", &(!self.token.is_empty()).then_some("***"))
             .finish()
     }

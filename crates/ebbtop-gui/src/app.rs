@@ -2946,14 +2946,24 @@ impl App {
                 // The URL this test was started for, not whatever the active
                 // source is now: a switch mid-test must not mark the wrong
                 // source green.
+                // Settle first and honour its verdict: `None` means the Test
+                // this result belongs to was abandoned, replaced or reset
+                // while it was in flight, so there is no row whose state it
+                // describes. Reporting it would print "connected: <old host>"
+                // for an address no source holds.
+                let settled = match r {
+                    Ok(_) => self.source_probes.settle(ProbeResult::Passed),
+                    Err(_) => self.source_probes.settle(ProbeResult::Failed),
+                };
+                if settled.is_none() {
+                    return;
+                }
                 match r {
                     Ok(host) => {
-                        self.source_probes.settle(ProbeResult::Passed);
                         self.source_failure = None;
                         self.source_msg = Some(l10n::fmt(self.loc(), Key::ConnectedTo, &[&host]));
                     }
                     Err(e) => {
-                        self.source_probes.settle(ProbeResult::Failed);
                         let d = client::Diagnosis::from_error(&client::redact(
                             e,
                             self.token.as_deref(),
@@ -7453,6 +7463,54 @@ mod tests {
 
     /// A green Test on any source opens the gate, recorded per source URL so a
     /// later failed Test on a different source cannot close it again.
+    /// A completion that arrives after the pane was reset describes a host the
+    /// pane no longer holds: nothing is recorded and nothing is shown.
+    #[test]
+    fn a_completion_after_a_reset_is_neither_recorded_nor_shown() {
+        let (_creds, dir) = isolated_state("stale-completion");
+        let mut app = App::with(two_source_cfg(), None, TokenSource::Missing, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Sources;
+        app.source_msg = Some("unchanged".into());
+
+        app.start_probe(0);
+        // Whatever starting the Test left in the banner; the point is that the
+        // late result does not replace it.
+        let before = app.source_msg.clone();
+        assert_ne!(
+            before,
+            Some(crate::l10n::fmt(
+                app.loc(),
+                Key::ConnectedTo,
+                &["stale-host"]
+            )),
+            "precondition: the banner must not already say the stale host"
+        );
+        let url0 = app.cfg.sources[0].url.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok("stale-host".into())).expect("queue the result");
+        app.test_rx = Some(rx);
+        app.testing = true;
+        app.source_probes.reset();
+
+        app.poll_source_test();
+
+        assert!(
+            !app.is_probe_green(&url0),
+            "a Test for a host the pane left must not mark it green"
+        );
+        assert_eq!(
+            app.source_msg, before,
+            "a stale success must not be announced as a connection"
+        );
+        assert!(
+            app.source_failure.is_none(),
+            "a stale failure card must not be raised either"
+        );
+        clear_isolated_state(&dir);
+    }
+
     #[test]
     fn a_green_test_opens_the_gate_and_survives_a_failed_test_elsewhere() {
         let (_creds, dir) = isolated_state("gate-test");
@@ -7614,13 +7672,15 @@ mod tests {
     #[test]
     fn a_keychain_refusal_in_settings_keeps_the_token_for_the_session() {
         let (creds, dir) = isolated_state("settings-refused");
-        store::save_token_for("source-b", &seed_token()).expect("seed a credential");
-        let mut app = App::with(
-            two_source_cfg(),
-            Some(seed_token()),
-            TokenSource::Keyring,
-            None,
-        );
+        let cfg = two_source_cfg();
+        // The Connection tab writes the ACTIVE source, so seed that one: a name
+        // the fixture does not carry would make the assertion unfalsifiable.
+        let target = cfg
+            .active_source()
+            .map(|s| s.name.clone())
+            .expect("fixture has an active source");
+        store::save_token_for(&target, &seed_token()).expect("seed a credential");
+        let mut app = App::with(cfg, Some(seed_token()), TokenSource::Keyring, None);
         app.onboard = None;
         app.settings_open = true;
         app.settings_tab = SettingsTab::Connection;
@@ -7640,7 +7700,7 @@ mod tests {
             "the refusal must say the token is session-only and why: {msg}"
         );
         assert_eq!(
-            store::load_token_for("source-b").0.as_deref(),
+            store::load_token_for(&target).0.as_deref(),
             Some(seed_token().as_str()),
             "the refused write must leave the stored credential alone"
         );
@@ -10964,6 +11024,24 @@ mod tests {
             "a blank Save dropped the stored credential"
         );
         assert_eq!(app.token_src, TokenSource::Keyring);
+
+        // The other half of the pass condition: a real launch reads the
+        // credential back. `App::with` above injects it, so without this the
+        // "survives an upgrade" claim rests on a constructor no launch uses.
+        store::save_config(&app.cfg).expect("persist the config");
+        let relaunched = App::new(egui::Context::default());
+        assert_eq!(
+            relaunched.token.as_deref(),
+            Some(seed_token().as_str()),
+            "a launch did not read the stored credential back"
+        );
+        assert_eq!(relaunched.token_src, TokenSource::Keyring);
+        assert_eq!(
+            relaunched.cfg.active_source().map(|s| s.name.as_str()),
+            Some(target.as_str()),
+            "the launch must activate the source the credential was stored for"
+        );
+
         let _ = creds;
         clear_isolated_state(&dir);
     }
