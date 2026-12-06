@@ -593,26 +593,26 @@ invisible to a reader, a blanket compliance claim would be false.
 
 ## Follow-up slices this audit asks for
 
-1. **Rows** (A-2): role, name, selection state, bounds and a focus model for
-   process and workload rows; delete
+1. **Rows** (A-2, issue #72): role, name, selection state, bounds and a focus
+   model for process and workload rows; delete
    `a11y_table_rows_and_splitter_have_no_role_or_name`.
-2. **Painted gauges** (A-1): expose meter values as nodes; flip
+2. **Painted gauges** (A-1, issue #71): expose meter values as nodes; flip
    `a11y_painted_metrics_are_not_in_the_tree`.
 3. **Dialog focus** (A-3): **done.** The kill confirm focuses `Send TERM` on
    open (84 → 0) and Settings focuses its active tab (10 → 0); both prove focus
    can still leave the dialog afterwards.
-4. **Palette** (A-4 resolved; A-6 open): the selection fill and selected-row
+4. **Palette** (A-4 resolved; A-6 open, in issue #74): the selection fill and selected-row
    text now pass AA. The two secondary grey pairs in the status bar and
    striped rows remain just under 4.5:1.
-5. **Zoom layout** (A-5): per-pane keyboard scrolling or reflow at scale, and
+5. **Zoom layout** (A-5, in issue #74): per-pane keyboard scrolling or reflow at scale, and
    arrow-key operation of the splitter (A-8), so the values clipped at 150–200 %
    are reachable without a pointer.
-6. **Focus visuals** (A-7) and **splitter keys** (A-8).
-7. **Live region** (A-9) on connection-state and kill-result changes; and scope
+6. **Focus visuals** (A-7) and **splitter keys** (A-8), in issue #74.
+7. **Live region** (A-9, in issue #74) on connection-state and kill-result changes; and scope
    the `/` shortcut to "no text field focused" or make it configurable (A-10).
-8. **Language property** (A-11): get the active BCP-47 tag onto the tree so a
+8. **Language property** (A-11, in issue #74): get the active BCP-47 tag onto the tree so a
    screen reader switches voice with the UI language. Needs an egui-side change
    or a post-pass over the AccessKit update.
-9. **Pointer target size** (A-12): raise the interactive minimum to 24 px (one
+9. **Pointer target size** (A-12, issue #73): raise the interactive minimum to 24 px (one
    constant: the widget height and `row_h`), or record 2.5.8 as a named gap and
    stop implying WCAG 2.2 AA for pointer use.
