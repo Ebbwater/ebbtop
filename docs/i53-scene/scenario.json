@@ -1,0 +1,174 @@
+{
+  "id": "i53-two-workloads",
+  "title": "Two named workloads, one identifiable CPU consumer, read-only pairing",
+  "issue": "https://github.com/Ebbwater/ebbtop/issues/53",
+  "note": "Synthetic host. Every host name, user, container id and image here is fictional and none of it refers to a real machine. Host facts are internally consistent: the process CPU shares sum to the machine total, the per-core list has one entry per core and means that total, the workload roll-up is the sum of its own rows, and `cpu_model` names the same core count as `cores`.",
+  "host": {
+    "name": "harbor-01",
+    "cpu_model": "Synthetic x86-64 Quad-Core Processor @ 2.60GHz",
+    "cores": 4,
+    "mem_total_bytes": 8589934592,
+    "mem_used_bytes": 5368709120,
+    "swap_total_bytes": 2147483648,
+    "swap_used_bytes": 209715200,
+    "disk_total_bytes": 549755813888,
+    "disk_available_bytes": 355408543744,
+    "uptime_s": 1284909,
+    "load_avg": [
+      3.18,
+      1.05,
+      0.62
+    ],
+    "agent_version": "0.4.1",
+    "note": "`cores` is 4 and `cpu_model` says Quad-Core. The two must agree: a 4-bar per-core chart drawn under an 8- or 16-core model string reads as fabricated data. Asserted by `assert_core_model_coherence`."
+  },
+  "history": {
+    "samples": 60,
+    "tick_ms": 1000,
+    "baseline_pct": 16.0,
+    "final_pct": 79.6,
+    "spike_tail": 10,
+    "per_core_jitter": [
+      3.1,
+      -2.4,
+      1.8,
+      -2.5
+    ],
+    "note": "55 s of quiet, then a 10 s ramp. `per_core_jitter` has one entry per core and sums to zero, so the per-core mean is exactly `final_pct`."
+  },
+  "pairing": {
+    "scope": "read_only",
+    "how": "6-digit pairing code exchanged at the agent's /pair endpoint",
+    "source": "harbor-01",
+    "url": "ws://192.0.2.10:45976/ws",
+    "consequence": "the session sends no get_process_metrics and no kill; the detail pane states the gap and the Kill action is disabled"
+  },
+  "click": {
+    "workload_key": "atlas-db.service",
+    "workload_label": "atlas-db",
+    "gesture": "one primary click on the atlas-db row in the Workloads pane"
+  },
+  "workloads": [
+    {
+      "key": "atlas-db.service",
+      "label": "atlas-db",
+      "container_id": "0b7c05d1e2f34a6b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d",
+      "image": "docker.io/library/postgres:16",
+      "cgroup_suffix": "libpod-payload-0b7c05d1e2f34a6b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d",
+      "role": "the busy workload; the CPU consumer lives here"
+    },
+    {
+      "key": "atlas-search.service",
+      "label": "atlas-search",
+      "container_id": "1c8d16e2f304597a9b0a1c2d3e4f5a6b7c8d9e0fa1b2c3d4e5f60718293a4b5c6",
+      "image": "registry.example.io/library/search-api:0.9.4",
+      "cgroup_suffix": "libpod-payload-1c8d16e2f304597a9b0a1c2d3e4f5a6b7c8d9e0fa1b2c3d4e5f60718293a4b5c6",
+      "role": "the quiet comparison; same shape, no spike"
+    }
+  ],
+  "processes": [
+    {
+      "pid": 1,
+      "name": "systemd",
+      "user": "root",
+      "state": "Sleeping",
+      "cpu_pct": 0.2,
+      "mem_bytes": 16777216,
+      "cgroup": "/init.scope",
+      "role": "host init"
+    },
+    {
+      "pid": 2727,
+      "name": "conmon",
+      "user": "svc-ops",
+      "state": "Sleeping",
+      "cpu_pct": 0.6,
+      "mem_bytes": 3145728,
+      "cgroup": "/user.slice/user-4242.slice/user@4242.service/app.slice/atlas-db.service/runtime",
+      "role": "podman monitor for atlas-db"
+    },
+    {
+      "pid": 2729,
+      "name": "postgres",
+      "user": "4242",
+      "state": "Sleeping",
+      "cpu_pct": 4.2,
+      "mem_bytes": 440401920,
+      "cgroup": "/user.slice/user-4242.slice/user@4242.service/app.slice/atlas-db.service/libpod-payload-0b7c05d1e2f34a6b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d",
+      "role": "atlas-db backend, idle"
+    },
+    {
+      "pid": 2730,
+      "name": "pg-vacuum",
+      "user": "svc-ops",
+      "state": "Runnable",
+      "cpu_pct": 71.4,
+      "mem_bytes": 1499463680,
+      "cgroup": "/user.slice/user-4242.slice/user@4242.service/app.slice/atlas-db.service/libpod-payload-0b7c05d1e2f34a6b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d",
+      "role": "THE CULPRIT: parallel autovacuum, 3 workers"
+    },
+    {
+      "pid": 2853,
+      "name": "conmon",
+      "user": "svc-ops",
+      "state": "Sleeping",
+      "cpu_pct": 0.3,
+      "mem_bytes": 2097152,
+      "cgroup": "/user.slice/user-4242.slice/user@4242.service/app.slice/atlas-search.service/runtime",
+      "role": "podman monitor for atlas-search"
+    },
+    {
+      "pid": 2855,
+      "name": "postgres",
+      "user": "4242",
+      "state": "Sleeping",
+      "cpu_pct": 0.8,
+      "mem_bytes": 188743680,
+      "cgroup": "/user.slice/user-4242.slice/user@4242.service/app.slice/atlas-search.service/libpod-payload-1c8d16e2f304597a9b0a1c2d3e4f5a6b7c8d9e0fa1b2c3d4e5f60718293a4b5c6",
+      "role": "atlas-search store, idle"
+    },
+    {
+      "pid": 2920,
+      "name": "search-api",
+      "user": "svc-ops",
+      "state": "Sleeping",
+      "cpu_pct": 2.1,
+      "mem_bytes": 639631360,
+      "cgroup": "/user.slice/user-4242.slice/user@4242.service/app.slice/atlas-search.service/libpod-payload-1c8d16e2f304597a9b0a1c2d3e4f5a6b7c8d9e0fa1b2c3d4e5f60718293a4b5c6",
+      "role": "atlas-search API, quiet"
+    }
+  ],
+  "expected": {
+    "culprit_pid": 2730,
+    "culprit_name": "pg-vacuum",
+    "culprit_workload_key": "atlas-db.service",
+    "culprit_cpu_pct": 71.4,
+    "filtered_rows": 3,
+    "total_rows": 7,
+    "hidden_process": "search-api",
+    "machine_cpu_pct": 79.6,
+    "workload_rows": [
+      {
+        "key": "atlas-db.service",
+        "label": "atlas-db",
+        "pids": 3,
+        "cpu_pct": 76.2,
+        "mem_bytes": 1943011328
+      },
+      {
+        "key": "atlas-search.service",
+        "label": "atlas-search",
+        "pids": 3,
+        "cpu_pct": 3.2,
+        "mem_bytes": 830472192
+      },
+      {
+        "key": "init.scope",
+        "label": "init.scope",
+        "pids": 1,
+        "cpu_pct": 0.2,
+        "mem_bytes": 16777216
+      }
+    ]
+  }
+}

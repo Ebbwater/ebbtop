@@ -1,0 +1,18 @@
+{
+  "clicked_workload": "workload: atlas-db",
+  "culprit": {
+    "cpu_pct": 71.4000015258789,
+    "name": "pg-vacuum",
+    "pid": 2730,
+    "workload_key": "atlas-db.service"
+  },
+  "filtered_count": "3 of 7",
+  "hidden_process": "search-api",
+  "images": [
+    "i53-1366x768-1-before-click.png",
+    "i53-1366x768-2-after-click.png",
+    "i53-1366x768-3-read-only.png"
+  ],
+  "read_only": true,
+  "scenario": "i53-two-workloads"
+}
