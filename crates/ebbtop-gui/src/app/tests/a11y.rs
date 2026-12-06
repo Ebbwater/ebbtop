@@ -320,6 +320,16 @@ fn key(k: egui::Key) -> egui::Event {
     }
 }
 
+fn shift_tab() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    }
+}
+
 fn text(s: &str) -> egui::Event {
     egui::Event::Text(s.to_string())
 }
@@ -721,20 +731,44 @@ fn a11y_keyboard_selects_a_row_and_reaches_kill() {
         "confirm dialog must name the process and pid"
     );
 
-    // Tab into the dialog, choose TERM, and confirm. Finding A-3: egui does
-    // not move focus into the window, and the dialog's widgets come last in
-    // the frame, so the confirm sits behind every visible table row — 85
-    // presses from Kill (the header's Pin button adds one named stop when a
-    // row is selected, and the six sortable headers — five in the workloads
-    // pane plus the process table's Workload column — add six more). The
-    // fixing slice focuses the dialog on open and this number drops to 1.
-    let (stop, _) = w
-        .focus_matching(&mut app, SCREEN, 200, |n| n.name() == Some("Send TERM"))
-        .expect("Send TERM must be reachable with Tab");
+    // Tab into the dialog, choose TERM, and confirm. Finding A-3 (fixed): egui
+    // does not move focus into a window on its own, so the confirm used to sit
+    // behind every visible table row in the tab order — 84 presses from Kill
+    // (the header's Pin button adds one named stop when a row is selected, and
+    // the six sortable headers — five in the workloads pane plus the process
+    // table's Workload column — add six more). The dialog now focuses its own
+    // default action on the frame it opens, so the confirm is the first stop.
+    let f = w.frame(&mut app, SCREEN, vec![]);
     assert_eq!(
-        stop, 84,
-        "the confirm dialog moved in the tab order: it used to be press 79"
+        f.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Send TERM".to_string()),
+        "the confirm must focus its default action when it opens (A-3)"
     );
+    // One Tab must move to the next control *inside* the dialog. Before the fix
+    // this press landed on the first table row behind it.
+    let f = w.tab(&mut app, SCREEN);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Send INT".to_string()),
+        "one Tab from the default action must reach the next dialog control"
+    );
+    // Focus must stay where the user put it: a dialog that re-took focus every
+    // frame would trap Tab on the first button and make INT/Cancel unreachable.
+    let _ = w.frame(&mut app, SCREEN, vec![shift_tab()]);
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Send TERM".to_string()),
+        "Shift+Tab must return to Send TERM and focus must not be re-grabbed"
+    );
+    let f = w.tab(&mut app, SCREEN);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Send INT".to_string()),
+        "focus must still move freely after the opening frame"
+    );
+    w.frame(&mut app, SCREEN, vec![shift_tab()]);
+    let _ = w.frame(&mut app, SCREEN, vec![]);
     w.frame(&mut app, SCREEN, vec![key(egui::Key::Space)]);
     assert!(
         app.kill_confirm.is_none(),
@@ -1230,6 +1264,66 @@ fn a11y_keyboard_zoom_works_and_persists() {
     );
 }
 
+/// A-3's class, for the Settings window: egui does not move focus into a window
+/// it opens, so Tab used to walk the status bar and every pane before reaching
+/// the window (measured: 10 presses to reach its first control). The window now
+/// focuses its active tab on the opening frame and never again, so a later Tab
+/// can still leave it.
+#[test]
+fn a11y_settings_takes_focus_when_it_opens() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    app.onboard = None;
+    app.settings_open = true;
+    app.settings_tab = SettingsTab::Display;
+
+    let f = w.settle(&mut app, SCREEN);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Display".to_string()),
+        "opening Settings must focus its active tab, not leave focus on the dashboard"
+    );
+
+    // The window's own controls must be where the tab order continues.
+    let f = w.tab(&mut app, SCREEN);
+    let next = f.focus().and_then(|n| n.name()).map(str::to_string);
+    assert!(
+        matches!(next.as_deref(), Some("Theme") | Some("Connection")),
+        "one Tab from the active tab must stay inside the window, got {next:?}"
+    );
+
+    // Focus must not be re-grabbed on later frames: Shift+Tab back to the
+    // active tab, then Tab away in the other direction, and focus must obey.
+    let _ = w.frame(&mut app, SCREEN, vec![shift_tab()]);
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Display".to_string()),
+        "Shift+Tab must return to the active tab"
+    );
+    let _ = w.frame(&mut app, SCREEN, vec![shift_tab()]);
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    let back = f;
+    assert_ne!(
+        back.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Display".to_string()),
+        "focus must be able to leave the tab row, so the window is not a focus trap"
+    );
+
+    // Closing and reopening takes focus again: the one-shot marker is cleared
+    // while the window is shut, not left set from the previous open.
+    app.settings_open = false;
+    let _ = w.settle(&mut app, SCREEN);
+    app.settings_open = true;
+    let f = w.settle(&mut app, SCREEN);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()).map(str::to_string),
+        Some("Display".to_string()),
+        "reopening Settings must focus the active tab again"
+    );
+}
+
 /// Invariant (passes): Settings is reachable from the keyboard with the
 /// platform's own chord — `Ctrl+,` on Windows/Linux, `⌘,` on macOS, one
 /// `Modifiers::COMMAND` shortcut for both. The chord is consumed at the top of
@@ -1592,5 +1686,112 @@ fn a11y_p_typed_into_the_filter_is_not_the_pin_shortcut() {
         app.pinned.map(|(pid, _)| pid),
         Some(selected),
         "P with no text field focused must pin the selected row"
+    );
+}
+
+/// Finding A-12 (pinned gap): WCAG 2.2 AA 2.5.8 Target Size (Minimum). Every
+/// pointer target in the desktop app is under the 24x24 CSS px floor, because
+/// the row height and the default widget height both derive from the monospace
+/// text height (15.1 px) rather than from an interactive minimum.
+///
+/// The audit's out-of-scope table used to dismiss 2.5.x because the app has "no
+/// touch targets". 2.5.8 is about pointer targets, not touch, so that exemption
+/// does not hold: measured here are the real click-sensing nodes and the table
+/// row pitch a user has to hit.
+///
+/// The fixing slice raises the interactive minimum (one constant, applied to
+/// the control height and to `row_h`) and inverts this test. Until then the
+/// numbers below are the record, and the listing makes no 2.5.8 claim.
+#[test]
+fn wcag_258_pointer_targets_are_under_the_minimum() {
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    let f = w.settle(&mut app, (960.0, 1000.0));
+
+    // 1. Every click-sensing control's height, by role. Text the app paints for
+    //    reading is excluded: only nodes that advertise a Click action are
+    //    pointer targets, and a label with no click action is not one.
+    let mut heights: std::collections::BTreeMap<String, Vec<f32>> = Default::default();
+    for n in f.nodes.iter() {
+        if !n.click {
+            continue;
+        }
+        let Some(r) = n.rect else { continue };
+        let h = r[3] - r[1];
+        let wpx = r[2] - r[0];
+        if h <= 0.5 || wpx <= 0.5 {
+            continue;
+        }
+        // A scrollbar is a continuous track, not a discrete target.
+        if matches!(n.role, egui::Role::ScrollBar) {
+            continue;
+        }
+        heights.entry(format!("{:?}", n.role)).or_default().push(h);
+    }
+    let mut report: Vec<String> = Vec::new();
+    for (role, mut hs) in heights {
+        hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        report.push(format!("{role} {}x h={:.1}", hs.len(), hs[hs.len() - 1]));
+    }
+    report.sort();
+    println!("2.5.8 click-target heights: {}", report.join(", "));
+
+    // The two widget heights the whole app is built from.
+    let button_max = f
+        .nodes
+        .iter()
+        .filter(|n| n.click && matches!(n.role, egui::Role::Button))
+        .filter_map(|n| n.rect.map(|r| r[3] - r[1]))
+        .fold(0.0f32, f32::max);
+    assert!(
+        (button_max - 20.0).abs() < 0.6,
+        "pinned: every button is 20 px high (measured {button_max:.1}); if the \
+         interactive minimum was raised, invert this finding instead of widening it"
+    );
+
+    // 2. The table row pitch, which is what a pointer has to hit to select a
+    //    row. Derived from `row_h = text_style_height(Monospace) + 4.0`.
+    let mut ys: Vec<f32> = f
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.role, egui::Role::Label))
+        .filter_map(|n| {
+            let r = n.rect?;
+            let name = n.name()?;
+            if name.len() <= 6 && name.chars().all(|c| c.is_ascii_digit()) {
+                Some(r[1])
+            } else {
+                None
+            }
+        })
+        .collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pitches: Vec<f32> = ys
+        .windows(2)
+        .map(|p| p[1] - p[0])
+        .filter(|d| *d > 0.0 && *d < 60.0)
+        .collect();
+    assert!(
+        !pitches.is_empty(),
+        "expected process-table rows in the fixture"
+    );
+    let median = {
+        let mut p = pitches.clone();
+        p.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        p[p.len() / 2]
+    };
+    println!("2.5.8 process-table row pitch: {median:.1} px");
+    assert!(
+        (median - 22.1).abs() < 0.6,
+        "pinned: the process row pitch is 22.1 px (measured {median:.1}); a change \
+         to `row_h` moves A-12's numbers, so update the finding rather than \
+         widening this assertion"
+    );
+
+    // Both are under the floor, which is the finding itself.
+    assert!(
+        button_max < 24.0 && median < 24.0,
+        "2.5.8 now passes: buttons {button_max:.1} px, row pitch {median:.1} px. \
+         Invert this test and delete A-12 from the audit."
     );
 }

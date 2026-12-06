@@ -432,6 +432,16 @@ pub struct App {
     onboard: Option<Onboard>,
     kill_confirm: Option<KillConfirm>,
     kill_tx: Option<mpsc::UnboundedSender<KillJob>>,
+    /// The pid the kill confirm's focus was already moved to. egui windows are
+    /// not modal and never take focus on open, so the confirm requests focus on
+    /// its own first control once (A-3, WCAG 2.4.3). Keyed by pid rather than a
+    /// bool so a second confirm for another process focuses again, and so a
+    /// dialog opened by a test or a replay path takes focus too.
+    kill_focused_for: Option<u32>,
+    /// True while the Settings window was open on the previous frame. The
+    /// window requests focus on its first control on the frame it opens and
+    /// not again, so Tab is not yanked back after the user has moved on.
+    settings_was_open: bool,
     /// Local note shown in the status bar when no client reply exists
     /// (e.g. no runtime): "kill sent ..." or why the kill was not queued.
     kill_note: Option<String>,
@@ -677,6 +687,8 @@ impl App {
                 None
             },
             kill_confirm: None,
+            kill_focused_for: None,
+            settings_was_open: false,
             kill_tx: None,
             kill_note: None,
             pending_source: None,
@@ -1035,6 +1047,11 @@ impl App {
 
         if self.settings_open {
             self.settings(ui.ctx());
+        } else {
+            // Cleared while closed so the next open is an "entering" frame and
+            // takes focus again (the window may be closed by its own button,
+            // which never reaches settings()).
+            self.settings_was_open = false;
         }
         #[cfg(not(feature = "store"))]
         if self.update_open {
@@ -1088,7 +1105,19 @@ impl App {
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(l10n::text(loc, Key::BtnSendTerm)).clicked() {
+                    let term = ui.button(l10n::text(loc, Key::BtnSendTerm));
+                    // A-3 / WCAG 2.4.3: egui windows are not modal and focus is
+                    // not moved into them, so this confirm used to sit behind
+                    // every visible table row in the tab order. Focus its
+                    // default action once, on the frame the dialog appears, so
+                    // the confirm is one keypress from opening instead of 84.
+                    // Later frames leave focus alone: the user must be able to
+                    // Tab on to Send INT or Cancel without being pulled back.
+                    if self.kill_focused_for != Some(kc.pid) {
+                        term.request_focus();
+                        self.kill_focused_for = Some(kc.pid);
+                    }
+                    if term.clicked() {
                         sig = Some(KillSignal::Term);
                     }
                     if ui.button(l10n::text(loc, Key::BtnSendInt)).clicked() {
@@ -1103,6 +1132,12 @@ impl App {
             self.queue_kill(&kc, s);
         } else if !open || cancel {
             self.kill_confirm = None;
+        }
+        // Clearing the marker when the dialog closes lets the same pid be
+        // confirmed again later (the row can be killed once, but a refused or
+        // cancelled confirm must still focus on a later reopen).
+        if self.kill_confirm.is_none() {
+            self.kill_focused_for = None;
         }
     }
 
@@ -3871,6 +3906,11 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                // A-3's class, for the Settings window: egui does not move
+                // focus into a window it opens, so Tab used to walk the status
+                // bar and every pane before reaching the window (10 presses).
+                // Focus the first control once, on the opening frame only.
+                let entering = !self.settings_was_open;
                 let screen_w = ui.ctx().content_rect().width();
                 let tabs: Vec<(SettingsTab, &str)> = vec![
                     (SettingsTab::Sources, l10n::text(loc, Key::TabSources)),
@@ -3884,7 +3924,14 @@ impl App {
                 let mut picked: Option<SettingsTab> = None;
                 let mut row = |ui: &mut Ui| {
                     for (tab, label) in &tabs {
-                        if ui.selectable_label(current == *tab, *label).clicked() {
+                        let r = ui.selectable_label(current == *tab, *label);
+                        // Focus the active tab on the frame the window opens, so
+                        // the window's own controls are the first stop instead of
+                        // the status bar behind it (A-3's class, WCAG 2.4.3).
+                        if entering && current == *tab {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
                             picked = Some(*tab);
                         }
                     }
@@ -3937,6 +3984,7 @@ impl App {
             }
         }
         self.settings_open = open;
+        self.settings_was_open = open;
     }
 
     /// Reload the theme list from `dir` (the `themes` folder beside
