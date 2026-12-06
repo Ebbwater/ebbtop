@@ -693,6 +693,39 @@ class PublishTests(unittest.TestCase):
         with self.assertRaises(PublishError):
             publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
 
+    def test_DIAG_unreadable_after_commit(self):
+        import sys as _sys
+        _dbg = lambda *a: print(*a, file=open("DIAG.txt","a",encoding="utf-8"), flush=True)
+        """Temporary diagnostic: dump what the wrapper actually sees on Windows."""
+        import io as _io
+        fake = self.fake_cli({
+            "FAKE_PRE_STATUS": "Submission Status = Published",
+            "FAKE_PUBLISH_STATUS": "",
+            "FAKE_POST_STATUS": "Error!",
+        })
+        seen = []
+        real = store_publish._run_cli
+        def spy(cmd, label, timeout=None, *, creds=None):
+            out = real(cmd, label, timeout, creds=creds)
+            seen.append((label, list(cmd), out))
+            return out
+        try:
+            with mock.patch.object(store_publish, "_run_cli", side_effect=spy):
+                report = store_publish.publish(
+                    self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
+            _dbg("PUBLISH RETURNED (should have raised):", report.status.outcome)
+        except PublishError as e:
+            _dbg("PUBLISH RAISED (expected):", e)
+        _dbg("--- calls the wrapper made ---")
+        for label, cmd, out in seen:
+            _dbg(f"  {label}: argv={cmd!r}")
+            _dbg(f"    output={out!r}")
+            _dbg(f"    parsed={store_publish.parse_status(out).outcome}")
+        _dbg("--- cli log on disk ---")
+        _dbg(repr(self.cli_log()))
+        _dbg("--- launcher path ---")
+        _dbg(repr(fake), "exists:", Path(fake).exists())
+
     def test_not_submitted_after_commit_fails_closed(self):
         fake = self.fake_cli({
             "FAKE_PRE_STATUS": "Submission Status = Published",
