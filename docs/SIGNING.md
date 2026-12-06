@@ -306,9 +306,36 @@ listing or metadata changes are made.
 
 **Off by default. Publishing happens only after the owner opts in twice:** the
 `store-publish` environment must carry the credential secrets **and** the
-repository variable `STORE_PUBLISH_ENABLED` must be `true`. Until both are done
-nothing is published, which is the state today: the repository has no Store
-credential, so the credential preflight ends the publish path with a notice.
+repository variable `STORE_PUBLISH_ENABLED` must be `true`.
+
+Both are now provisioned: `STORE_PUBLISH_ENABLED=true` (set 2026-12-04) and the
+`store-publish` environment holds `AZURE_AD_TENANT_ID`,
+`AZURE_AD_APPLICATION_CLIENT_ID`, `AZURE_AD_APPLICATION_SECRET` and `SELLER_ID`
+(written 2026-12-04 04:59-05:00 UTC; no certificate pair). The credential
+preflight therefore passes and the publish path runs for real. Check the current
+state before repeating any claim in this paragraph:
+
+```bash
+gh variable list -R Ebbwater/ebbtop
+gh api repos/Ebbwater/ebbtop/environments/store-publish/secrets \
+  --jq '.secrets[] | .name + " updated=" + .updated_at'
+```
+
+**First live attempt (v0.4.2, 2026-12-06) failed at authentication.** The
+package verified correctly (`88 parts, version 0.4.2.0, languages
+en-US,zh-CN,zh-TW`), then `Store CLI reconfigure exited 1`. The v0.4.1 run on
+2026-12-04 reported success but was a **dry run** (`DRY_RUN submission ... no
+Store CLI calls`), so the credential path had never actually executed before;
+do not read that green run as evidence that authentication works.
+
+Until the wrapper kept the CLI's own output, an exit code was the whole record
+and a rejected secret was indistinguishable from a mistyped flag. `_run_cli` now
+attaches the CLI's last output line, redacted through `_redact`, so a re-run
+names the actual fault. `deploy/windows/msix/test_store_publish.py` pins both
+halves (the reason survives; no credential value does) and now runs in
+`store-publish.yml` before any Partner Center call — and only there, because the
+`ci.yml` self-hosted runner image carries no Python.
+
 
 **The Store cannot fail or delay a release.** Publishing lives in its own
 workflow, not in `windows-build.yml`. `deploy/release/assemble.sh` refuses a
