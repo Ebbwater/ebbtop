@@ -17,10 +17,10 @@ These are public distribution identities, not secrets.
 
 Status: the Store serves `EbbTop-0.4.1` for this product (read from the
 catalog on 2026-12-06: `Ebbwater.EbbTop_0.4.1.0_x64__46f4w9xy8kqdr`). The copy
-below is the pack for the **0.4.2** submission, so it is not what the Store
+below is the pack for the **0.4.3** submission, so it is not what the Store
 serves today: read the live listing before reusing a block, because what
 Partner Center holds is what the Store serves. What's new describes the move
-from the Store's 0.4.1 to 0.4.2. Re-derive the served version before quoting
+from the Store's 0.4.1 to 0.4.3. Re-derive the served version before quoting
 it:
 
 ```sh
@@ -142,12 +142,13 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 **0.4.2** 提交（Store 目前提供 0.4.1，取自目录）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 339 个字符。往期版本的说明保留在下方“往期版本”中。
+适用于 **0.4.3** 提交（Store 目前提供 0.4.1，取自目录）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 434 个字符，合并了 0.4.2 与 0.4.3（Store 从 0.4.1 直接到 0.4.3）。往期版本的说明保留在下方“往期版本”中。
 
 ```
-自 0.4.1 以来的新功能：可依赖的连接设置，以及更清楚的工作负载数字。
+自 0.4.1 以来的新功能：对话框自动获得键盘焦点、可依赖的连接设置，以及更清楚的工作负载数字。
 
-- 保存只接受经过测试的值。测试通过后修改名称、地址或令牌，保存会保持锁定，直到你测试新的值。在你离开之后才完成的测试会被丢弃，不会提示一个你已经不再查看的主机。
+- 对话框打开时会获得键盘焦点。终止确认框会聚焦第一个按钮（此前它在进程表之后，需要按 84 次 Tab 才能到达）；设置会聚焦当前选项卡，因此按 Tab 会进入设置本身，而不是在背后的面板间移动。
+- 保存只接受经过测试的值。测试通过后修改名称、地址或令牌，保存会保持锁定，直到你测试新的值。在你离开之后才完成的测试会被丢弃。
 - 已保存的令牌在升级后仍然保留。启动时会读回令牌，在“连接”选项卡上直接保存不会再危及它。
 - 每个需要输入凭据的地方都会在旁边说明传输方式。本构建的监控使用未加密的明文 ws://，因此应用会说明代理应放在 VPN 或 tailnet 上，并提示共享网络会暴露什么。
 - 工作负载的合计说明了它合计的内容。汇总已标注为进程内存之和，不会被误认为容器自身的内存。
@@ -213,12 +214,13 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 **0.4.2** 提交（Store 目前提供 0.4.1，取自目錄）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 350 個字元。往期版本的說明保留在下方「往期版本」中。
+適用於 **0.4.3** 提交（Store 目前提供 0.4.1，取自目錄）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 452 個字元，合併了 0.4.2 與 0.4.3（Store 從 0.4.1 直接到 0.4.3）。往期版本的說明保留在下方「往期版本」中。
 
 ```
-自 0.4.1 以來的新功能：可依賴的連線設定，以及更清楚的工作負載數字。
+自 0.4.1 以來的新功能：對話方塊自動取得鍵盤焦點、可依賴的連線設定，以及更清楚的工作負載數字。
 
-- 儲存只接受經過測試的值。測試通過後修改名稱、位址或權杖，儲存會保持鎖定，直到你測試新的值。在你離開之後才完成的測試會被捨棄，不會提示一個你已經不再檢視的主機。
+- 對話方塊開啟時會取得鍵盤焦點。終止確認方塊會聚焦第一個按鈕（先前它在處理程序表之後，需要按 84 次 Tab 才能到達）；設定會聚焦目前的索引標籤，因此按 Tab 會進入設定本身，而不是在背後的窗格間移動。
+- 儲存只接受經過測試的值。測試通過後修改名稱、位址或權杖，儲存會保持鎖定，直到你測試新的值。在你離開之後才完成的測試會被捨棄。
 - 已儲存的權杖在升級後仍然保留。啟動時會讀回權杖，在「連線」索引標籤上直接儲存不會再危及它。
 - 每個需要輸入認證的地方都會在旁邊說明傳輸方式。本組建的監控使用未加密的明文 ws://，因此應用程式會說明代理程式應放在 VPN 或 tailnet 上，並提示共用網路會暴露什麼。
 - 工作負載的合計說明了它合計的內容。彙總已標註為處理程序記憶體之和，不會被誤認為容器本身的記憶體。
@@ -238,10 +240,12 @@ EbbTop 由汐度（Ebbwater）開發。
 - Store 版本透過 Microsoft Store 更新。
 ```
 
-### What's new for 0.4.2: where it comes from
+### What's new for 0.4.3: where it comes from
 
-Every bullet is a GUI change in `v0.4.1..v0.4.2`, checked against the tree
-rather than the release notes alone:
+Every bullet is a GUI change in `v0.4.1..v0.4.3`, checked against the tree
+rather than the release notes alone. The 0.4.3-only bullet is the dialog
+focus from #70; the rest are the 0.4.2 changes a reader never saw, because
+0.4.2 was never submitted to the Store.
 
 | Bullet | Issue | Evidence |
 |---|---|---|
@@ -250,6 +254,7 @@ rather than the release notes alone:
 | Transport named beside every credential | #60 | `l10n.rs` `NetNoteTransport` / `NetNotePrivate` / `NetNoteWss`; the wizard and Settings draw the matching line |
 | Workloads total labelled as a process-memory sum | #58 | `l10n.rs` `ColWorkloadRss` + `ColWorkloadRssPct`, and the `Process RSS sum` description |
 | Clicking a workload name filters | #53 | `app.rs` `workload_filter` set on the row-name click, `app/tests/i53.rs` |
+| Dialogs take the keyboard on open | #70 | `app.rs` `kill_focused_for` / `settings_was_open`; `a11y_keyboard_selects_a_row_and_reaches_kill`, `a11y_settings_takes_focus_when_it_opens` |
 
 Left out by the standing rule, because a Store user gets only the app:
 the packaged unit dropping `ProtectHostname` (#67), `--io-sample` (#57), and
@@ -262,12 +267,11 @@ known limitation, so it belongs in that paragraph, not in What's new.
 
 ## What's new in this version
 
-Applies to the **0.4.2** submission (the Store currently serves 0.4.1, read
+Applies to the **0.4.3** submission (the Store currently serves 0.4.1, read
 from the catalog). Partner Center's What's new field takes 1500 characters;
-the block below is 945. A release between 0.4.1 and 0.4.2 tags that carried
-no app change is not listed: agent, installer and release tooling stay out
-by the rule below. Each earlier release's block is kept under "Previous
-releases".
+the block below is 1217. It merges 0.4.2 and 0.4.3, because the Store jumps
+0.4.1 straight to 0.4.3 and a reader needs both. Agent, installer and
+release-tooling changes stay out by the rule below.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -277,8 +281,9 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.4.1: connection settings you can rely on, and clearer workload numbers.
+New since 0.4.1: dialogs take the keyboard, connections you can rely on, and clearer workload numbers.
 
+- Dialogs take the keyboard when they open. The kill confirmation focuses its first button, which was 84 Tab presses away behind the process table; Settings focuses its active tab, so Tab reaches its controls instead of walking the dashboard behind it.
 - Save accepts only what Test tested. Change a name, address or token after a green Test and Save stays locked until you test the new values. A Test that finishes after you have moved on is discarded, not announced for a host you are no longer looking at.
 - Your saved token survives an upgrade. It is read back on launch, and a blank Save on the Connection tab no longer puts it at risk.
 - Every place that takes a credential now names the transport beside it. Monitoring is plain unencrypted ws:// in this build, so the app says the agent belongs on a VPN or tailnet and warns what a shared network exposes.
@@ -317,6 +322,17 @@ and the keyword set 7 entries, 10 words and a 15-character longest entry
 
 ## Previous releases (kept for the record)
 
+### 0.4.2
+
+```
+New since 0.4.1: connection settings you can rely on, and clearer workload numbers.
+
+- Save accepts only what Test tested. Change a name, address or token after a green Test and Save stays locked until you test the new values. A Test that finishes after you have moved on is discarded, not announced for a host you are no longer looking at.
+- Your saved token survives an upgrade. It is read back on launch, and a blank Save on the Connection tab no longer puts it at risk.
+- Every place that takes a credential now names the transport beside it. Monitoring is plain unencrypted ws:// in this build, so the app says the agent belongs on a VPN or tailnet and warns what a shared network exposes.
+- The Workloads total says what it sums. The roll-up is labelled as a sum of process memory, so it is not mistaken for a container's own memory.
+- Clicking a workload name opens the process table filtered to that workload, instead of hiding the rows.
+```
 ### 0.4.1
 
 ```
