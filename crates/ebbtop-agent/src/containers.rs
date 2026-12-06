@@ -6,16 +6,18 @@
 //! one fact the agent does not otherwise have: which container the id belongs
 //! to.
 //!
-//! # Two sources, because the shipped unit breaks the first one
+//! # Two sources, because a hardened unit breaks the first one
 //!
 //! The preferred source is `podman ps -a --format json`: a supported list call
 //! that reports exactly a name, an image and a creation time, and opens no
 //! engine socket.
 //!
-//! It does not work on the host the agent is installed on. The packaged unit
-//! hardens the agent, and one directive breaks rootless podman. Measured on the
-//! reference host (rootless podman 5.7, systemd *user* manager in a nested
-//! namespace):
+//! It fails on any host whose unit carries `ProtectHostname=yes`. The packaged
+//! unit no longer sets that directive (dropped 2026-12-05: it also closed
+//! per-process I/O, see `deploy/ebbtop-agent.service`), but a host installed
+//! before that change still carries it, and an operator may set it back.
+//! Measured on the reference host (rootless podman 5.7, systemd *user* manager
+//! in a nested namespace):
 //!
 //! ```text
 //! systemd-run --user --wait --pipe -p NoNewPrivileges=yes \
@@ -30,10 +32,9 @@
 //! blocks the re-exec. `RestrictNamespaces=uts` alone reproduces it, and on a
 //! host whose user manager refuses UTS setup (journalled as "UTS namespace
 //! setup is prohibited") the restriction is set without the namespace being
-//! owned. The installed unit carries `ProtectHostname=yes`, so an agent that
-//! only shelled out would report no labels on the very host it runs on. A
-//! scratch agent under a unit with the real directive set resolves zero of four
-//! containers; that is the measurement that forced the second source.
+//! owned. An agent that only shelled out would report no labels on such a host.
+//! A scratch agent under a unit with the real directive set resolves zero of
+//! four containers; that is the measurement that forced the second source.
 //!
 //! The fallback is podman's own storage database,
 //! `$XDG_DATA_HOME/containers/storage/db.sql`, opened **read-only**

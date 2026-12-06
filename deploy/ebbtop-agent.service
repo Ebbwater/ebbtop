@@ -20,7 +20,18 @@ NoNewPrivileges=yes
 MemoryDenyWriteExecute=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
-ProtectHostname=yes
+# ProtectHostname=yes is deliberately NOT set here, and it does NOT cost the
+# agent nothing. It puts a user service in a private user namespace with a
+# 1-uid map, and the kernel's per-PID /proc/<pid>/io check is namespace-wide
+# rather than uid-wide. Measured on k-server, 2026-12-05, opening
+# /proc/<pid>/io for every pid: 309 of 586 readable from a plain shell, 1 of
+# 587 under this directive set WITH ProtectHostname (the agent's own), 310 of
+# 587 without it. It also blocks rootless podman: `podman ps -a --format json`
+# answers exit 126 "cannot re-exec process to join the existing user namespace"
+# with the directive and exit 0 with 20 KB of JSON without it, which is why the
+# container-label path had to fall back to podman's storage database.
+# Any per-process I/O feature and the preferred container-label source both
+# depend on this directive staying out of the packaged unit.
 # CapabilityBoundingSet= and ProtectClock=yes are deliberately NOT set here.
 # A systemd user manager inside a nested namespace has CapEff=0000000800000000
 # (cap_wake_alarm only) and cannot alter the capability bounding set. Both
