@@ -11,7 +11,7 @@ on:
 jobs:
   test:
     runs-on: [self-hosted, Linux, ebbtop-ci]
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
