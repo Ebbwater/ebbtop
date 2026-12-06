@@ -423,7 +423,7 @@ reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
 | Keyboard selects a process row and reaches the Kill action | `a11y_keyboard_selects_a_row_and_reaches_kill` |
 | The pairing wizard runs start to finish from the keyboard, and the Save gate still holds | `a11y_keyboard_operates_the_pairing_wizard` |
 | No keyboard trap: Tab wraps and returns to the status bar | `a11y_tab_order_starts_in_the_status_bar_and_wraps` |
-| Text contrast on page/panel/bar, badges, warnings/errors, buttons (normal, hover, focused) | `wcag_aa_text_contrast_holds_for_every_passing_pair` (19 pairs, 4.64:1 … 14.74:1) |
+| Text contrast on page/panel/bar, badges, warnings/errors, buttons (normal, hover, focused) | `wcag_aa_text_contrast_holds_for_every_shipped_theme`: 19 pairs per shipped theme, each pinned to its recorded ratio and asserted against its own AA minimum. The per-theme tables above also carry the selection-fill and disabled rows measured by the other two `wcag_` tests, which is why they run to 21 rows |
 | Load bars and CPU cells: 3:1 for the graphic, 4.5:1 for the text over the wash | `wcag_non_text_contrast_for_load_bars` |
 | Graph value polylines: 3:1 against the page and a panel, per theme, in each theme's own direction | `wcag_non_text_contrast_for_graph_lines` |
 | Zoom works from the keyboard (Ctrl/Cmd + `=`/`+`/`-`/`0`) and persists | `a11y_keyboard_zoom_works_and_persists` |
