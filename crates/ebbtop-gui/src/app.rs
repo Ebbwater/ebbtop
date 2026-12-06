@@ -10934,13 +10934,14 @@ mod tests {
     #[test]
     fn an_existing_stored_credential_survives_an_upgrade_and_a_blank_save() {
         let (creds, dir) = isolated_state("upgrade-cred");
-        store::save_token_for("source-b", &seed_token()).expect("seed a stored credential");
-        let mut app = App::with(
-            two_source_cfg(),
-            Some(seed_token()),
-            TokenSource::Keyring,
-            None,
-        );
+        let cfg = two_source_cfg();
+        // The source a blank Save writes is the one being edited below, so the
+        // credential has to be seeded for THAT source. Seeding a name the
+        // fixture does not carry makes the post-save assertion vacuous: nothing
+        // would touch it, so it could never fail.
+        let target = cfg.sources[1].name.clone();
+        store::save_token_for(&target, &seed_token()).expect("seed a stored credential");
+        let mut app = App::with(cfg, Some(seed_token()), TokenSource::Keyring, None);
         app.onboard = None;
         assert!(
             !app.source_probes.has_pass(),
@@ -10951,9 +10952,14 @@ mod tests {
         // A blank Save (address untouched, no token typed) must leave the
         // credential exactly where it was.
         app.url_edit = app.cfg.sources[1].url.clone();
+        assert_eq!(
+            store::load_token_for(&target).0.as_deref(),
+            Some(seed_token().as_str()),
+            "the seeded credential is missing before the blank Save"
+        );
         app.save_settings(&egui::Context::default());
         assert_eq!(
-            store::load_token_for("source-b").0.as_deref(),
+            store::load_token_for(&target).0.as_deref(),
             Some(seed_token().as_str()),
             "a blank Save dropped the stored credential"
         );
