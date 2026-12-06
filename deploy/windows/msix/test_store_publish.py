@@ -694,10 +694,7 @@ class PublishTests(unittest.TestCase):
             publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
 
     def test_DIAG_unreadable_after_commit(self):
-        import sys as _sys
-        _dbg = lambda *a: print(*a, file=open("DIAG.txt","a",encoding="utf-8"), flush=True)
-        """Temporary diagnostic: dump what the wrapper actually sees on Windows."""
-        import io as _io
+        """Temporary: make the Windows values appear in the failure text."""
         fake = self.fake_cli({
             "FAKE_PRE_STATUS": "Submission Status = Published",
             "FAKE_PUBLISH_STATUS": "",
@@ -707,24 +704,19 @@ class PublishTests(unittest.TestCase):
         real = store_publish._run_cli
         def spy(cmd, label, timeout=None, *, creds=None):
             out = real(cmd, label, timeout, creds=creds)
-            seen.append((label, list(cmd), out))
+            seen.append((label, list(cmd), out, store_publish.parse_status(out).outcome))
             return out
+        raised = False
         try:
             with mock.patch.object(store_publish, "_run_cli", side_effect=spy):
-                report = store_publish.publish(
+                store_publish.publish(
                     self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
-            _dbg("PUBLISH RETURNED (should have raised):", report.status.outcome)
-        except PublishError as e:
-            _dbg("PUBLISH RAISED (expected):", e)
-        _dbg("--- calls the wrapper made ---")
-        for label, cmd, out in seen:
-            _dbg(f"  {label}: argv={cmd!r}")
-            _dbg(f"    output={out!r}")
-            _dbg(f"    parsed={store_publish.parse_status(out).outcome}")
-        _dbg("--- cli log on disk ---")
-        _dbg(repr(self.cli_log()))
-        _dbg("--- launcher path ---")
-        _dbg(repr(fake), "exists:", Path(fake).exists())
+        except PublishError:
+            raised = True
+        self.assertTrue(
+            raised,
+            "DIAG raised=%r log=%r calls=%r" % (raised, self.cli_log(), seen),
+        )
 
     def test_not_submitted_after_commit_fails_closed(self):
         fake = self.fake_cli({
