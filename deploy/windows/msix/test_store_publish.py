@@ -486,7 +486,8 @@ class PublishTests(unittest.TestCase):
             return str(script)
         shim = self.dir / "fake-cli-shim.py"
         shim.write_text(
-            "import runpy, sys\n"
+            "import runpy, sys, pathlib\n"
+            f"pathlib.Path({str(self.dir / 'SHIM_ARGV.txt')!r}).open('a',encoding='utf-8').write(repr(sys.argv[1:]) + chr(10))\n"
             f"sys.argv[0] = {str(script)!r}\n"
             f"runpy.run_path({str(script)!r}, run_name='__main__')\n",
             encoding="utf-8",
@@ -713,9 +714,16 @@ class PublishTests(unittest.TestCase):
                     self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
         except PublishError:
             raised = True
+        shim_argv = self.dir / "SHIM_ARGV.txt"
         self.assertTrue(
             raised,
-            "DIAG raised=%r log=%r calls=%r" % (raised, self.cli_log(), seen),
+            "DIAG raised=%r shim_argv=%r log=%r calls=%r"
+            % (
+                raised,
+                shim_argv.read_text(encoding="utf-8") if shim_argv.exists() else "MISSING",
+                self.cli_log(),
+                seen,
+            ),
         )
 
     def test_not_submitted_after_commit_fails_closed(self):
