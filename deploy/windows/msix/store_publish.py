@@ -360,10 +360,31 @@ def _run_cli(
     return combined
 
 
+def _cli_argv(cli: str) -> list[str]:
+    """The argv prefix that actually starts the Store CLI.
+
+    `msstore` is a Python entry point on Linux and macOS but a *batch* shim on
+    Windows (`%APPDATA%\\npm\\msstore.cmd`). A batch file can be started neither
+    directly (CreateProcess answers `[WinError 193] %1 is not a valid Win32
+    application`) nor through this interpreter (which would try to parse batch
+    text as Python and raise SyntaxError on its first line). The supported way
+    to run it from a subprocess is the command processor:
+
+        cmd.exe /c "<path>\\msstore.cmd" <args...>
+
+    `subprocess` quotes each list element, so a path containing spaces survives.
+    Anything else — a `.exe`, or a bare name the PATH resolves — is left alone.
+    """
+    lowered = cli.lower()
+    if os.name == "nt" and lowered.endswith((".cmd", ".bat")):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", cli]
+    return [cli]
+
+
 def _reconfigure_command(cli: str, creds: CredentialSet) -> list[str]:
     """Certificate auth wins when both a certificate pair and a secret exist."""
     cmd = [
-        cli,
+        *_cli_argv(cli),
         "reconfigure",
         "--tenantId",
         creds.tenant_id,
@@ -516,7 +537,9 @@ def publish(
 
     before = parse_status(
         _run_cli(
-            [cli, "submission", "status", product_id], "submission status", creds=creds
+            [*_cli_argv(cli), "submission", "status", product_id],
+            "submission status",
+            creds=creds,
         )
     )
     if before.status.lower() != "published":
@@ -530,13 +553,15 @@ def publish(
     # only until the commit leaves CommitStarted; it exits nonzero when the
     # commit fails. It never waits for certification.
     commit_output = _run_cli(
-        [cli, "publish", str(msix), "-id", product_id], "publish", creds=creds
+        [*_cli_argv(cli), "publish", str(msix), "-id", product_id], "publish", creds=creds
     )
     commit = parse_status(commit_output)
 
     # The follow-up read is a second opinion, not a wait: one call, no polling.
     follow_output = _run_cli(
-        [cli, "submission", "status", product_id], "submission status", creds=creds
+        [*_cli_argv(cli), "submission", "status", product_id],
+        "submission status",
+        creds=creds,
     )
     follow = parse_status(follow_output)
 

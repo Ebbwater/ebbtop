@@ -473,15 +473,17 @@ class PublishTests(unittest.TestCase):
         return self.launcher(script)
 
     def launcher(self, script):
-        """Run the fake through this interpreter, on every OS.
+        """The CLI path a test hands to the wrapper, shaped like the real one.
 
-        The fakes are `.py` files written with a shebang and made executable,
-        which works on Linux and macOS and fails on Windows: CreateProcess
-        cannot start a `.py` file, so every test that reaches the CLI would die
-        with "not a valid Win32 application" in the one job that publishes.
-        stdlib only, no shell, so the wrapper's own subprocess.run behaviour is
-        what these tests exercise.
+        The fakes are `.py` files made executable, which Linux and macOS start
+        from a shebang. On Windows that fails twice over: CreateProcess cannot
+        start a `.py`, and it cannot start the `.cmd` shim either ('not a valid
+        Win32 application'). So the Windows fake is a `.cmd`, exactly like the
+        real `msstore.cmd`, and the wrapper`_cli_argv` decides how to start it.
+        The tests therefore exercise the same code path on both platforms.
         """
+        if os.name != "nt":
+            return str(script)
         shim = self.dir / "fake-cli-shim.py"
         shim.write_text(
             "import runpy, sys\n"
@@ -489,16 +491,11 @@ class PublishTests(unittest.TestCase):
             f"runpy.run_path({str(script)!r}, run_name='__main__')\n",
             encoding="utf-8",
         )
-        if os.name == "nt":
-            cmd = self.dir / "fake-cli.cmd"
-            cmd.write_text(f'@"{sys.executable}" "{shim}" %*\r\n', encoding="utf-8")
-            return str(cmd)
-        shell = self.dir / "fake-cli.sh"
-        shell.write_text(
-            f'#!/bin/sh\nexec "{sys.executable}" "{shim}" "$@"\n', encoding="utf-8"
+        cmd = self.dir / "fake-msstore.cmd"
+        cmd.write_text(
+            f'@"{sys.executable}" "{shim}" %*\r\n', encoding="utf-8"
         )
-        shell.chmod(0o755)
-        return str(shell)
+        return str(cmd)
 
     def cli_log(self):
         if not self.cli_log_path.exists():
@@ -781,6 +778,60 @@ class PublishTests(unittest.TestCase):
         self.assertNotIn("--clientSecret", plan)
         for value in env.values():
             self.assertNotIn(value, plan + self.stderr())
+
+    def test_cli_argv_runs_a_windows_shim_through_the_interpreter(self):
+        """A `.cmd` cannot be started by CreateProcess; it must go via Python.
+
+        This is the second half of the 0.4.2 lesson. The publish job runs on
+        windows-latest, where npm installs `msstore.cmd`, and
+        `subprocess.run(["...\\msstore.cmd", ...])` answers
+        `[WinError 193] %1 is not a valid Win32 application`. The first fix
+        launched a `.cmd` and failed for exactly that reason, visible in the
+        store-publish log.
+        """
+        real = os.name
+        try:
+            os.name = "nt"
+            # Run through the command processor: Python cannot parse a
+            # .cmd as source (SyntaxError), and CreateProcess cannot start it.
+            self.assertEqual(
+                store_publish._cli_argv(r"C:\npm\msstore.cmd"),
+                [os.environ.get("COMSPEC", "cmd.exe"), "/c", r"C:\npm\msstore.cmd"],
+            )
+            self.assertEqual(
+                store_publish._cli_argv(r"C:\npm\MSSTORE.CMD")[1:],
+                ["/c", r"C:\npm\MSSTORE.CMD"],
+            )
+            # A real executable, or a bare name the PATH resolves, is left alone.
+            self.assertEqual(store_publish._cli_argv(r"C:\npm\msstore.exe"),
+                             [r"C:\npm\msstore.exe"])
+            self.assertEqual(store_publish._cli_argv("msstore"), ["msstore"])
+        finally:
+            os.name = real
+
+    def test_cli_argv_is_untouched_off_windows(self):
+        real = os.name
+        try:
+            os.name = "posix"
+            self.assertEqual(store_publish._cli_argv("msstore"), ["msstore"])
+            self.assertEqual(
+                store_publish._cli_argv("/usr/local/bin/msstore"),
+                ["/usr/local/bin/msstore"],
+            )
+        finally:
+            os.name = real
+
+    def test_reconfigure_argv_starts_with_the_cli_path(self):
+        """The reconfigure command carries the CLI prefix, not a bare name."""
+        real = os.name
+        try:
+            os.name = "nt"
+            creds = store_publish.require_credentials(self.env())
+            argv = store_publish._reconfigure_command(r"C:\npm\msstore.cmd", creds)
+            self.assertEqual(argv[1:4], ["/c", r"C:\npm\msstore.cmd", "reconfigure"])
+            self.assertIn("--tenantId", argv)
+        finally:
+            os.name = real
 
     def test_publish_reconfigure_prefers_certificate_over_secret(self):
         calls = []
