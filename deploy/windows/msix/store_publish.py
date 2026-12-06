@@ -112,7 +112,7 @@ REDACTED = "<redacted>"
 
 
 class PublishError(Exception):
-    """A local preflight gate refused the submission."""
+    """A local preflight gate refused the submission, or the CLI refused a call."""
 
 
 def expected_version(tag: str) -> str:
@@ -312,11 +312,35 @@ def _redact(text: str, creds: CredentialSet) -> str:
     return text
 
 
-def _run_cli(cmd: list[str], label: str, timeout: int | None = None) -> str:
+def _cli_reason(output: str, creds: CredentialSet | None) -> str:
+    """Condense a failed CLI call's output into one line safe to log.
+
+    The credential values are redacted first, so the reason can be printed
+    without leaking a tenant id, a seller id, a secret or a path. A failed
+    `reconfigure` is unactionable without this: the wrapper used to raise only
+    the exit code, so a rejected credential looked identical to a typo in a
+    flag. Last non-empty line wins because that is where msstore-cli puts the
+    actual error; the whole output is kept, capped, when it is one long line.
+    """
+    text = _redact(output, creds) if creds is not None else output
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return "no output"
+    reason = lines[-1]
+    if len(reason) > 400:
+        reason = reason[:397] + "..."
+    return reason
+
+
+def _run_cli(
+    cmd: list[str], label: str, timeout: int | None = None, *, creds: CredentialSet | None = None
+) -> str:
     """Run one Store CLI call, combining stdout and stderr without echoing either.
 
     msstore-cli writes human-readable status lines to stderr by default, so
-    callers must receive both streams to parse the submission status.
+    callers must receive both streams to parse the submission status. On a
+    nonzero exit the failure carries the CLI's own last line, redacted, because
+    an exit code alone cannot distinguish a bad credential from a bad flag.
     """
     try:
         result = subprocess.run(
@@ -327,9 +351,13 @@ def _run_cli(cmd: list[str], label: str, timeout: int | None = None) -> str:
         raise PublishError(f"Store CLI {label} timed out{detail}") from e
     except OSError as e:
         raise PublishError(f"cannot run Store CLI {label}: {e}") from e
+    combined = f"{result.stdout}\n{result.stderr}"
     if result.returncode != 0:
-        raise PublishError(f"Store CLI {label} exited {result.returncode}")
-    return f"{result.stdout}\n{result.stderr}"
+        raise PublishError(
+            f"Store CLI {label} exited {result.returncode}: "
+            f"{_cli_reason(combined, creds)}"
+        )
+    return combined
 
 
 def _reconfigure_command(cli: str, creds: CredentialSet) -> list[str]:
@@ -484,10 +512,12 @@ def publish(
             dry_run=True,
         )
 
-    _run_cli(_reconfigure_command(cli, creds), "reconfigure")
+    _run_cli(_reconfigure_command(cli, creds), "reconfigure", creds=creds)
 
     before = parse_status(
-        _run_cli([cli, "submission", "status", product_id], "submission status")
+        _run_cli(
+            [cli, "submission", "status", product_id], "submission status", creds=creds
+        )
     )
     if before.status.lower() != "published":
         raise PublishError(
@@ -499,12 +529,14 @@ def publish(
     # `msstore publish` stages the package, commits the submission and polls
     # only until the commit leaves CommitStarted; it exits nonzero when the
     # commit fails. It never waits for certification.
-    commit_output = _run_cli([cli, "publish", str(msix), "-id", product_id], "publish")
+    commit_output = _run_cli(
+        [cli, "publish", str(msix), "-id", product_id], "publish", creds=creds
+    )
     commit = parse_status(commit_output)
 
     # The follow-up read is a second opinion, not a wait: one call, no polling.
     follow_output = _run_cli(
-        [cli, "submission", "status", product_id], "submission status"
+        [cli, "submission", "status", product_id], "submission status", creds=creds
     )
     follow = parse_status(follow_output)
 

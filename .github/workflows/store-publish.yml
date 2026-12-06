@@ -230,6 +230,19 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Store publisher self-tests
+        # Before the publish, not after: a broken wrapper must not reach Partner
+        # Center. The suite is stdlib-only (unittest), so 3.12 is enough, and
+        # this is the one job in the repo that runs it — ci.yml's runner image
+        # carries no Python. The 0.4.2 failure lived in a path no fixture
+        # covered, so the fixtures were widened in the same change.
+        if: steps.preflight.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m unittest deploy.windows.msix.test_store_publish
+          if ($LASTEXITCODE -ne 0) { throw "store publisher self-tests failed" }
+
       - uses: actions/download-artifact@v4
         if: steps.preflight.outputs.ready == 'true'
         with:

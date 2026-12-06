@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -444,7 +445,60 @@ class PublishTests(unittest.TestCase):
             encoding="utf-8",
         )
         script.chmod(0o755)
-        return str(script)
+        return self.launcher(script)
+
+    def fake_failing_cli(self, subcommand, message, exit_code=1):
+        """A fake msstore that fails one subcommand with a real-looking error.
+
+        The 0.4.2 publish died at `reconfigure`, a path no fixture exercised:
+        the existing fakes only fail `publish`. This one writes the message to
+        stderr (where msstore-cli writes its errors) and exits nonzero for the
+        named subcommand, succeeding everywhere else.
+        """
+        script = self.dir / "fake-msstore-fail.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"FAIL_ON = {subcommand!r}\n"
+            f"MESSAGE = {message!r}\n"
+            f"EXIT = {int(exit_code)}\n"
+            "sub = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+            "if sub == FAIL_ON:\n"
+            "    print(MESSAGE, file=sys.stderr)\n"
+            "    raise SystemExit(EXIT)\n"
+            "print('Submission Status = Published')\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return self.launcher(script)
+
+    def launcher(self, script):
+        """Run the fake through this interpreter, on every OS.
+
+        The fakes are `.py` files written with a shebang and made executable,
+        which works on Linux and macOS and fails on Windows: CreateProcess
+        cannot start a `.py` file, so every test that reaches the CLI would die
+        with "not a valid Win32 application" in the one job that publishes.
+        stdlib only, no shell, so the wrapper's own subprocess.run behaviour is
+        what these tests exercise.
+        """
+        shim = self.dir / "fake-cli-shim.py"
+        shim.write_text(
+            "import runpy, sys\n"
+            f"sys.argv[0] = {str(script)!r}\n"
+            f"runpy.run_path({str(script)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            cmd = self.dir / "fake-cli.cmd"
+            cmd.write_text(f'@"{sys.executable}" "{shim}" %*\r\n', encoding="utf-8")
+            return str(cmd)
+        shell = self.dir / "fake-cli.sh"
+        shell.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{shim}" "$@"\n', encoding="utf-8"
+        )
+        shell.chmod(0o755)
+        return str(shell)
 
     def cli_log(self):
         if not self.cli_log_path.exists():
@@ -564,6 +618,75 @@ class PublishTests(unittest.TestCase):
         with self.assertRaises(PublishError):
             publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
 
+    # --- the failure reason survives, without the credential --------------
+    #
+    # The 0.4.2 publish failed with only "Store CLI reconfigure exited 1" in the
+    # log, because _run_cli dropped the output it had already captured. A
+    # rejected credential and a mistyped flag were therefore indistinguishable.
+    # These pin both halves: the reason reaches the message, and no credential
+    # value rides along with it.
+
+    def test_reconfigure_failure_carries_the_cli_reason(self):
+        """A refused reconfigure must say why, not just the exit code."""
+        fake = self.fake_failing_cli(
+            "reconfigure",
+            "Error: invalid client secret provided. AADSTS7000215",
+        )
+        with self.assertRaises(PublishError) as caught:
+            publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env())
+        message = str(caught.exception)
+        self.assertIn("reconfigure", message)
+        self.assertIn("exited 1", message)
+        self.assertIn("AADSTS7000215", message)
+
+    def test_reconfigure_failure_redacts_every_credential(self):
+        """The reason must not carry a tenant id, seller id, client id or secret."""
+        fake = self.fake_failing_cli(
+            "reconfigure", "Error: bad request from tenant-value seller-value"
+        )
+        env = self.env()
+        with self.assertRaises(PublishError) as caught:
+            publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, env)
+        message = str(caught.exception)
+        for value in env.values():
+            self.assertNotIn(value, message)
+        self.assertIn("<redacted>", message)
+
+    def test_reconfigure_failure_is_logged_redacted_to_stderr(self):
+        """The entry point prints the reason, and still prints no credential."""
+        fake = self.fake_failing_cli(
+            "reconfigure", "Error: invalid client secret provided"
+        )
+        env = self.env()
+        self.artifact()
+        with mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(self.out), \
+                contextlib.redirect_stderr(self.err):
+            code = store_publish.main(
+                [
+                    "--artifact-dir", str(self.dir),
+                    "--tag", "v0.3.3",
+                    "--product-id", "9PJJXH1SBQ23",
+                    "--cli", fake,
+                ]
+            )
+        self.assertEqual(code, 1)
+        combined = self.stdout() + self.stderr()
+        self.assertIn("PUBLISH FAILED", combined)
+        self.assertIn("invalid client secret provided", combined)
+        for value in env.values():
+            self.assertNotIn(value, combined)
+
+    def test_timeout_still_names_the_label(self):
+        """A timeout keeps its own message: no output to redact or report."""
+        def boom(cmd, label, timeout=None, *, creds=None):
+            raise PublishError(f"Store CLI {label} timed out after 30s")
+
+        with mock.patch.object(store_publish, "_run_cli", side_effect=boom):
+            with self.assertRaises(PublishError) as caught:
+                publish(self.artifact(), "v0.3.3", "9PJJXH1SBQ23", "msstore", self.env())
+        self.assertIn("timed out", str(caught.exception))
+
     def test_unreadable_status_after_commit_fails_closed(self):
         fake = self.fake_cli({
             "FAKE_PRE_STATUS": "Submission Status = Published",
@@ -662,7 +785,7 @@ class PublishTests(unittest.TestCase):
     def test_publish_reconfigure_prefers_certificate_over_secret(self):
         calls = []
 
-        def capture_cli(cmd, label, timeout=None):
+        def capture_cli(cmd, label, timeout=None, *, creds=None):
             calls.append(cmd)
             if cmd[1:3] == ["submission", "status"]:
                 # First read is the pre-flight gate (needs PUBLISHED); the
