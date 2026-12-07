@@ -17,10 +17,10 @@ These are public distribution identities, not secrets.
 
 Status: the Store serves `EbbTop-0.4.1` for this product (read from the
 catalog on 2026-12-06: `Ebbwater.EbbTop_0.4.1.0_x64__46f4w9xy8kqdr`). The copy
-below is the pack for the **0.4.3** submission, so it is not what the Store
+below is the pack for the **0.4.4** submission, so it is not what the Store
 serves today: read the live listing before reusing a block, because what
 Partner Center holds is what the Store serves. What's new describes the move
-from the Store's 0.4.1 to 0.4.3. Re-derive the served version before quoting
+from the Store's 0.4.1 to 0.4.4. Re-derive the served version before quoting
 it:
 
 ```sh
@@ -240,12 +240,15 @@ EbbTop 由汐度（Ebbwater）開發。
 - Store 版本透過 Microsoft Store 更新。
 ```
 
-### What's new for 0.4.3: where it comes from
+### What's new for 0.4.4: where it comes from
 
-Every bullet is a GUI change in `v0.4.1..v0.4.3`, checked against the tree
+Every bullet is a GUI change in `v0.4.1..v0.4.4`, checked against the tree
 rather than the release notes alone. The 0.4.3-only bullet is the dialog
 focus from #70; the rest are the 0.4.2 changes a reader never saw, because
-0.4.2 was never submitted to the Store.
+0.4.2 was never submitted to the Store. 0.4.4 adds no GUI change over 0.4.3:
+the version moves only so the repaired Store publisher (#81, the
+`windows-latest` publisher-suite job and its fixture fix) is inside the tag
+that publishes, since `store-publish.yml` checks out the tag's commit.
 
 | Bullet | Issue | Evidence |
 |---|---|---|
@@ -267,10 +270,10 @@ known limitation, so it belongs in that paragraph, not in What's new.
 
 ## What's new in this version
 
-Applies to the **0.4.3** submission (the Store currently serves 0.4.1, read
+Applies to the **0.4.4** submission (the Store currently serves 0.4.1, read
 from the catalog). Partner Center's What's new field takes 1500 characters;
 the block below is 1217. It merges 0.4.2 and 0.4.3, because the Store jumps
-0.4.1 straight to 0.4.3 and a reader needs both. Agent, installer and
+0.4.1 straight to 0.4.4 and a reader needs both. Agent, installer and
 release-tooling changes stay out by the rule below.
 
 Format rule for every submission: the block lists **app changes only** since the
@@ -316,7 +319,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 1456, zh-CN 586, zh-TW 622 characters against the 1500 limit,
+Measured: en-US 1217, zh-CN 434, zh-TW 452 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
@@ -418,23 +421,80 @@ https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-app-tile
 
 ## Poster art (portrait, 2:3)
 
-Poster art is provided at both requested sizes, rendered natively from the
-brand master and the shipped English dashboard screenshot:
+Poster art is provided at both requested sizes and in all three storefront
+languages, matching the per-language screenshot policy: the unsuffixed files
+carry the English tagline, sub-line and footer caption with the English
+dashboard card; the `-zh-cn` and `-zh-tw` files carry the same layout with
+localized text (Noto Sans SC/TC) and the localized dashboard screenshot.
+Each storefront listing uploads its own language's pair:
 
-- `docs/store-art/ebbtop-store-720x1080-poster.png` (720x1080)
-- `docs/store-art/ebbtop-store-1440x2160-poster.png` (1440x2160)
+- `docs/store-art/ebbtop-store-720x1080-poster.png` (720x1080) — en-US
+- `docs/store-art/ebbtop-store-1440x2160-poster.png` (1440x2160) — en-US
+- `docs/store-art/ebbtop-store-720x1080-poster-zh-cn.png` (720x1080) — zh-CN
+- `docs/store-art/ebbtop-store-1440x2160-poster-zh-cn.png` (1440x2160) — zh-CN
+- `docs/store-art/ebbtop-store-720x1080-poster-zh-tw.png` (720x1080) — zh-TW
+- `docs/store-art/ebbtop-store-1440x2160-poster-zh-tw.png` (1440x2160) — zh-TW
 
-Both are opaque PNG with the graphite ground, the Ledger mark, the Exo 2
-Medium wordmark, and no baked-in caption beyond the dashboard card.
+All are opaque PNG with the graphite ground, the Ledger mark, the Exo 2
+Medium wordmark, and the dashboard card as the only imagery. The localized
+variants reuse the English poster's brand block pixel-for-pixel; only the
+tagline (`监控你自己的主机` / `監控你自己的主機`), the sub-line, the footer
+caption and the embedded dashboard differ. If the dashboard scene or the
+English poster changes, re-composite the localized pairs (ImageMagick over
+the English poster, the localized 1366x768 screenshot, and the bundled Noto
+faces).
 
-Note: these two sizes are 2:3, not 9:16. True 9:16 would be 720x1280 and
-1440x2560. Confirm the Partner Center requirement before upload.
+Note: the two sizes are 2:3, not 9:16 — true 9:16 would be 720x1280 and
+1440x2560. Partner Center's own upload form specifies exactly 720x1080 and
+1440x2160 under the "9:16 Poster art" heading, so the sizes are confirmed
+correct as-is.
 
 Public raw URLs after publication:
 
 ```
 https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-720x1080-poster.png
 https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1440x2160-poster.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-720x1080-poster-zh-cn.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1440x2160-poster-zh-cn.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-720x1080-poster-zh-tw.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1440x2160-poster-zh-tw.png
+```
+
+## Super hero art (16:9)
+
+Provided at both requested sizes in all three storefront languages, under the
+same per-language policy as the posters. Partner Center's rule for this image
+is that it must not include the product's title, so the hero has no wordmark
+and the dashboard screenshot is cropped below its window title bar (row 44 of
+the 1366x768 source) — the row where "EbbTop" would otherwise appear. The
+layout is the brand mark (`ebbtop-mark-dark-512.png`), the localized tagline
+and sub-line (Noto Sans SC/TC) on the left, and the bordered dashboard card on
+the right; graphite ground `#23272B`, frost `#F5F7F8`, grey `#6B7680`:
+
+- `docs/store-art/ebbtop-store-1920x1080-hero.png` (1920x1080) — en-US
+- `docs/store-art/ebbtop-store-3840x2160-hero.png` (3840x2160) — en-US
+- `docs/store-art/ebbtop-store-1920x1080-hero-zh-cn.png` (1920x1080) — zh-CN
+- `docs/store-art/ebbtop-store-3840x2160-hero-zh-cn.png` (3840x2160) — zh-CN
+- `docs/store-art/ebbtop-store-1920x1080-hero-zh-tw.png` (1920x1080) — zh-TW
+- `docs/store-art/ebbtop-store-3840x2160-hero-zh-tw.png` (3840x2160) — zh-TW
+
+This image is optional for the first submission: Partner Center requires it
+only when a trailer plays at the top of the listing, and the pack ships no
+trailers. It is still worth uploading — it becomes the top banner of the Store
+page on Windows 10 1607+ and Xbox.
+
+If the dashboard scene changes, re-composite alongside the posters (crop the
+fresh localized 1366x768 screenshot at row 44 before scaling).
+
+Public raw URLs after publication:
+
+```
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1920x1080-hero.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-3840x2160-hero.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1920x1080-hero-zh-cn.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-3840x2160-hero-zh-cn.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-1920x1080-hero-zh-tw.png
+https://github.com/Ebbwater/ebbtop/raw/main/docs/store-art/ebbtop-store-3840x2160-hero-zh-tw.png
 ```
 
 ## Screenshots
