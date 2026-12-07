@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -109,6 +110,44 @@ CREDENTIAL_KEYS = {
 VERIFIER = str(Path(__file__).resolve().with_name("verify-msix.py"))
 DEFAULT_PRODUCT_ID = "9PJJXH1SBQ23"
 REDACTED = "<redacted>"
+
+# Listing automation. The draft flow is the one Microsoft documents for
+# release notes: `publish --noCommit` leaves a draft, `submission get`
+# returns its JSON, `submission update` sends the patched JSON back, and
+# `submission publish` commits it. See publish() for the full sequence.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_LISTING_SOURCE = REPO_ROOT / "docs" / "store-listing.md"
+WHATS_NEW_HEADINGS = {
+    "en-us": "## What's new in this version",
+    "zh-cn": "### zh-CN What's new",
+    "zh-tw": "### zh-TW What's new",
+}
+MAX_WHATS_NEW_CHARS = 1500
+# The CLI takes the submission JSON as one argv element. Windows command
+# lines cap at 32767 characters including every other argument, so a
+# payload near the cap fails inside CreateProcess, not in our checks.
+MAX_SUBMISSION_JSON_CHARS = 30000
+ART_DIRS = ("docs/store-art", "docs/store-screenshots")
+RAW_CONTENT_BASE = "https://github.com/Ebbwater/ebbtop/raw"
+# Image slots a listing may not have yet. Existing slots are matched
+# first (see _queue_listing_images); these types are added only when the
+# listing has no entry of that type. Values are the CLI's own
+# SubmissionImageType names.
+IMAGE_ADDITIONS = {
+    "en-us": [
+        ("StoreLogo9x16", "docs/store-art/ebbtop-store-1440x2160-poster.png"),
+        ("PromotionalArt16x9", "docs/store-art/ebbtop-store-3840x2160-hero.png"),
+        ("StoreLogoSquare", "docs/store-art/ebbtop-store-1080x1080-box-art.png"),
+    ],
+    "zh-cn": [
+        ("StoreLogo9x16", "docs/store-art/ebbtop-store-1440x2160-poster-zh-cn.png"),
+        ("PromotionalArt16x9", "docs/store-art/ebbtop-store-3840x2160-hero-zh-cn.png"),
+    ],
+    "zh-tw": [
+        ("StoreLogo9x16", "docs/store-art/ebbtop-store-1440x2160-poster-zh-tw.png"),
+        ("PromotionalArt16x9", "docs/store-art/ebbtop-store-3840x2160-hero-zh-tw.png"),
+    ],
+}
 
 
 class PublishError(Exception):
@@ -423,9 +462,260 @@ def _planned_commands(
     return [
         reconfigure,
         [cli, "submission", "status", product_id],
-        [cli, "publish", str(msix), "-id", product_id],
+        [cli, "publish", str(msix), "-id", product_id, "--noCommit"],
+        [cli, "submission", "get", product_id],
+        [cli, "submission", "update", product_id, REDACTED],
+        [cli, "publish", str(msix), "-id", product_id, "--noCommit"],
+        [cli, "submission", "get", product_id],
+        [cli, "submission", "publish", product_id],
         [cli, "submission", "status", product_id],
     ]
+
+
+def read_whats_new_blocks(listing_source: Path) -> dict[str, str]:
+    """Extract and validate the three What's new blocks from the listing doc.
+
+    Blocks are the fenced blocks under WHATS_NEW_HEADINGS, read the same
+    way docs/store-listing.md records its own character counts. Fail
+    closed on a missing section or fence, an empty block, a block over
+    Partner Center's 1500-character limit, or bullet counts that differ
+    between languages (the three blocks are the same bullets in the
+    same order, translated).
+    """
+    try:
+        text = Path(listing_source).read_text(encoding="utf-8")
+    except OSError as e:
+        raise PublishError(f"cannot read listing source {listing_source}: {e}") from e
+    text = text.replace("\r\n", "\n")
+    blocks: dict[str, str] = {}
+    for language, heading in WHATS_NEW_HEADINGS.items():
+        start = text.find(heading)
+        if start < 0:
+            raise PublishError(f"listing source has no {heading!r} section")
+        fence = text.find("\n```", start)
+        if fence < 0:
+            raise PublishError(f"listing source section {heading!r} has no fenced block")
+        content_start = fence + len("\n```") + 1
+        end = text.find("\n```", content_start)
+        if end < 0:
+            raise PublishError(f"listing source section {heading!r} fenced block is unclosed")
+        block = text[content_start:end]
+        if not block.strip():
+            raise PublishError(f"What's new block for {language} is empty")
+        if len(block) > MAX_WHATS_NEW_CHARS:
+            raise PublishError(
+                f"What's new block for {language} is {len(block)} characters, "
+                f"over Partner Center's {MAX_WHATS_NEW_CHARS} limit"
+            )
+        blocks[language] = block
+    counts = {
+        language: sum(1 for line in block.splitlines() if line.startswith("- "))
+        for language, block in blocks.items()
+    }
+    if len(set(counts.values())) != 1 or next(iter(counts.values())) < 1:
+        raise PublishError(f"What's new bullet counts differ by language: {counts}")
+    return blocks
+
+
+def _ci_key(mapping, name: str) -> str | None:
+    """Return the actual key matching `name` case-insensitively, or None.
+
+    The submission JSON is PascalCase (`BaseListing`, `ReleaseNotes`)
+    in the CLI's own examples, but the patcher does not depend on the
+    casing a given CLI version serializes.
+    """
+    if not isinstance(mapping, dict):
+        return None
+    wanted = name.lower()
+    for key in mapping:
+        if isinstance(key, str) and key.lower() == wanted:
+            return key
+    return None
+
+
+def _ci_get(mapping, name: str, default=None):
+    key = _ci_key(mapping, name)
+    return mapping[key] if key is not None else default
+
+
+def _ci_set(mapping: dict, name: str, value) -> None:
+    mapping[_ci_key(mapping, name) or name] = value
+
+
+def parse_submission_json(output: str) -> dict:
+    """Parse the submission JSON object out of `submission get` output.
+
+    The CLI prints human status lines around its JSON, so decoding
+    starts at the first `{` rather than assuming the whole output is
+    JSON. Anything else is unreadable and fails closed, because the
+    patcher must never guess at a submission's contents.
+    """
+    start = output.find("{")
+    if start < 0:
+        raise PublishError("submission get returned no JSON object")
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(output[start:])
+    except json.JSONDecodeError as e:
+        raise PublishError(f"submission get returned unparsable JSON: {e}") from e
+    if not isinstance(parsed, dict):
+        raise PublishError("submission get returned JSON that is not an object")
+    return parsed
+
+
+def _preservable_price_id(submission: dict) -> str:
+    """Return the submission's PriceId, or refuse the listing update.
+
+    The submission API replaces the whole submission on update, so the
+    pricing object has to go back unchanged. A missing pricing object
+    is rejected by the API outright, an empty PriceId is accepted and
+    silently makes the product free, and `Base` (per-market pricing)
+    is rejected as a base price. All three stop the update, matching
+    the CLI's own TryPreservePricing guard.
+    """
+    pricing = _ci_get(submission, "Pricing")
+    price_id = _ci_get(pricing, "PriceId") if isinstance(pricing, dict) else None
+    if (
+        not isinstance(price_id, str)
+        or not price_id.strip()
+        or price_id.strip().lower() == "base"
+    ):
+        raise PublishError(
+            "submission carries no preservable Pricing.PriceId "
+            "(missing, empty or 'Base'); refusing to update its listings"
+        )
+    return price_id
+
+
+def _art_index(art_root: Path) -> dict[str, str]:
+    """Map lowercase art basenames to repo-relative paths under art_root."""
+    root = Path(art_root)
+    index: dict[str, str] = {}
+    for rel_dir in ART_DIRS:
+        directory = root / rel_dir
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
+            if path.is_file():
+                index[path.name.lower()] = f"{rel_dir}/{path.name}"
+    return index
+
+
+def _queue_listing_images(base_listing: dict, language: str, tag: str, art_index: dict) -> int:
+    """Mark this listing's repo-backed images PendingUpload. Returns the count.
+
+    Existing slots win: an entry whose file name (or the name with its
+    `<language>_` or `<ImageType>_` prefix stripped, the two forms the
+    CLI bundle preparation writes) matches a repo art file is repointed
+    at that file's tag-pinned raw URL. The CLI's publish bundle
+    preparation then downloads PendingUpload http images into the
+    upload ZIP under `<language>/<ImageType>_<name>` and rewrites the
+    file name to match. Entries with no repo file are left alone, and
+    poster/hero/box slots are added only when the listing has no entry
+    of that type yet.
+    """
+    images = _ci_get(base_listing, "Images")
+    if images is None:
+        images = []
+        _ci_set(base_listing, "Images", images)
+    if not isinstance(images, list):
+        raise PublishError(f"submission {language} Images is not a list")
+    queued = 0
+    claimed_types: set[str] = set()
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        image_type = _ci_get(image, "ImageType")
+        if isinstance(image_type, str):
+            claimed_types.add(image_type.lower())
+        file_name = _ci_get(image, "FileName")
+        if not isinstance(file_name, str) or not file_name:
+            continue
+        base = file_name.replace("\\", "/").rsplit("/", 1)[-1]
+        candidates = [base]
+        prefix = f"{language}_"
+        if base.lower().startswith(prefix):
+            candidates.append(base[len(prefix):])
+        if "_" in base:
+            candidates.append(base.split("_", 1)[1])
+        for candidate in candidates:
+            rel = art_index.get(candidate.lower())
+            if rel:
+                _ci_set(image, "FileName", f"{RAW_CONTENT_BASE}/{tag}/{rel}")
+                _ci_set(image, "FileStatus", "PendingUpload")
+                queued += 1
+                break
+    for image_type, rel in IMAGE_ADDITIONS.get(language, []):
+        if image_type.lower() in claimed_types:
+            continue
+        if rel.rsplit("/", 1)[-1].lower() not in art_index:
+            raise PublishError(f"listing image {rel} is missing from the release tree")
+        images.append(
+            {
+                "ImageType": image_type,
+                "FileName": f"{RAW_CONTENT_BASE}/{tag}/{rel}",
+                "FileStatus": "PendingUpload",
+            }
+        )
+        claimed_types.add(image_type.lower())
+        queued += 1
+    return queued
+
+
+def patch_submission(submission: dict, blocks: dict, tag: str, art_root: Path) -> int:
+    """Set each listing's ReleaseNotes and queue its images. Returns image count.
+
+    Raises before mutating anything the caller then sends when the
+    pricing cannot be preserved, a language listing or its BaseListing
+    is missing, or a required addition image is absent from the tree.
+    """
+    _preservable_price_id(submission)
+    listings = _ci_get(submission, "Listings")
+    if not isinstance(listings, dict):
+        raise PublishError("submission JSON has no Listings object")
+    art_index = _art_index(art_root)
+    queued = 0
+    for language, block in blocks.items():
+        key = _ci_key(listings, language)
+        if key is None:
+            raise PublishError(f"submission has no {language} listing")
+        base = _ci_get(listings[key], "BaseListing")
+        if not isinstance(base, dict):
+            raise PublishError(f"submission {language} listing has no BaseListing")
+        _ci_set(base, "ReleaseNotes", block)
+        queued += _queue_listing_images(base, language, tag, art_index)
+    return queued
+
+
+def verify_patched_submission(submission: dict, blocks: dict, price_id: str) -> None:
+    """Readback gate after the update and bundle upload, before any commit.
+
+    Fails closed if the pricing moved, any language's ReleaseNotes do
+    not match the listing source byte for byte, or any image in the
+    three listings is still PendingUpload (the bundle preparation did
+    not consume it, so committing would ship without that image).
+    """
+    if _preservable_price_id(submission) != price_id:
+        raise PublishError("pricing changed across the listing update; refusing to commit")
+    listings = _ci_get(submission, "Listings")
+    if not isinstance(listings, dict):
+        raise PublishError("readback submission has no Listings object; refusing to commit")
+    for language, block in blocks.items():
+        key = _ci_key(listings, language)
+        listing = listings[key] if key is not None else None
+        base = _ci_get(listing, "BaseListing") if isinstance(listing, dict) else None
+        if not isinstance(base, dict) or _ci_get(base, "ReleaseNotes") != block:
+            raise PublishError(
+                f"readback: {language} ReleaseNotes do not match the listing "
+                "source; refusing to commit"
+            )
+        for image in _ci_get(base, "Images") or []:
+            if isinstance(image, dict) and str(
+                _ci_get(image, "FileStatus") or ""
+            ).lower() == "pendingupload":
+                raise PublishError(
+                    f"readback: {language} listing still has a PendingUpload "
+                    f"image ({_ci_get(image, 'FileName')}); refusing to commit"
+                )
 
 
 DRY_RUN = "DRY_RUN"
@@ -442,6 +732,8 @@ class PublishReport:
     status: StatusReading
     submission_id: str | None = None
     dry_run: bool = False
+    listing_languages: tuple[str, ...] = ()
+    listing_images: int = 0
 
     @property
     def accepted(self) -> bool:
@@ -464,7 +756,15 @@ class PublishReport:
             f"artifact {self.artifact} sha256 {self.digest}",
             "certification is Microsoft's to finish (up to three business days); "
             "this run does not wait for PUBLISHED",
-        ]
+        ] + (
+            [
+                f"listing {self.product_id}: What's new updated for "
+                f"{', '.join(self.listing_languages)}; "
+                f"images re-uploaded: {self.listing_images}"
+            ]
+            if self.listing_languages
+            else []
+        )
 
     def summary(self) -> str:
         """Markdown block for $GITHUB_STEP_SUMMARY."""
@@ -493,6 +793,8 @@ class PublishReport:
             f"- Submission status: `{self.status.status or 'unreadable'}` "
             f"({self.status.outcome})",
             f"- Submission id: `{self.submission_id or 'not reported by the CLI'}`",
+            f"- Listing What's new: `{', '.join(self.listing_languages) or 'not updated'}`; "
+            f"images re-uploaded: `{self.listing_images}`",
             "",
             "Success means the submission was accepted and committed into "
             "certification. Microsoft finishes certification and publishing "
@@ -510,16 +812,25 @@ def publish(
     env: Mapping[str, str],
     dry_run: bool = False,
     expect_commit: str | None = None,
+    listing_source: Path | None = None,
+    art_root: Path | None = None,
 ) -> PublishReport:
     """Gate a Store submission, commit it, and read back its status.
 
     Local checks run first. No Store CLI call happens when a credential is
-    missing, the artifact is bad, a submission is still open, or dry_run is
-    set. After the commit the status is read once: an accepted status
-    (anything from CommitStarted through Published) is success, because
-    certification takes up to three business days and must not be waited for.
-    Failed, canceled and unreadable statuses fail closed. No retry is
-    attempted because a retry can duplicate a submission.
+    missing, the artifact is bad, the listing blocks are invalid, a
+    submission is still open, or dry_run is set. The package first lands
+    in an uncommitted draft (`publish --noCommit`); the draft's listings
+    are then patched from the listing doc (What's new per language, repo
+    images re-queued as PendingUpload http URLs for the CLI bundle
+    preparation to download), the patch is verified by readback, and only
+    then `submission publish` commits it. Any failure before the commit
+    leaves the draft uncommitted. After the commit the status is read
+    once: an accepted status (anything from CommitStarted through
+    Published) is success, because certification takes up to three
+    business days and must not be waited for. Failed, canceled and
+    unreadable statuses fail closed. No retry is attempted because a
+    retry can duplicate a submission.
     """
     creds = require_credentials(env)
     msix, digest = preflight(artifact_dir, tag, VERIFIER, expect_commit=expect_commit)
@@ -532,6 +843,10 @@ def publish(
             tag, product_id, msix.name, digest, StatusReading("", UNREADABLE),
             dry_run=True,
         )
+
+    # Local listing gate: read and validate the What's new blocks before
+    # any Store call, so a broken listing doc never opens a draft.
+    blocks = read_whats_new_blocks(listing_source or DEFAULT_LISTING_SOURCE)
 
     _run_cli(_reconfigure_command(cli, creds), "reconfigure", creds=creds)
 
@@ -549,11 +864,59 @@ def publish(
         )
     print(f"submission {product_id}: pre-flight status {before.status}")
 
-    # `msstore publish` stages the package, commits the submission and polls
-    # only until the commit leaves CommitStarted; it exits nonzero when the
-    # commit fails. It never waits for certification.
+    # Draft flow (Microsoft's documented release-notes pattern): publish
+    # with --noCommit so the package lands in a draft, patch the draft's
+    # listings from the listing doc, let a second --noCommit publish run
+    # the CLI bundle preparation that downloads PendingUpload http images
+    # into the upload ZIP, verify the readback, and only then commit with
+    # `submission publish`. Any failure before the commit leaves an
+    # uncommitted draft behind; nothing half-committed reaches Microsoft.
+    # `msstore publish` polls only until a commit leaves CommitStarted
+    # and never waits for certification.
+    publish_argv = [*_cli_argv(cli), "publish", str(msix), "-id", product_id, "--noCommit"]
+    _run_cli(publish_argv, "publish draft", creds=creds)
+    draft = parse_submission_json(
+        _run_cli(
+            [*_cli_argv(cli), "submission", "get", product_id],
+            "submission get",
+            creds=creds,
+        )
+    )
+    price_id = _preservable_price_id(draft)
+    images_queued = patch_submission(draft, blocks, tag, art_root or REPO_ROOT)
+    payload = json.dumps(draft, separators=(",", ":"), ensure_ascii=False)
+    if len(payload) > MAX_SUBMISSION_JSON_CHARS:
+        raise PublishError(
+            f"submission JSON is {len(payload)} characters, over the "
+            f"{MAX_SUBMISSION_JSON_CHARS} limit for one CLI argument; "
+            "refusing to send a truncated update"
+        )
+    _run_cli(
+        [*_cli_argv(cli), "submission", "update", product_id, payload],
+        "submission update",
+        creds=creds,
+    )
+    if images_queued:
+        # Second draft publish: bundle preparation downloads the
+        # PendingUpload http images, rewrites their file names to
+        # <language>/<ImageType>_<name>, and uploads the ZIP.
+        _run_cli(publish_argv, "publish draft with listing images", creds=creds)
+    readback = parse_submission_json(
+        _run_cli(
+            [*_cli_argv(cli), "submission", "get", product_id],
+            "submission get",
+            creds=creds,
+        )
+    )
+    verify_patched_submission(readback, blocks, price_id)
+    print(
+        f"listing {product_id}: What's new updated for {', '.join(blocks)}; "
+        f"images re-uploaded: {images_queued}"
+    )
     commit_output = _run_cli(
-        [*_cli_argv(cli), "publish", str(msix), "-id", product_id], "publish", creds=creds
+        [*_cli_argv(cli), "submission", "publish", product_id],
+        "submission publish",
+        creds=creds,
     )
     commit = parse_status(commit_output)
 
@@ -593,7 +956,14 @@ def publish(
         )
 
     report = PublishReport(
-        tag, product_id, msix.name, digest, reading, submission_id=submission
+        tag,
+        product_id,
+        msix.name,
+        digest,
+        reading,
+        submission_id=submission,
+        listing_languages=tuple(blocks),
+        listing_images=images_queued,
     )
     for line in report.lines():
         print(line)
@@ -614,6 +984,8 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--summary-file", default=None, type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--listing-source", default=None, type=Path)
+    parser.add_argument("--art-root", default=None, type=Path)
     args = parser.parse_args(argv)
 
     try:
@@ -625,6 +997,8 @@ def main(argv: list[str]) -> int:
             os.environ,
             dry_run=args.dry_run,
             expect_commit=args.expect_commit,
+            listing_source=args.listing_source,
+            art_root=args.art_root,
         )
     except PublishError as e:
         print(f"PUBLISH FAILED: {e}", file=sys.stderr)

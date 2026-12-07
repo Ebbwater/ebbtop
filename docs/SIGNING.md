@@ -299,8 +299,9 @@ Locally built binaries are never signed and are never published.
 A release is the maintainer's decision: the owner approves by creating the `v*`
 tag. `.github/workflows/windows-build.yml` builds the ZIP, the MSIX and the WACK
 report; `.github/workflows/store-publish.yml` then runs on that workflow's
-completion and commits the unsigned MSIX to Store product `9PJJXH1SBQ23`. No
-listing or metadata changes are made.
+completion and commits the unsigned MSIX to Store product `9PJJXH1SBQ23`, after
+setting the listing What's new text and re-uploading the listing images from
+this repository (see step 5 under Automatic Store publishing).
 
 ### Automatic Store publishing
 
@@ -364,6 +365,26 @@ A separate workflow's conclusion cannot affect it:
    re-checks its sha256 against its `.sha256`, the `BUILD` version against the
    tag, the `BUILD` commit against the run's `head_sha`, and re-runs
    `verify-msix.py --expect-version` before any Store call.
+5. **Listing automation, in draft.** The wrapper never commits first and
+   edits after. It publishes with `--noCommit`, reads the draft back with
+   `submission get`, and patches only two things: each language listing's
+   `ReleaseNotes` from the measured What's new blocks in
+   `docs/store-listing.md`, and each listing image whose file name matches
+   a repo art file (existing slots keep their type/id; poster, hero and box
+   slots are added when a listing has none), repointed at the tag-pinned
+   raw URL with `FileStatus` `PendingUpload`. A second `--noCommit`
+   publish runs the CLI's bundle preparation, which downloads those http
+   images into the upload ZIP under `<language>/<ImageType>_<name>`. The
+   wrapper then re-reads the draft and refuses to commit unless the
+   pricing is unchanged, every ReleaseNotes block matches the doc byte
+   for byte, and no image is still `PendingUpload`. Only then does
+   `submission publish` commit. Any failure before that point leaves an
+   uncommitted draft and fails the publish job only; the draft can be
+   finished or deleted in Partner Center by hand. A submission whose
+   Pricing carries no round-trippable `PriceId` (missing, empty, or the
+   per-market `Base`) is refused before any update, because the
+   submission API replaces the whole submission and an update without
+   pricing can reset the price.
 
 ### What counts as a successful publish
 
@@ -385,8 +406,9 @@ built and assembled — and the remedy is to re-run `store-publish.yml` for the
 newer tag's run id once the open submission has settled, or to submit that MSIX
 by hand.
 
-After `msstore publish` (which stages the package, commits the submission and
-polls only until the commit leaves `CommitStarted`), the wrapper reads the
+After `submission publish` commits the draft (`msstore publish --noCommit`
+stages the package without committing, and the CLI polls only until a commit
+leaves `CommitStarted`), the wrapper reads the
 status once and maps it, using the status values the Partner Center submission
 API documents ([get the status of an app
 submission](https://learn.microsoft.com/en-us/windows/uwp/monetize/get-status-for-an-app-submission)):
