@@ -415,7 +415,14 @@ class PublishTests(unittest.TestCase):
         FAKE_STATUS          fallback for any of the three
         """
         defaults = {"FAKE_STATUS": "Submission Status = Published"}
-        env_patch = mock.patch.dict(os.environ, {**defaults, **status_env})
+        # Windows omits an empty variable from a child's environment, so the
+        # fake cannot tell "set to empty" from "absent". Record the empty
+        # keys explicitly, which survives on every platform.
+        merges = {**defaults, **status_env}
+        merges["FAKE_EMPTY_KEYS"] = ",".join(
+            k for k, v in status_env.items() if v == ""
+        )
+        env_patch = mock.patch.dict(os.environ, merges)
         env_patch.start()
         self.addCleanup(env_patch.stop)
         script = self.dir / "fake-msstore.py"
@@ -432,11 +439,18 @@ class PublishTests(unittest.TestCase):
             "was_published = 'publish' in log.read_text(encoding='utf-8').split()\n"
             "stream = sys.stderr if os.environ.get('FAKE_STATUS_STREAM') == 'stderr' else sys.stdout\n"
             "fallback = os.environ.get('FAKE_STATUS', 'Submission Status = Published')\n"
+            "def answer(key):\n"
+            "    # A key the test set to '' means print nothing. Windows drops\n"
+            "    # empty variables from a child's environment, so absence has to\n"
+            "    # be distinguishable from emptiness by an explicit marker.\n"
+            "    if os.environ.get('FAKE_EMPTY_KEYS', '').find(key) >= 0:\n"
+            "        return ''\n"
+            "    return os.environ.get(key, fallback)\n"
             "if sub == 'submission' and action == 'status':\n"
             "    key = 'FAKE_POST_STATUS' if was_published else 'FAKE_PRE_STATUS'\n"
-            "    print(os.environ.get(key, fallback), file=stream)\n"
+            "    print(answer(key), file=stream)\n"
             "elif sub == 'publish':\n"
-            "    msg = os.environ.get('FAKE_PUBLISH_STATUS', fallback)\n"
+            "    msg = answer('FAKE_PUBLISH_STATUS')\n"
             "    if msg:\n"
             "        print(msg, file=stream)\n"
             f"    raise SystemExit({int(publish_exit)})\n"

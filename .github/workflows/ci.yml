@@ -41,3 +41,33 @@ jobs:
       # Debian 12 or Ubuntu 22.04. package-agent.sh refuses that artifact.
       - name: Release build (agent, host compile check)
         run: cargo build --release --locked -p ebbtop-agent
+
+  # The Store publisher's suite runs on Windows here, at pull-request time.
+  #
+  # Why this job exists: the publish wrapper is Windows-only code (`cmd.exe /c`
+  # for the npm `msstore.cmd` shim, `%*` argument forwarding, CRLF fixtures) and
+  # it is executed only by store-publish.yml, which runs once per release tag.
+  # Every Windows-specific defect in it therefore surfaced at release time, one
+  # per attempt, after the package had already been built. Two of those were
+  # launcher bugs; one was a fixture whose output parsing differed under
+  # cmd.exe. This job puts the same suite in front of the change instead.
+  #
+  # Cost: windows-latest is billed, but these are seconds (the suite is pure
+  # stdlib and mocks the CLI), and it runs only when the wrapper or its suite
+  # changes, so ordinary Rust PRs do not pay for it.
+  store-publisher-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Store publisher self-tests (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m unittest deploy.windows.msix.test_store_publish -v
+          if ($LASTEXITCODE -ne 0) { throw "store publisher self-tests failed on Windows" }
