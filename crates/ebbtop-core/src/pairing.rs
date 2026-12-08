@@ -515,7 +515,7 @@ mod tests {
             "192.168.1.10",
             "169.254.4.4",
             "100.64.0.1",
-            "100.99.193.22", // the agent's tailnet address shape
+            "100.101.2.3", // a mid-range CGNAT address
             "100.127.255.255",
             "::1",
             "fd7a:115c:a1e0::1", // tailscale ULA
