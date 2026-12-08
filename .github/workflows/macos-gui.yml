@@ -54,7 +54,9 @@ jobs:
         run: cargo test --locked -p ebbtop-gui
 
       - name: Package the bundle and the release zip
-        run: bash deploy/mac/package.sh
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/build/ebbtop --remap-path-prefix=$(rustc --print sysroot)=/rust"
+          bash deploy/mac/package.sh
 
       - name: Upload the bundle artifact
         uses: actions/upload-artifact@v4
