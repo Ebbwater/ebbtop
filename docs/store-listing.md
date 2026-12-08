@@ -15,12 +15,12 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
-Status: the Store serves `EbbTop-0.4.1` for this product (read from the
-catalog on 2026-12-06: `Ebbwater.EbbTop_0.4.1.0_x64__46f4w9xy8kqdr`). The copy
-below is the pack for the **0.4.4** submission, so it is not what the Store
-serves today: read the live listing before reusing a block, because what
-Partner Center holds is what the Store serves. What's new describes the move
-from the Store's 0.4.1 to 0.4.4. Re-derive the served version before quoting
+Status: the Store serves `EbbTop-0.4.4` for this product (read from the
+catalog on 2026-12-08: `Ebbwater.EbbTop_0.4.4.0_x64__46f4w9xy8kqdr`). The copy
+below is the pack prepared for the **0.4.4** submission: read the live
+listing before reusing a block, because what Partner Center holds is what
+the Store serves. At the next submission, What's new must describe the move
+from the Store's 0.4.4. Re-derive the served version before quoting
 it:
 
 ```sh

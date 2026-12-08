@@ -436,16 +436,18 @@ publishing, so a Store install carries a trusted signature and no SmartScreen
 reputation problem. The package is built and certified by the `store-package`
 and `wack-gate` jobs. **The listing is live**:
 [EbbTop in the Microsoft Store](https://apps.microsoft.com/detail/9PJJXH1SBQ23),
-free, in en-US, zh-CN and zh-TW. The Store still serves
-`EbbTop-0.3.2-x64.msix` (`0.3.2.0`): the next submission is `v0.4.1`, which is
-not in the Store until its MSIX is submitted in Partner Center. See
-[the Store listing pack](docs/store-listing.md) for the 0.4.1 submission copy
+free, in en-US, zh-CN and zh-TW. The Store currently serves
+`EbbTop-0.4.4-x64.msix` (`0.4.4.0`), published 2026-12-07. See
+[the Store listing pack](docs/store-listing.md) for the submission copy
 and [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
 
-**Automatic Store publishing is built but off.** A `v*` tag can hand the
-unsigned MSIX to Store product `9PJJXH1SBQ23`. Nothing publishes until the
-owner opts in: create the `store-publish` environment with its credential
-secrets **and** set the repository variable `STORE_PUBLISH_ENABLED=true`.
+**Automatic Store publishing is on.** A `v*` tag hands the
+unsigned MSIX to Store product `9PJJXH1SBQ23`. The `store-publish`
+environment carries the credential secrets and `STORE_PUBLISH_ENABLED=true`
+is set; the automatic path published `0.4.4` on 2026-12-07. From the next
+tag, the same workflow also sets the listing What's new text and re-uploads
+the listing images from this repository before committing the submission
+(see [docs/SIGNING.md](docs/SIGNING.md)).
 
 Publishing runs in its own workflow, `.github/workflows/store-publish.yml`,
 triggered when `windows-build` finishes for a release tag, so a Store problem
