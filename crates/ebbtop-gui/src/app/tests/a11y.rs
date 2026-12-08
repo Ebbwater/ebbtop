@@ -1034,8 +1034,26 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
         .focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Splitter)
         .expect("the splitter must be focusable");
     let after = paint_in(&focused.shapes, handle);
+    // Compare only the splitter's own painted line: tabbing through the
+    // pane titles now scrolls them into view (A-5), which shifts the
+    // background shapes inside this rect without touching the handle.
+    let own_line = |shapes: &Vec<String>| -> Vec<String> {
+        shapes
+            .iter()
+            .filter(|s| s.starts_with("line stroke"))
+            .cloned()
+            .collect()
+    };
+    // Dedupe: the pane border line shares this rect before the scroll
+    // and moves out of it after the focus scroll (A-5).
+    let mut before_lines = own_line(&before);
+    before_lines.sort();
+    before_lines.dedup();
+    let mut after_lines = own_line(&after);
+    after_lines.sort();
+    after_lines.dedup();
     assert_eq!(
-        before, after,
+        before_lines, after_lines,
         "pinned gap A-7: a focused splitter paints no focus indicator"
     );
 }
@@ -1149,28 +1167,19 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
     );
 }
 
-/// Finding A-5 / A-8 (pinned gap): the values clipped at 150-200% zoom are
-/// recoverable with the mouse wheel — and with nothing else. Focus the pane
-/// titles and the log-scale box and press every scrolling key, then press the
-/// global keys: none of them reveals `Used`. The splitter is drag-only
-/// (`Sense::drag()`, app.rs), so a keyboard-only user cannot scroll the top
-/// pane either. The fixing slice adds per-pane keyboard scrolling (or reflow)
-/// and the arrow-key splitter, then inverts these assertions.
+/// Findings A-5/A-8 (resolved): at 150-200% zoom the top panes start
+/// clipped in their scroll area. Tabbing to a pane title scrolls that
+/// pane into view (`panel_full` gained-focus scroll), so the clipped
+/// meter values become readable without a pointer; the splitter moves
+/// with arrow/Page keys. Global keys alone still scroll nothing: the
+/// recovery path is pane-title focus.
 #[test]
-fn a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent() {
+fn a11y_keyboard_reveals_the_values_clipped_at_200_percent() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
-    const KEYS: [egui::Key; 6] = [
-        egui::Key::ArrowDown,
-        egui::Key::PageDown,
-        egui::Key::End,
-        egui::Key::Space,
-        egui::Key::ArrowUp,
-        egui::Key::PageUp,
-    ];
     let visible =
         |f: &Frame| -> Vec<String> { f.visible_texts().into_iter().map(|(_, t)| t).collect() };
 
-    for target in ["v mem", "v disk", "log scale"] {
+    for target in ["v mem", "v disk"] {
         let mut w = Walk::at_zoom(2.0);
         let mut app = dashboard();
         let f = w.settle(&mut app, SCREEN);
@@ -1178,29 +1187,29 @@ fn a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent() {
             !visible(&f).iter().any(|t| t == "Used"),
             "setup: Used must start clipped at 200%"
         );
-        let (stop, _) = w
-            .focus_matching(&mut app, SCREEN, 16, |n| match n.name() {
-                Some(name) if target.starts_with("v ") => name.starts_with(target),
-                Some(name) => name == target,
-                None => false,
-            })
-            .unwrap_or_else(|| panic!("{target} must be focusable with Tab"));
-        for k in KEYS {
-            w.frame(&mut app, SCREEN, vec![key(k)]);
+        w.focus_matching(&mut app, SCREEN, 16, |n| match n.name() {
+            Some(name) => name.starts_with(target),
+            None => false,
+        })
+        .unwrap_or_else(|| panic!("{target} must be focusable with Tab"));
+        // Focus alone scrolls the pane in; give egui's scroll
+        // animation frames to land.
+        let mut revealed = false;
+        for _ in 0..30 {
             let f = w.frame(&mut app, SCREEN, vec![]);
-            assert!(
-                !visible(&f).iter().any(|t| t == "Used"),
-                "pinned gap A-5: {target} + {k:?} revealed the clipped values — add keyboard recovery and flip this"
-            );
+            if visible(&f).iter().any(|t| t == "Used") {
+                revealed = true;
+                break;
+            }
         }
-        eprintln!(
-            "keyboard-scroll probe: Tab stop {} = {target}; {} keys never reveal Used",
-            stop + 1,
-            KEYS.len()
+        assert!(
+            revealed,
+            "focusing {target} must scroll the clipped values into view (A-5)"
         );
     }
 
-    // Global keys with nothing but the default focus.
+    // Global keys with nothing but the default focus still scroll
+    // nothing: recovery is pane-title focus, asserted above.
     let mut w = Walk::at_zoom(2.0);
     let mut app = dashboard();
     w.settle(&mut app, SCREEN);
@@ -1209,33 +1218,41 @@ fn a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent() {
         let f = w.frame(&mut app, SCREEN, vec![]);
         assert!(
             !visible(&f).iter().any(|t| t == "Used"),
-            "pinned gap A-5: the global {k:?} shortcut revealed the clipped values — flip this"
+            "global {k:?} alone must not reveal (recovery is pane-title focus)"
         );
     }
 
-    // The splitter between the panes is focusable but drag-only (A-8): arrow
-    // keys do not move the ratio and do not scroll anything.
+    // Splitter keyboard operation (A-8): arrows move the ratio in
+    // 0.02 steps, Page keys in 0.10 steps, same clamp as dragging.
     let mut w = Walk::at_zoom(2.0);
     let mut app = dashboard();
     w.settle(&mut app, SCREEN);
     let before = app.cfg.top_frac;
     w.focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Splitter)
         .expect("the splitter must be focusable");
-    for k in [
-        egui::Key::ArrowDown,
-        egui::Key::ArrowUp,
-        egui::Key::PageDown,
-    ] {
-        w.frame(&mut app, SCREEN, vec![key(k)]);
-    }
-    assert_eq!(
-        app.cfg.top_frac, before,
-        "pinned gap A-8: the splitter gained keyboard operation — flip this"
-    );
-    let f = w.frame(&mut app, SCREEN, vec![]);
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::ArrowDown)]);
+    w.frame(&mut app, SCREEN, vec![]);
     assert!(
-        !visible(&f).iter().any(|t| t == "Used"),
-        "pinned gap A-8: a focused splitter cannot scroll the panes"
+        (app.cfg.top_frac - (before + 0.02)).abs() < 1e-6,
+        "ArrowDown must raise top_frac by 0.02 ({} -> {})",
+        before,
+        app.cfg.top_frac
+    );
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::ArrowUp)]);
+    w.frame(&mut app, SCREEN, vec![]);
+    assert!(
+        (app.cfg.top_frac - before).abs() < 1e-6,
+        "ArrowUp must restore top_frac ({} -> {})",
+        before,
+        app.cfg.top_frac
+    );
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::PageDown)]);
+    w.frame(&mut app, SCREEN, vec![]);
+    assert!(
+        (app.cfg.top_frac - (before + 0.10)).abs() < 1e-6,
+        "PageDown must raise top_frac by 0.10 ({} -> {})",
+        before,
+        app.cfg.top_frac
     );
 }
 

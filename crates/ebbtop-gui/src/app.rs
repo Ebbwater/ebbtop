@@ -1000,6 +1000,45 @@ impl App {
                             }
                         }
                     }
+                    // Keyboard operation (A-8): arrows move the ratio in
+                    // 2pt steps, Page keys in 10pt steps; same clamp as
+                    // the drag, saved per press. The focus lock filter
+                    // (the slider pattern) keeps arrow-key focus
+                    // navigation from stranding the ratio mid-adjust.
+                    if resp.has_focus() {
+                        resp.ctx.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                resp.id,
+                                egui::EventFilter {
+                                    vertical_arrows: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                        // Consume the keys we act on: egui's arrow-key
+                        // focus navigation would otherwise move focus
+                        // away on the same press and strand the ratio.
+                        let delta = ui.input_mut(|i| {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                                Some(0.10)
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                Some(0.02)
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+                                Some(-0.10)
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                Some(-0.02)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(delta) = delta {
+                            let nf = (self.cfg.top_frac + delta).clamp(0.25, 0.75);
+                            if nf != self.cfg.top_frac {
+                                self.cfg.top_frac = nf;
+                                let _ = store::save_config(&self.cfg);
+                            }
+                        }
+                    }
                     // One config write per drag, on release with the final
                     // fraction — not one serialize + rename per drag frame.
                     if resp.drag_stopped() && self.splitter_dirty {

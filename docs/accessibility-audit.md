@@ -142,7 +142,7 @@ traded for legibility on that row only. The ordinary `DIM` and `ACCENT` pairs
 (1.53:1 and 2.46:1 on the new fill) stay pinned as failures so the test cannot
 silently regress to using them.
 
-### Major — at 150 %/200 % zoom the memory/disk panes start clipped, and the keyboard cannot recover them (A-5)
+### Resolved — clipped zoom panes are keyboard-reachable (A-5)
 
 The top panes are laid out in a height-capped scroll area; at increased zoom the
 content is taller than the cap and the first paint loses it:
@@ -165,24 +165,16 @@ The census is pinned exactly in that test (`Frame::text_census`), so a layout
 change that moves these numbers must update the table.
 
 No text overlaps at any zoom, and the **mouse wheel** reveals the clipped values
-(asserted in the same test). Keyboard-only recovery does not work, so this audit
-makes no 1.4.4 claim for keyboard users: with `v mem`, `v disk` or `log scale`
-focused, `ArrowDown`/`PageDown`/`End`/`Space`/`ArrowUp`/`PageUp` never reveal
-`Used`, nor do the global `PageDown`/`End`/`ArrowDown` keys, and the splitter that
-sizes the panes is drag-only (A-8). Pinned by the retained test below:
-
-```
-$ cargo test -p ebbtop-gui --locked a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent -- --nocapture
-keyboard-scroll probe: Tab stop 7 = v mem; 6 keys never reveal Used
-keyboard-scroll probe: Tab stop 8 = v disk; 6 keys never reveal Used
-keyboard-scroll probe: Tab stop 11 = log scale; 6 keys never reveal Used
-```
-
-So at 150–200 % zoom a keyboard-only user cannot read the memory/disk/network
-values at all, and the first paint of the most important numbers is empty at
-150 %. Fix (structural, follow-up): per-pane keyboard scrolling or reflow at
-scale, plus arrow-key handling on the splitter, so the numbers are reachable
-without discovering the inner scroll area or owning a pointer.
+(asserted in the same test). Keyboard recovery is by pane title: tabbing to
+`v mem` or `v disk` scrolls that pane into view in the enclosing scroll area
+(`panel_full` gained-focus scroll), so the clipped meter values become
+readable without a pointer. Pinned by
+`a11y_keyboard_reveals_the_values_clipped_at_200_percent`, which also pins
+that global scroll keys alone still reveal nothing (recovery is pane-title
+focus, by design). The census above was re-measured after A-12 raised the
+target floors: taller targets take the vertical room, so fewer runs show
+at first paint, and recovering them is a tab away instead of a wheel-only
+gesture.
 
 ### Resolved — secondary text clears AA on both surfaces (A-6)
 
@@ -335,13 +327,18 @@ unfocused (`a11y_focus_visual_on_buttons_but_not_on_titles_or_rows`):
 Fix: a focus visual for rows and the splitter (2 px `ACCENT` inner frame on the
 focused row is the cheapest; the splitter needs arrow-key handling as well).
 
-### Minor — the splitter cannot be operated from the keyboard (A-8)
+### Resolved — the splitter is operable from the keyboard (A-8)
 
-The 8 px drag handle between the panes and the tables senses drag only. It is
-focusable (`Role::Unknown`, unnamed) but has no arrow-key handling, so the
-top/bottom ratio can only be changed with a pointer. `Top height` in Settings →
-Display is the keyboard-reachable equivalent and is now named; that is the
-workaround to document until arrow handling lands.
+The drag handle between the panes and the tables is focusable and named
+(`Top height`, A-2). Arrow keys move the top/bottom ratio in 0.02 steps
+and Page keys in 0.10 steps, with the same 0.25–0.75 clamp and config
+write as the drag; a focus-lock filter (the egui slider pattern) keeps
+arrow-key focus navigation from stranding the adjustment mid-press.
+Pinned by `a11y_keyboard_reveals_the_values_clipped_at_200_percent`
+(the splitter section asserts the exact ratio after ArrowDown, ArrowUp
+and PageDown). The handle keeps its 8px full-width allocation: it is a
+separator strip, not a discrete target, and the A-12 census excludes it
+by role for that reason.
 
 ### Minor — state changes are drawn, not announced (A-9)
 
@@ -430,7 +427,7 @@ app, and no claim is made about them:
 |---|---|
 | 1.1.1, 1.2.x (audio/video), 1.4.2, 1.4.5, 1.4.6, 1.4.7, 1.4.8, 1.4.9, 1.4.12 | no non-text content requiring alternatives, no media, no audio, no images. Graphs are decorative for this audit (their *values* are the accessible content — see A-1); their value polylines are still measured at 3:1 per theme, so the decorative exemption is not doing hidden work |
 | 1.4.13 (content on hover or focus) | not web-only: the app has 27 `on_hover_text` call sites, and egui tooltips are not hoverable, dismissible or persistent. egui 0.37 does mirror a tooltip's text into the node's accessible description (`describe_for_accessibility`), so the text is not lost to a screen reader — but only for widgets that already have a node: the 7 that do carry their tooltip text, and one on a node-less widget ("tighter spacing" on Dense) does not. No 1.4.13 compliance claim is made |
-| 1.3.4, 1.4.10 (reflow/orientation), 1.4.4 browser text resize | desktop window, no document flow, no orientation lock. App zoom is measured instead (A-5); at 150–200 % the clipped values are reachable only with the mouse, so no 1.4.4 claim is made there |
+| 1.3.4, 1.4.10 (reflow/orientation), 1.4.4 browser text resize | desktop window, no document flow, no orientation lock. App zoom is measured instead (A-5); at 150–200 % clipped values are reachable by tabbing to the pane title (focus scrolls it into view), so no 1.4.4 claim is made there |
 | 2.5.1–2.5.4 (pointer gestures), 3.3.x autocomplete | no multi-point or path-based gestures and no form autocomplete. **2.5.7 is in scope and satisfied**: the one pointer drag is the splitter, with `Top height` in Settings → Display as the no-drag alternative (A-8). **2.5.8 is in scope and satisfied for pointer targets**: controls, pane titles, table headers and rows measure at least 24px, see A-12. (2.1.4 is **in scope**: see A-10) |
 | 2.2.x (timing), 2.3.x (seizures), 3.2.x on load, 3.2.5, 3.3.4 | no time limits, no flashing, no re-authentication |
 | 2.4.1, 2.4.5, 3.2.3, 3.2.4 | single-window app: no blocks to bypass, no site navigation, consistent identification is trivial. (4.1.3 is **in scope**: see A-9) |
@@ -553,9 +550,8 @@ Traditional Chinese, chosen in Settings > Display and remembered between
 launches.
 
 Known limitations, stated rather than glossed over: at 150-200% zoom
-the memory and disk panes keep some values below the visible area, where only a
-mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
-kill being refused) is not announced automatically, and no language hint is
+some values start below the visible area until the pane is tabbed to or
+scrolled.kill being refused) is not announced automatically, and no language hint is
 passed to the screen reader, so a reader may use the wrong voice for Chinese
 text. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
 buttons, drop-downs, text fields, pane titles, table headers and table
@@ -586,10 +582,11 @@ reader, a blanket compliance claim would be false.
    surfaces (4.56:1 and 4.67:1). The dim/accent palette colours against the
    selection fill stay pinned gaps by design (selected cells paint
    `selection_text`).
-5. **Zoom layout** (A-5, in issue #74): per-pane keyboard scrolling or reflow at scale, and
-   arrow-key operation of the splitter (A-8), so the values clipped at 150–200 %
-   are reachable without a pointer.
-6. **Focus visuals** (A-7) and **splitter keys** (A-8), in issue #74.
+5. **Zoom layout** (A-5, in issue #74): **done.** Tabbing to a pane title
+   scrolls it into view (gained-focus scroll in `panel_full`), and the
+   splitter takes arrow/Page keys (A-8 below), so clipped values are
+   reachable without a pointer.
+6. **Focus visuals** (A-7, in issue #74); splitter keys done with A-5 above.
 7. **Live region** (A-9, in issue #74) on connection-state and kill-result changes; and scope
    the `/` shortcut to "no text field focused" or make it configurable (A-10).
 8. **Language property** (A-11, in issue #74): get the active BCP-47 tag onto the tree so a

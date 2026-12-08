@@ -474,6 +474,15 @@ fn panel_full(
             if *open {
                 add(ui);
             }
+            if resp.gained_focus() {
+                // Keyboard recovery (A-5): tabbing to this pane scrolls
+                // it into view in the enclosing scroll area, clipped
+                // meter values included, instead of leaving them
+                // wheel-only. One-shot on gained focus, so wheel
+                // scrolling away from a focused pane is not fought.
+                let content_rect = ui.min_rect();
+                ui.scroll_to_rect(content_rect, None);
+            }
         });
 }
 
