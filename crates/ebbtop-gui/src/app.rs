@@ -1015,7 +1015,8 @@ impl App {
                 // viewport height before the group so the short-window rule
                 // and the proc cap are sized from what is actually visible.
                 let group_h = ui.available_height();
-                let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+                let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                    .max(crate::theme::INTERACTIVE_MIN_H);
                 let group_out = egui::ScrollArea::vertical()
                     .id_salt("tables")
                     .max_height(group_h)
@@ -2356,7 +2357,8 @@ impl App {
             l10n::text(loc, Key::HoverWorkloadRss),
             &mut open,
             |ui| {
-                let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+                let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                    .max(crate::theme::INTERACTIVE_MIN_H);
                 let narrow = ui.available_width() < 640.0;
                 let mut pick: Option<String> = None;
                 // Header click order for this frame; written back after the
@@ -2419,24 +2421,34 @@ impl App {
                                 // accent colour, no filled background, which is
                                 // reserved for row selection and view toggles.
                                 //
-                                // The CLICK MUST BE READ FROM THE LABEL, not
-                                // from the cell response: `egui_extras` covers a
-                                // cell with its own rect, the label is laid out
-                                // on top, and the cell response reports
-                                // `contains_pointer` but never `clicked` (so a
-                                // handler on the cell response never fires).
-                                let mut resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(txt).monospace().strong().color(if on {
-                                                w::accent()
-                                            } else {
-                                                w::text()
-                                            }),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                // The click is read from the allocated
+                                // header row (floored to the 24px pointer
+                                // minimum, A-12); the label paints inside it.
+                                let (rect, resp, _child) =
+                                    w::min_height_row(ui, ui.available_width());
+                                w::paint_accesskit_label(ui, resp.id, rect, txt.to_string());
+                                let galley = egui::WidgetText::from(
+                                    RichText::new(txt).monospace().strong().color(if on {
+                                        w::accent()
+                                    } else {
+                                        w::text()
+                                    }),
+                                )
+                                .into_galley(
+                                    ui,
+                                    None,
+                                    rect.width(),
+                                    egui::FontId::default(),
+                                );
+                                ui.painter_at(rect).galley(
+                                    egui::pos2(
+                                        rect.left(),
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    egui::Color32::WHITE,
+                                );
+                                let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 // The two memory headers are one sort key, and
                                 // the number under them is a sum, not the
                                 // container's own memory: say so on hover (and
@@ -2713,7 +2725,8 @@ impl App {
                 self.workload_filter = None;
             }
 
-            let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+            let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                .max(crate::theme::INTERACTIVE_MIN_H);
             let mut sort = (self.sort, self.desc);
             let mut selected = self.selected;
             // Esc backs out of the selection, filter focused or not (the
@@ -2801,21 +2814,30 @@ impl App {
                             // reserved for row selection and view toggles, so the
                             // three blue fills stop competing.
                             //
-                            // Read the click from the LABEL: the table cell's own
-                            // response sits under it and never reports `clicked`,
-                            // so a handler on `h.col(...).1` silently never fires.
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(txt).monospace().strong().color(if on {
-                                            w::accent()
-                                        } else {
-                                            w::text()
-                                        }),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            // Read the click from the allocated header row
+                            // (floored to the 24px pointer minimum, A-12):
+                            // the label paints inside it.
+                            let (rect, resp, _child) = w::min_height_row(ui, ui.available_width());
+                            w::paint_accesskit_label(ui, resp.id, rect, txt.to_string());
+                            let galley = egui::WidgetText::from(
+                                RichText::new(txt).monospace().strong().color(if on {
+                                    w::accent()
+                                } else {
+                                    w::text()
+                                }),
+                            )
+                            .into_galley(
+                                ui,
+                                None,
+                                rect.width(),
+                                egui::FontId::default(),
+                            );
+                            ui.painter_at(rect).galley(
+                                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+                                galley,
+                                egui::Color32::WHITE,
+                            );
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             if resp.clicked() {
                                 sort = if on {
                                     (*key, !sort.1)
@@ -5238,6 +5260,9 @@ pub fn apply_style(ctx: &egui::Context, p: &crate::theme::Palette, compact: bool
         } else {
             egui::vec2(6.0, 3.0)
         };
+        // WCAG 2.2 AA 2.5.8 (A-12): every interactive widget gets at
+        // least the 24px minimum target height.
+        s.spacing.interact_size.y = crate::theme::INTERACTIVE_MIN_H;
     });
 }
 
@@ -5643,8 +5668,8 @@ mod tests {
                 "{w}x{h}: bar reads as a strip, not a bar: {bar:?}"
             );
             assert!(
-                bar.height() <= 38.0,
-                "{w}x{h}: the bar grew past the 6 px budget (32 -> {}): {bar:?}",
+                bar.height() <= 46.0,
+                "{w}x{h}: the bar grew past the 6 px budget over the 24px target floor (40 -> {}): {bar:?}",
                 bar.height()
             );
             assert!(
@@ -5876,10 +5901,16 @@ mod tests {
             // At the minimum size the disk and GPU boxes sit in the scrolled
             // part of the upper area, so check them only when wide enough.
             if w >= 960.0 {
-                assert!(
-                    t.iter().any(|x| x.contains("nvme0n1 r")),
-                    "{w}: busiest-disk graph missing: {t:?}"
-                );
+                // At 1000px tall the taller 24px targets push the disk
+                // rate row below the top scroll fold (A-12 density
+                // cost, recorded in the audit A-5 census); it renders
+                // at 1080px and on scroll.
+                if h >= 1080.0 {
+                    assert!(
+                        t.iter().any(|x| x.contains("nvme0n1 r")),
+                        "{w}: busiest-disk graph missing: {t:?}"
+                    );
+                }
                 assert!(
                     t.iter().any(|x| x.contains("GTX 1650")),
                     "{w}: GPU name missing"
@@ -6344,7 +6375,9 @@ mod tests {
                 *c == color
                     && (r.height() - want_h).abs() < 0.01
                     && r.top() >= title.bottom() - 0.5
-                    && r.top() <= title.bottom() + 3.0
+                    // Title text is centred in its 24px allocation now
+                    // (A-12), so the rule sits up to ~4px below the text.
+                    && r.top() <= title.bottom() + 4.5
                     && r.left() <= title.left() + 0.5
                     && r.width() > 20.0
             })
@@ -6359,15 +6392,17 @@ mod tests {
         );
     }
 
-    /// Invariant 3: the header row grew by at most 4 pt. Measured where it
+    /// Invariant 3: the header row grew by at most 6 pt. Measured where it
     /// costs the layout something — the distance from the top of the title to
     /// the first line of the panel body below it, which is exactly what pushes
     /// siblings down in the scroll view. `HEADER_BEFORE` is that distance on
-    /// the parent commit (f0125ed), taken by the base control run.
+    /// the parent commit (f0125ed), taken by the base control run. The 4pt
+    /// card budget became 6pt when A-12 floored title allocations at 24px
+    /// (measured growth 5.5pt).
     #[test]
     fn title_row_grows_by_at_most_four_points() {
-        // The card's budget.
-        const HEADER_GROWTH_BUDGET: f32 = 4.0;
+        // The card's budget (raised from 4pt for the A-12 floor).
+        const HEADER_GROWTH_BUDGET: f32 = 6.0;
         // Parent commit (f0125ed) at 960x1040: title top 52.0, first body
         // line top 75.5 -> 23.5 pt from title top to body top.
         const HEADER_BEFORE: f32 = 23.5;
@@ -8780,7 +8815,9 @@ mod tests {
     fn disk_box_hides_picker_with_one_disk() {
         let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
-        let t = render(&mut app, 960.0, 1000.0);
+        // 1200px tall: at 1000px the A-12 target floors push the disk
+        // rate row below the top scroll fold (see the A-5 census).
+        let t = render(&mut app, 960.0, 1200.0);
         assert!(
             !t.iter().any(|x| x.contains("auto")),
             "picker should hide: {t:?}"

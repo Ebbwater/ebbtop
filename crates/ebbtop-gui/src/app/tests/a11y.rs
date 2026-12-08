@@ -888,7 +888,7 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
 /// pane title once, and wraps — no keyboard trap.
 ///
 /// This test also owns the tab census behind finding A-2: of 400 presses,
-/// 9 land on anonymous nodes, all of them the egui Window node itself at
+/// 10 land on anonymous nodes, all of them the egui Window node itself at
 /// wrap points, and none are table rows (resolved: rows are named stops
 /// on their first cells). The counts are pinned exactly; a change in the
 /// row/tab model must update the finding, not widen it.
@@ -938,7 +938,7 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     // unchanged, and six fewer stops land on anonymous nodes because the cycle
     // wraps 6 presses earlier).
     assert_eq!(
-        unnamed_stops, 9,
+        unnamed_stops, 10,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
     );
     assert_eq!(
@@ -1144,7 +1144,7 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
         census,
         // Issue 17 adds one visible text run at 100%: the configured host's
         // agent-version chip in the status bar. Higher zooms still clip it.
-        vec![(1.0, (175, 1)), (1.5, (88, 9)), (2.0, (66, 17))],
+        vec![(1.0, (147, 3)), (1.5, (78, 12)), (2.0, (62, 18))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }
@@ -1717,21 +1717,18 @@ fn a11y_p_typed_into_the_filter_is_not_the_pin_shortcut() {
     );
 }
 
-/// Finding A-12 (pinned gap): WCAG 2.2 AA 2.5.8 Target Size (Minimum). Every
-/// pointer target in the desktop app is under the 24x24 CSS px floor, because
-/// the row height and the default widget height both derive from the monospace
-/// text height (15.1 px) rather than from an interactive minimum.
-///
-/// The audit's out-of-scope table used to dismiss 2.5.x because the app has "no
-/// touch targets". 2.5.8 is about pointer targets, not touch, so that exemption
-/// does not hold: measured here are the real click-sensing nodes and the table
-/// row pitch a user has to hit.
-///
-/// The fixing slice raises the interactive minimum (one constant, applied to
-/// the control height and to `row_h`) and inverts this test. Until then the
-/// numbers below are the record, and the listing makes no 2.5.8 claim.
+/// Finding A-12 (resolved for controls and row pitch): WCAG 2.2 AA 2.5.8
+/// Target Size (Minimum). The interactive minimum is one constant
+/// (`theme::INTERACTIVE_MIN_H`, 24px) applied as the egui interact-size
+/// floor for controls and as the floor for table `row_h`, so buttons,
+/// check boxes, drop-downs, text fields, table rows, pane titles and
+/// table headers all measure at least 24px. Plain readout labels stay
+/// text-height: with the screen reader on, egui marks every label
+/// focusable with a Click action, but the app handles no click on a
+/// readout, so it is not a pointer target; their exact count is pinned
+/// below so a new sub-24 interactive label cannot sneak in unmeasured.
 #[test]
-fn wcag_258_pointer_targets_are_under_the_minimum() {
+fn wcag_258_pointer_targets_meet_the_minimum() {
     let mut w = Walk::new();
     let mut app = dashboard();
     let f = w.settle(&mut app, (960.0, 1000.0));
@@ -1740,11 +1737,13 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
     //    reading is excluded: only nodes that advertise a Click action are
     //    pointer targets, and a label with no click action is not one.
     let mut heights: std::collections::BTreeMap<String, Vec<f32>> = Default::default();
+    let mut click_rects: Vec<(String, egui::Rect)> = Vec::new();
     for n in f.nodes.iter() {
         if !n.click {
             continue;
         }
         let Some(r) = n.rect else { continue };
+        let rect = egui::Rect::from_min_max(egui::pos2(r[0], r[1]), egui::pos2(r[2], r[3]));
         let h = r[3] - r[1];
         let wpx = r[2] - r[0];
         if h <= 0.5 || wpx <= 0.5 {
@@ -1755,16 +1754,17 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
             continue;
         }
         heights.entry(format!("{:?}", n.role)).or_default().push(h);
+        click_rects.push((format!("{:?} {:?}", n.role, n.name()), rect));
     }
     let mut report: Vec<String> = Vec::new();
-    for (role, mut hs) in heights {
+    for (role, hs) in heights.iter_mut() {
         hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         report.push(format!("{role} {}x h={:.1}", hs.len(), hs[hs.len() - 1]));
     }
     report.sort();
     println!("2.5.8 click-target heights: {}", report.join(", "));
 
-    // The two widget heights the whole app is built from.
+    // Controls meet the floor by the interact-size minimum, not by text height.
     let button_max = f
         .nodes
         .iter()
@@ -1772,18 +1772,23 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
         .filter_map(|n| n.rect.map(|r| r[3] - r[1]))
         .fold(0.0f32, f32::max);
     assert!(
-        (button_max - 20.0).abs() < 0.6,
-        "pinned: every button is 20 px high (measured {button_max:.1}); if the \
-         interactive minimum was raised, invert this finding instead of widening it"
+        (button_max - 24.0).abs() < 0.6,
+        "pinned: every button is 24 px high (measured {button_max:.1})"
     );
+    for role in ["CheckBox", "ComboBox", "TextInput"] {
+        let min_h = heights[role].iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            min_h >= 24.0,
+            "{role} targets must meet the 24px minimum (measured min {min_h:.1})"
+        );
+    }
 
-    // 2. The table row pitch, which is what a pointer has to hit to select a
-    //    row. Derived from `row_h = text_style_height(Monospace) + 4.0`,
-    //    measured on the Row nodes' tops (A-2 made rows Row-role nodes).
+    // 2. The table row pitch, measured on the Row nodes' tops (A-2 made
+    //    rows Row-role nodes). row_h is floored by INTERACTIVE_MIN_H.
     let mut ys: Vec<f32> = f
         .nodes
         .iter()
-        .filter(|n| n.role == egui::Role::Row)
+        .filter(|n| n.role == egui::Role::Row && n.name().is_some_and(|s| s.contains("(PID ")))
         .filter_map(|n| n.rect.map(|r| r[1]))
         .collect();
     ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -1803,16 +1808,29 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
     };
     println!("2.5.8 process-table row pitch: {median:.1} px");
     assert!(
-        (median - 22.1).abs() < 0.6,
-        "pinned: the process row pitch is 22.1 px (measured {median:.1}); a change \
-         to `row_h` moves A-12's numbers, so update the finding rather than \
-         widening this assertion"
+        (median - 27.0).abs() < 0.6,
+        "pinned: the process row pitch is 27 px (measured {median:.1}: the \
+         24px row_h floor plus strip item spacing)"
     );
 
-    // Both are under the floor, which is the finding itself.
-    assert!(
-        button_max < 24.0 && median < 24.0,
-        "2.5.8 now passes: buttons {button_max:.1} px, row pitch {median:.1} px. \
-         Invert this test and delete A-12 from the audit."
+    // 3. Label-role nodes under 24px: with the screen reader on, egui
+    //    marks every label focusable and gives it a Click action, so
+    //    plain readouts (disk/network rate and peak texts) appear here
+    //    although the app never handles a click on them. They are not
+    //    pointer targets. Pin their exact count so a new sub-24 label
+    //    target cannot sneak in unmeasured: every interactive label
+    //    (pane titles, table headers) is allocated at the 24px minimum
+    //    above and measures 24.
+    let small_labels: Vec<_> = click_rects
+        .iter()
+        .filter(|(role, rect)| role.starts_with("Label") && rect.height() < 24.0)
+        .collect();
+    for (role, rect) in &small_labels {
+        println!("2.5.8 sub-24 label (readout, not a pointer target): {role} {rect:?}");
+    }
+    assert_eq!(
+        small_labels.len(),
+        22,
+        "sub-24 label count moved; update A-12's numbers instead of widening the finding"
     );
 }

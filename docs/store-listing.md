@@ -673,9 +673,9 @@ the memory and disk panes keep some values below the visible area, where only a
 mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
 kill being refused) is not announced automatically, and no language hint is
 passed to the screen reader, so a reader may use the wrong voice for Chinese
-text. Controls are drawn compact: buttons, drop-downs and table rows are about
-20 to 22 pixels high, under the 24-pixel pointer target WCAG 2.2 asks for, so
-this app does not claim that criterion. Each limitation above is a recorded gap
+text. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+buttons, drop-downs, text fields, pane titles, table headers and table
+rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 

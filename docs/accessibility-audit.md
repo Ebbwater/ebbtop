@@ -67,9 +67,9 @@ role and the existing `Top height` label.
 
 Measured after the fix: every Row node named with finite non-empty bounds,
 0 focusable anonymous row stops, and the 400-press census moved from 319
-unnamed stops (314 of them table rows, wrap at press 143) to 9 unnamed
+unnamed stops (314 of them table rows, wrap at press 143) to 10 unnamed
 stops, all of them the egui Window node itself at wrap points (wrap at
-press 42). Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
+press 39). Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
 the census assertions in `a11y_tab_order_starts_in_the_status_bar_and_wraps`.
 
 Documented tab order (dashboard, no selection), 13 named stops before the table:
@@ -152,14 +152,14 @@ cargo test -p ebbtop-gui --locked a11y_zoom_paints_no_overlapping_text_and_keeps
 ```
 
 ```
-zoom census (visible, clipped): [(1.0, (175, 1)), (1.5, (88, 9)), (2.0, (66, 17))]
+zoom census (visible, clipped): [(1.0, (147, 3)), (1.5, (78, 12)), (2.0, (62, 18))]
 ```
 
 | Zoom | Visible text runs | Fully clipped | Overlapping |
 |---|---|---|---|
-| 100 % | 175 | 1 | 0 |
-| 150 % | 88 | 9 (`Used`, `Swap`, `nvme0n1`, their values) | 0 |
-| 200 % | 66 | 17 (`Load`, `VRAM`, mem/swap/disk totals) | 0 |
+| 100 % | 147 | 3 | 0 |
+| 150 % | 78 | 12 | 0 |
+| 200 % | 62 | 18 | 0 |
 
 The census is pinned exactly in that test (`Frame::text_census`), so a layout
 change that moves these numbers must update the table.
@@ -284,37 +284,34 @@ because their direction is unchanged. Pinned per theme by
 polyline stops (the fixed-colour line at 45%, the per-point `heat()` line at
 35%) against the page and a panel in every shipped theme.
 
-### Blocker for a 2.2 claim — every pointer target is under 24x24 (A-12)
+### Resolved — pointer targets meet the 24x24 minimum (A-12)
 
 WCAG 2.2 AA **2.5.8 Target Size (Minimum)** asks for a 24x24 CSS px pointer
 target, or enough spacing that a 24 px circle on its centre clears its
-neighbours. The app's interactive minimum is the monospace text height plus
-padding, so nothing reaches it:
+neighbours. One constant now carries the floor: `theme::INTERACTIVE_MIN_H`
+(24px) is the egui interact-size minimum for controls and the floor for
+table `row_h` at its three sites, and pane titles and table headers
+allocate at least that height. Measured after the fix:
 
 ```
-cargo test -p ebbtop-gui --locked wcag_258_pointer -- --nocapture
+cargo test -p ebbtop-gui --locked wcag_258_pointer_targets_meet_the_minimum -- --nocapture
 ```
 
 ```
-2.5.8 click-target heights: Button 4x h=20.0, CheckBox 1x h=20.0,
-  ComboBox 1x h=20.0, Label 42x h=17.0, TextInput 1x h=20.0
-2.5.8 process-table row pitch: 22.1 px
+2.5.8 click-target heights: Button 4x h=24.0, CheckBox 1x h=24.0,
+  ComboBox 1x h=24.0, Label 42x h=24.0, TextInput 1x h=24.0
+2.5.8 process-table row pitch: 27.0 px
 ```
 
-| Target class | Measured | Floor |
-|---|---|---|
-| Buttons, check boxes, drop-downs, text inputs | 20.0 px high | 24 |
-| Clickable sort headers (`Label`, `Sense::click`) | 17.0 px high | 24 |
-| Process / workload table rows (`row_h` = 15.1 + 4.0) | 22.1 px pitch | 24 |
-
-This is one constant, not 200 call sites: `row_h` is
-`ui.text_style_height(&egui::TextStyle::Monospace) + 4.0` at three sites, and the
-widget height comes from the same style. The audit previously exempted 2.5.x as
-"no touch targets", which does not apply: 2.5.8 is about the pointer, and every
-control here is a pointer target. Pinned by
-`wcag_258_pointer_targets_are_under_the_minimum`, which prints the census and
-asserts both the 20 px widget height and the 22.1 px pitch, so raising the
-minimum flips it rather than leaving a stale claim.
+(The pitch is the 24px `row_h` floor plus strip item spacing. The
+taller targets cost density: the A-5 zoom census at 100% drops from
+175 to 147 visible runs, and the disk rate row sits below the top
+scroll fold at 1000px window height. Plain readout labels stay
+text-height and are not pointer targets: the app
+handles no click on them, although egui marks labels focusable with a
+Click action when a screen reader is on. Their exact count (22 in the
+dashboard fixture) is pinned in the same test so a new sub-24
+interactive label cannot sneak in unmeasured.
 
 2.5.7 (Dragging Movements) *is* satisfied: the pane splitter is drag-only
 (A-8), but `Top height` in Settings → Display changes the same ratio without a
@@ -560,9 +557,9 @@ the memory and disk panes keep some values below the visible area, where only a
 mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
 kill being refused) is not announced automatically, and no language hint is
 passed to the screen reader, so a reader may use the wrong voice for Chinese
-text. Controls are drawn compact: buttons, drop-downs and table rows are about
-20 to 22 pixels high, under the 24-pixel pointer target WCAG 2.2 asks for, so
-this app does not claim that criterion. Each limitation above is a recorded gap
+text. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+buttons, drop-downs, text fields, pane titles, table headers and table
+rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
@@ -598,6 +595,8 @@ reader, a blanket compliance claim would be false.
 8. **Language property** (A-11, in issue #74): get the active BCP-47 tag onto the tree so a
    screen reader switches voice with the UI language. Needs an egui-side change
    or a post-pass over the AccessKit update.
-9. **Pointer target size** (A-12, issue #73): raise the interactive minimum to 24 px (one
-   constant: the widget height and `row_h`), or record 2.5.8 as a named gap and
-   stop implying WCAG 2.2 AA for pointer use.
+9. **Pointer target size** (A-12, issue #73): **done.** One constant
+   (`INTERACTIVE_MIN_H`, 24px) floors the widget height and `row_h`;
+   controls, titles, headers and rows measure at least 24px (pitch 27px
+   with strip spacing). Readout labels are not pointer targets and stay
+   text-height, pinned by count.
