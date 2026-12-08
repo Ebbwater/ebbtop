@@ -588,13 +588,13 @@ fn a11y_table_rows_and_splitter_have_no_role_or_name() {
     );
 }
 
-/// Finding A-1 (pinned gap): `w::meter` and `w::cpu_bar_cell` paint their label
-/// and value with `painter.galley`, which never creates an AccessKit node. A
-/// screen reader therefore cannot read the dashboard's numbers: per-core CPU,
-/// load, VRAM, memory/swap/disk totals and every row's CPU%. The fixing slice
-/// exposes those strings and inverts this assertion.
+/// Finding A-1 (resolved): `w::meter` and `w::cpu_bar_cell` paint their label
+/// and value with `painter.galley`, and each painted widget attaches a
+/// named Label node carrying the same words (`paint_accesskit_label` in
+/// widgets.rs). Every painted string in the dashboard fixture must be
+/// present in the tree; a new painted-only string fails here by name.
 #[test]
-fn a11y_painted_metrics_are_not_in_the_tree() {
+fn a11y_painted_metrics_are_in_the_tree() {
     let mut w = Walk::new();
     let mut app = dashboard();
     let f = w.settle(&mut app, (960.0, 1000.0));
@@ -615,49 +615,9 @@ fn a11y_painted_metrics_are_not_in_the_tree() {
     missing.sort();
     missing.dedup();
 
-    /// What the painted widgets draw and the tree cannot see.
-    const PAINTED_ONLY: &[&str] = &[
-        "0.1",
-        "1.0 GiB / 4.0 GiB",
-        "1.0 GiB / 8.0 GiB",
-        "11%",
-        "12.0 GiB / 32.0 GiB",
-        "127.5",
-        "18%",
-        "25%",
-        "32%",
-        "37%",
-        "39%",
-        "4%",
-        "46%",
-        "512 GiB / 1.0 TiB",
-        "69%",
-        "76%",
-        "83%",
-        "87.5",
-        "90%",
-        "97%",
-        "C0",
-        "C1",
-        "C10",
-        "C11",
-        "C2",
-        "C3",
-        "C4",
-        "C5",
-        "C6",
-        "C7",
-        "C8",
-        "C9",
-        "Load",
-        "Swap",
-        "Used",
-        "VRAM",
-    ];
-    let want: Vec<String> = PAINTED_ONLY.iter().map(|s| s.to_string()).collect();
-    assert_eq!(
-        missing, want,
-        "the painted-only inventory moved; update the finding, do not widen it"
+    assert!(
+        missing.is_empty(),
+        "painted strings are missing from the accessibility tree (A-1): {missing:?}"
     );
 
     // Everything else that is painted is exposed: the words a sighted user

@@ -39,32 +39,19 @@ in the a11y module).
 
 ## Findings by severity
 
-### Blocker — a screen reader cannot read the dashboard's numbers (A-1)
+### Resolved — a screen reader can read the dashboard's numbers (A-1)
 
-`w::meter` and `w::cpu_bar_cell` paint their label and value with
-`painter.galley`, which never creates an AccessKit node, so the resource panes
-are silent: per-core CPU (C0…C11 and their %), load average, GPU load, VRAM,
-memory/swap totals, disk usage, network rate, and every row's CPU% cell.
-
-Measured inventory (36 distinct strings painted, absent from the tree):
-
-```
-cargo test -p ebbtop-gui --locked a11y_painted_metrics_are_not_in_the_tree
-```
-
-```
-"0.1", "1.0 GiB / 4.0 GiB", "1.0 GiB / 8.0 GiB", "11%", "12.0 GiB / 32.0 GiB",
-"127.5", "18%", "25%", "32%", "37%", "39%", "4%", "46%", "512 GiB / 1.0 TiB",
-"69%", "76%", "83%", "87.5", "90%", "97%", "C0"…"C11", "Load", "Swap", "Used",
-"VRAM"
-```
-
-Everything drawn through egui widgets *is* exposed (labels, pane titles, table
-cells, badges, dialog text), so the gap is confined to the two painted widgets.
-Fix: expose each meter/bar as a named node (`Context::accesskit_node_builder`,
-`Role::Label`/`Meter`, `set_label`/`set_numeric_value`) or wrap the text in a
-`Label` the way the rest of the UI does. The test flips from "absent" to
-"present" when the values are exposed.
+`w::meter` and `w::cpu_bar_cell` still paint with `painter.galley`, and each
+now attaches a Label node (`paint_accesskit_label` in widgets.rs) carrying
+the same words: the meter as "<label>: <value>", the CPU% cell as its
+percentage, with bounds mirroring the painted rect. The measured inventory
+that was absent (36 distinct strings: per-core C0…C11 and their %, load
+average, GPU load, VRAM, memory/swap totals, disk usage, network rate, and
+every row's CPU% cell) is present in the tree now;
+`a11y_painted_metrics_are_in_the_tree` asserts the missing set is empty, so
+a new painted-only string fails by name. Everything drawn through egui
+widgets was already exposed, so the gap was confined to these two painted
+widgets.
 
 ### Blocker — table rows are anonymous, unlocated, and dominate the tab order (A-2)
 
@@ -577,8 +564,7 @@ launches.
 
 Known limitations, stated rather than glossed over: the process table's rows are
 not yet announced individually by screen readers (the row data is read cell by
-cell), the painted resource gauges (per-core CPU, memory/swap/disk totals, GPU
-and network values) are not yet exposed to screen readers, and at 150-200% zoom
+cell), and at 150-200% zoom
 the memory and disk panes keep some values below the visible area, where only a
 mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
 kill being refused) is not announced automatically, and no language hint is
@@ -590,16 +576,18 @@ with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant", or "screen-reader
-friendly" until A-1 and A-2 are fixed: with the gauges and the table rows
-invisible to a reader, a blanket compliance claim would be false.
+friendly" until A-2 is fixed: with the table rows invisible to a
+reader, a blanket compliance claim would be false.
 
 ## Follow-up slices this audit asks for
 
 1. **Rows** (A-2, issue #72): role, name, selection state, bounds and a focus
    model for process and workload rows; delete
    `a11y_table_rows_and_splitter_have_no_role_or_name`.
-2. **Painted gauges** (A-1, issue #71): expose meter values as nodes; flip
-   `a11y_painted_metrics_are_not_in_the_tree`.
+2. **Painted gauges** (A-1, issue #71): **done.** Each meter/bar attaches a
+   named Label node (`paint_accesskit_label`);
+   `a11y_painted_metrics_are_in_the_tree` asserts every painted string is
+   present.
 3. **Dialog focus** (A-3): **done.** The kill confirm focuses `Send TERM` on
    open (84 → 0) and Settings focuses its active tab (10 → 0); both prove focus
    can still leave the dialog afterwards.
