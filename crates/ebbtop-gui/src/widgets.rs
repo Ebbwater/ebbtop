@@ -239,10 +239,30 @@ pub fn graph_with_gaps(
     rect
 }
 
+/// Attach a Label node carrying `text` to a painted rect's response, so
+/// widgets that paint with `painter.galley` (which never creates an
+/// AccessKit node) still expose their words to a screen reader. Bounds
+/// mirror `Response::fill_accesskit_node_common`; hover-sensed painted
+/// widgets are not focusable or clickable, so no actions are added.
+fn paint_accesskit_label(ui: &Ui, id: egui::Id, rect: Rect, text: String) {
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        // egui's own Label-role nodes carry their text as the value
+        // (Response::fill_accesskit_node_from_widget_info); mirror that.
+        node.set_value(text);
+        node.set_bounds(egui::accesskit::Rect {
+            x0: rect.min.x.into(),
+            y0: rect.min.y.into(),
+            x1: rect.max.x.into(),
+            y1: rect.max.y.into(),
+        });
+    });
+}
+
 /// Horizontal meter with left label and right text, e.g. "Used [#####   ] 12.3 GiB".
 pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Color32>) {
     let h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     // Measure both texts first; the bar takes what is left between them.
@@ -266,6 +286,16 @@ pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Col
     let ly = rect.center().y - lg.size().y / 2.0;
     p.galley(pos2(rect.left(), ly), lg, dim());
     p.galley(pos2(rect.right() - rg.size().x, ly), rg, text());
+    // The painted words are the reading: expose label and value as one
+    // named node ("Used: 12.0 GiB / 32.0 GiB") or the pane is silent (A-1).
+    let name = if label.is_empty() {
+        right.to_string()
+    } else if right.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}: {right}")
+    };
+    paint_accesskit_label(ui, resp.id, rect, name);
 }
 
 /// Short form of a GPU name: the body rows and the panel header both drop
@@ -413,7 +443,7 @@ pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, label: &str) {
     if w <= 0.0 {
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 2.0, bg());
     let f = frac.clamp(0.0, 1.0);
@@ -430,6 +460,9 @@ pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, label: &str) {
         rect.center().y - galley.size().y / 2.0,
     );
     p.galley(pos, galley, text());
+    // Expose the painted percentage as a named node or the cell is
+    // silent to a screen reader (A-1).
+    paint_accesskit_label(ui, resp.id, rect, label.to_string());
 }
 
 /// Which second line the guidance draws for `url`: a `wss://` address takes
