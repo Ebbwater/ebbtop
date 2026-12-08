@@ -480,9 +480,11 @@ cargo build --release --locked -p ebbtop-agent   # host compile check only
 The last one is a compile check, not the shipped artifact: the release agent is
 built inside a pinned older-glibc image by
 `deploy/linux/build-agent-glibc-floor.sh`, and a host build links this host's
-glibc. The installer and bootstrap fixtures are separate jobs: the Linux ones
-run on the same self-hosted pool, the macOS ones in the GitHub-hosted Apple
-Silicon job. All run offline and need only `bash`:
+glibc. The installer and bootstrap fixtures are not all wired into CI: only the
+portable and macOS fixtures run, in the GitHub-hosted Apple Silicon job
+(`macos-agent.yml`). The Linux update and install-latest fixtures and the
+negative controls are run locally. All run offline and need `bash`, `shasum`
+and `python3`:
 
 ```sh
 bash deploy/bootstrap/test-install-portable.sh

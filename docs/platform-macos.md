@@ -36,9 +36,9 @@ reports `x86_64` on an arm64 Mac there — open a native Terminal or run
    or `--archive <path>` for a local tarball with no network at all.
 3. **Download and verify.** The archive is refused unless its SHA-256 equals
    the digest the release API reports for that asset.
-4. **Check the members, then extract.** Exactly five bare names
+4. **Check the members, then extract.** Exactly six bare names
    (`BUILD`, `SHA256SUMS`, `ebbtop-agent`, `ebbtop-agent.plist`,
-   `install-agent.sh`); a path or an extra member is refused before extraction.
+   `install-agent.sh`, `THIRD-PARTY-NOTICES`); a path or an extra member is refused before extraction.
    Inside the archive, `shasum -a 256 --strict -c SHA256SUMS` must pass.
 5. **Choose the bind address.** An existing `agent.env` wins; otherwise
    `EBBTOP_ADDR`; otherwise a prompt defaulting to the Mac's Tailscale address
@@ -203,11 +203,12 @@ release commit.
 ## Known gaps in this release
 
 - **Code signing and notarisation are not done.** The agent is a bare
-  executable inside a tarball, not an app bundle, so it is not subject to
-  Gatekeeper's launch check; the LaunchAgent runs it as the user. If native
-  testing shows macOS requiring a signature for this path, signing becomes a
-  distribution decision and is not to be worked around with weaker Gatekeeper
-  settings.
+  executable inside a tarball and is ad-hoc (linker) signed only. The
+  installer extracts it from a verified archive, and the LaunchAgent runs it
+  as the user. A copy that carries the download quarantine attribute and is run
+  by hand can be killed by macOS; the installer path does not hit this in the
+  runs recorded so far. Signing remains a distribution decision and is not to
+  be worked around with weaker Gatekeeper settings.
 - **No Intel Mac support.** The archive is `arm64` only.
 - **No pre-login startup.** A LaunchAgent needs a logged-in user.
 - **No Apple GPU or thermal parity**, as listed in the metrics table.

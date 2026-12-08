@@ -60,7 +60,10 @@ fallback is automatic.
 - Rewrite `~/services/ebbtop-agent/agent.env`; bind address, token, pairing
   state, and operator-added settings survive. `SOCKTOP_BIND` is preserved.
 - Auto-upgrade the agent. `--update` is explicit operator action only.
-- Bind `0.0.0.0`, loopback-only for the service, or expose publicly.
+- Bind `0.0.0.0` or expose the agent publicly. On Linux, do not use a
+  loopback-only bind for the service (the installer refuses it). The macOS
+  installer accepts `127.0.0.1` as a local-only install, usable only by a
+  desktop client on that same Mac.
 - Blindly restart `ebbtop-agent.service`. Use the installer `--update`.
 - Pass `agent.env` to `--token-file`. Pass `ebbtop.token`.
 

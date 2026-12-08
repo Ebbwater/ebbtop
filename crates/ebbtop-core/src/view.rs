@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn filter_matches_name_user_pid_case_insensitive() {
         let rows = vec![
-            p(10, "gateway", "svc-user", 0.0, 0),
+            p(10, "Gateway", "svc-user", 0.0, 0),
             p(222, "sshd", "root", 0.0, 0),
         ];
         assert_eq!(select_rows(&rows, "gate", SortKey::Pid, false), vec![0]);
