@@ -91,6 +91,13 @@ pub struct AppState {
     pub cache_metrics: Arc<Mutex<CacheEntry<crate::types::Metrics>>>,
     pub cache_disks: Arc<Mutex<CacheEntry<Vec<crate::types::DiskInfo>>>>,
     pub cache_processes: Arc<Mutex<CacheEntry<crate::types::ProcessesPayload>>>,
+    /// Per-process IO rate tracker (issue 57 wire path): primed and
+    /// sampled at most every 5s inside `collect_processes_all`.
+    #[cfg(target_os = "linux")]
+    pub io_tracker: Arc<Mutex<crate::io_rate::IoRateTracker>>,
+    /// Last IO collection instant, for the 5s cadence gate above.
+    #[cfg(target_os = "linux")]
+    pub io_last: Arc<Mutex<Instant>>,
 
     // Process detail caches (per-PID)
     pub cache_process_metrics:
@@ -225,6 +232,10 @@ impl AppState {
             cache_metrics: Arc::new(Mutex::new(CacheEntry::new())),
             cache_disks: Arc::new(Mutex::new(CacheEntry::new())),
             cache_processes: Arc::new(Mutex::new(CacheEntry::new())),
+            #[cfg(target_os = "linux")]
+            io_tracker: Arc::new(Mutex::new(crate::io_rate::IoRateTracker::new())),
+            #[cfg(target_os = "linux")]
+            io_last: Arc::new(Mutex::new(Instant::now())),
             cache_process_metrics: Arc::new(Mutex::new(HashMap::new())),
             cache_journal_entries: Arc::new(Mutex::new(HashMap::new())),
             cache_container_labels: Arc::new(Mutex::new(CacheEntry::new())),

@@ -1,6 +1,9 @@
 //! Per-process I/O rate prototype (issue #57).
 //!
-//! This module is a measurement vehicle, not a shipped wire feature. It answers
+//! This module turns `/proc/<pid>/io` counters into per-process rates.
+//! The rates are served on process rows at a 5s cadence (see
+//! `metrics::merge_io_rates`); `--io-sample` remains the offline
+//! diagnostic that prints the same rates without a client. It answers
 //! one question: can the agent turn `/proc/<pid>/io` counters into a rate that
 //! ranks a busy writer above an idle peer, on a host where the service unit's
 //! restrictions decide what the agent may read?

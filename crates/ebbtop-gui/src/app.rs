@@ -193,7 +193,10 @@ fn move_selection(
 /// Default direction for a freshly clicked process-table sort header: numbers
 /// start high-first, text starts A-Z.
 fn default_desc(key: SortKey) -> bool {
-    matches!(key, SortKey::Cpu | SortKey::Mem)
+    matches!(
+        key,
+        SortKey::Cpu | SortKey::Mem | SortKey::IoRead | SortKey::IoWrite
+    )
 }
 
 /// Same rule for the Workloads pane: CPU%, MEM%/MEM and the PID count start
@@ -201,7 +204,11 @@ fn default_desc(key: SortKey) -> bool {
 fn default_desc_workload(key: view::WorkloadSortKey) -> bool {
     matches!(
         key,
-        view::WorkloadSortKey::Cpu | view::WorkloadSortKey::Mem | view::WorkloadSortKey::Pids
+        view::WorkloadSortKey::Cpu
+            | view::WorkloadSortKey::Mem
+            | view::WorkloadSortKey::Pids
+            | view::WorkloadSortKey::IoRead
+            | view::WorkloadSortKey::IoWrite
     )
 }
 
@@ -2452,6 +2459,8 @@ impl App {
                     .column(Column::exact(64.0));
                 if !narrow {
                     tb = tb.column(Column::exact(76.0));
+                    tb = tb.column(Column::exact(72.0));
+                    tb = tb.column(Column::exact(72.0));
                 }
                 let out = tb
                     .header(row_h + 2.0, |mut h| {
@@ -2471,6 +2480,14 @@ impl App {
                             cols.push((
                                 l10n::text(loc, Key::ColWorkloadRss),
                                 view::WorkloadSortKey::Mem,
+                            ));
+                            cols.push((
+                                l10n::text(loc, Key::ColIoRead),
+                                view::WorkloadSortKey::IoRead,
+                            ));
+                            cols.push((
+                                l10n::text(loc, Key::ColIoWrite),
+                                view::WorkloadSortKey::IoWrite,
                             ));
                         }
                         let rss_hover = l10n::text(loc, Key::HoverWorkloadRss);
@@ -2522,6 +2539,11 @@ impl App {
                                 // screen reader announces).
                                 if *key == view::WorkloadSortKey::Mem {
                                     resp = resp.on_hover_text(rss_hover);
+                                } else if matches!(
+                                    *key,
+                                    view::WorkloadSortKey::IoRead | view::WorkloadSortKey::IoWrite
+                                ) {
+                                    resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
                                 }
                                 if resp.clicked() {
                                     sort = if on {
@@ -2609,6 +2631,24 @@ impl App {
                                     ui.add(
                                         egui::Label::new(mono(view::bytes(g.mem_bytes), w::dim()))
                                             .selectable(false),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(
+                                            view::io_rate(g.io_read_bps),
+                                            w::dim(),
+                                        ))
+                                        .selectable(false),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(
+                                            view::io_rate(g.io_write_bps),
+                                            w::dim(),
+                                        ))
+                                        .selectable(false),
                                     );
                                 });
                             }
@@ -2860,6 +2900,8 @@ impl App {
                 .column(Column::exact(64.0));
             if !narrow {
                 tb = tb.column(Column::exact(76.0));
+                tb = tb.column(Column::exact(72.0));
+                tb = tb.column(Column::exact(72.0));
                 tb = tb.column(Column::exact(120.0).clip(true));
             }
             let mut cols: Vec<(&str, SortKey)> = vec![
@@ -2876,6 +2918,8 @@ impl App {
             ]);
             if !narrow {
                 cols.push((l10n::text(loc, Key::ColMem), SortKey::Mem));
+                cols.push((l10n::text(loc, Key::ColIoRead), SortKey::IoRead));
+                cols.push((l10n::text(loc, Key::ColIoWrite), SortKey::IoWrite));
                 // Same rule as the Workloads pane: the column is a sort header
                 // now, not display only.
                 cols.push((l10n::text(loc, Key::ColWorkload), SortKey::Workload));
@@ -2918,7 +2962,10 @@ impl App {
                                 galley,
                                 egui::Color32::WHITE,
                             );
-                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if matches!(*key, SortKey::IoRead | SortKey::IoWrite) {
+                                resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
+                            }
                             if resp.clicked() {
                                 sort = if on {
                                     (*key, !sort.1)
@@ -3028,6 +3075,18 @@ impl App {
                             row.col(|ui| {
                                 ui.add(
                                     egui::Label::new(mono(view::bytes(r.mem_bytes), w::dim()))
+                                        .selectable(false),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(mono(view::io_rate(r.io_read_bps), w::dim()))
+                                        .selectable(false),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(mono(view::io_rate(r.io_write_bps), w::dim()))
                                         .selectable(false),
                                 );
                             });
@@ -5438,6 +5497,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 1_700_000_000_000 + i as u64,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             })
             .collect();
         rows.push(Process {
@@ -5449,6 +5510,8 @@ mod tests {
             state: "Runnable".into(),
             start_time_ms: 1_700_000_002_500,
             cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
         });
         s.apply(
             Event::Processes {
@@ -5535,6 +5598,8 @@ mod tests {
             state: "Sleeping".into(),
             start_time_ms: 1_700_000_000_000 + pid as u64,
             cgroup: cg,
+            io_read_bps: None,
+            io_write_bps: None,
         };
         let rows = vec![
             mk(1, "systemd", "root", 16 << 20, 0.2, "/init.scope".into()),
@@ -6648,6 +6713,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 1,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             }
         }
         let rows = vec![proc(10), proc(20), proc(30)];
@@ -6686,6 +6753,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: start,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             }
         }
         let rows = vec![proc(10, 100), proc(20, 200), proc(30, 300)];
@@ -10020,6 +10089,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 1,
                 cgroup: "/init.scope".into(),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             Process {
                 pid: 2730,
@@ -10030,6 +10101,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 2,
                 cgroup: format!("{base}/davy-pg.service/libpod-payload-{PG_ID}"),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             Process {
                 pid: 2727,
@@ -10040,6 +10113,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 3,
                 cgroup: format!("{base}/davy-pg.service/runtime"),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             Process {
                 pid: 2920,
@@ -10050,6 +10125,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 4,
                 cgroup: format!("{base}/davy-hindsight.service/libpod-payload-{HS_ID}"),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             // Legacy agent row: no cgroup reported, belongs to the host group.
             Process {
@@ -10061,6 +10138,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 5,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             },
         ];
         {
@@ -10141,6 +10220,8 @@ mod tests {
             state: "Sleeping".into(),
             start_time_ms: 1_700_000_000_000 + pid as u64,
             cgroup: cg,
+            io_read_bps: None,
+            io_write_bps: None,
         };
         let rows = vec![
             mk(
@@ -10424,6 +10505,8 @@ mod tests {
             state: "Sleeping".into(),
             start_time_ms: 1_700_000_000_000 + pid as u64,
             cgroup: cg,
+            io_read_bps: None,
+            io_write_bps: None,
         };
         let rows = vec![
             // Two processes inside demo-db.service: 300 MiB + 100 MiB.
@@ -10751,6 +10834,8 @@ mod tests {
                     state: "Sleeping".into(),
                     start_time_ms: pid as u64,
                     cgroup: cg.clone(),
+                    io_read_bps: None,
+                    io_write_bps: None,
                 });
                 pid += 1;
             }

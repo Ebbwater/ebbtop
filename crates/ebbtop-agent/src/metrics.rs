@@ -911,6 +911,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
                 state: p.status().to_string(),
                 start_time_ms,
                 cgroup,
+                io_read_bps: None,
+                io_write_bps: None,
             });
         }
         // Stash the just-collected jiffies for next call's delta, then prune
@@ -959,6 +961,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
             state: p.status().to_string(),
             start_time_ms,
             cgroup,
+            io_read_bps: None,
+            io_write_bps: None,
         });
     }
     // Save current jiffies map for next call and prune dead pids from the
@@ -974,6 +978,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
     cgroups.retain(|pid, _| last_per_pid.contains_key(pid));
     drop(tracker);
 
+    merge_io_rates(state, &mut procs, btime).await;
+
     let payload = ProcessesPayload {
         process_count: total_count,
         top_processes: procs,
@@ -984,6 +990,55 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
         cache.set(payload.clone());
     }
     payload
+}
+
+/// Default IO collection cadence on the served path (issue #57
+/// decision: 5s keeps the /proc io walk a small fraction of one core).
+#[cfg(target_os = "linux")]
+const IO_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stamp per-process IO rates onto collected rows, at most once per
+/// [`IO_INTERVAL`]. The first due pass only primes the tracker, so
+/// rates appear from the second pass onward. Linux only: the io
+/// counters live in /proc, and other platforms leave the fields
+/// `None` (unavailable), never zero.
+#[cfg(target_os = "linux")]
+async fn merge_io_rates(
+    state: &AppState,
+    procs: &mut [crate::types::ProcessInfo],
+    btime: Option<u64>,
+) {
+    let Some(btime) = btime else { return };
+    {
+        let last = state.io_last.lock().await;
+        if last.elapsed() < IO_INTERVAL {
+            return;
+        }
+    }
+    let rates = {
+        let mut tracker = state.io_tracker.lock().await;
+        crate::io_sample::one_pass(&mut tracker, true).rates
+    };
+    *state.io_last.lock().await = std::time::Instant::now();
+    apply_io_rates(procs, &rates, btime);
+}
+
+/// Match IO rate rows onto collected rows by identity (pid + start
+/// time). Rows with no matching rate keep `None`.
+pub(crate) fn apply_io_rates(
+    rows: &mut [crate::types::ProcessInfo],
+    rates: &[crate::io_sample::Row],
+    btime: u64,
+) {
+    for row in rows.iter_mut() {
+        if let Some(rate) = rates.iter().find(|r| {
+            r.pid == row.pid
+                && crate::proc_util::start_time_ms(btime, r.start_time) == row.start_time_ms
+        }) {
+            row.io_read_bps = Some(rate.read_bps);
+            row.io_write_bps = Some(rate.write_bps);
+        }
+    }
 }
 
 /// Collect all processes (non-Linux): optimized for reduced allocations and selective updates.
@@ -1085,6 +1140,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
                 state: p.status().to_string(),
                 start_time_ms,
                 cgroup: String::new(), // ebbtop: Linux-only
+                io_read_bps: None,
+                io_write_bps: None,
             });
         }
 
@@ -1924,5 +1981,43 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
         // Sub-second precision survives.
         let s = format_journal_timestamp(1_786_752_000_123_456);
         assert!(s.starts_with("2026-08-15T00:00:00.123456"), "{s}");
+    }
+
+    #[test]
+    fn apply_io_rates_matches_by_pid_and_start_only() {
+        let btime = 1_700_000_000u64;
+        let ticks = 2000u64;
+        let start_ms = crate::proc_util::start_time_ms(btime, ticks);
+        let mk = |pid: u32, start_time_ms: u64| crate::types::ProcessInfo {
+            pid,
+            name: format!("p{pid}"),
+            cpu_usage: 0.0,
+            mem_bytes: 0,
+            user: String::new(),
+            state: String::new(),
+            start_time_ms,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+        };
+        let mut rows = vec![mk(7, start_ms), mk(7, start_ms + 1), mk(8, start_ms)];
+        let rates = vec![crate::io_sample::Row {
+            pid: 7,
+            name: "p7".into(),
+            start_time: ticks,
+            read_bps: 111,
+            write_bps: 222,
+            rchar_bps: 0,
+            wchar_bps: 0,
+            elapsed_ms: 1000,
+        }];
+        apply_io_rates(&mut rows, &rates, btime);
+        assert_eq!(rows[0].io_read_bps, Some(111));
+        assert_eq!(rows[0].io_write_bps, Some(222));
+        assert_eq!(
+            rows[1].io_read_bps, None,
+            "reused pid must not inherit rates"
+        );
+        assert_eq!(rows[2].io_read_bps, None, "other pid untouched");
     }
 }

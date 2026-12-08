@@ -170,6 +170,15 @@ pub struct Process {
     /// decides how to group; see `view::workload_key`.
     #[prost(string, tag = "8")]
     pub cgroup: String,
+    /// ebbtop: block-layer read bytes/sec over the agent's last IO
+    /// window (5s cadence). Absent = unavailable (unreadable counter,
+    /// first sample, counter reset, or a pre-IO agent), never zero.
+    #[prost(optional, uint64, tag = "9")]
+    pub io_read_bps: Option<u64>,
+    /// ebbtop: block-layer write bytes/sec, same window and absence
+    /// semantics as `io_read_bps`.
+    #[prost(optional, uint64, tag = "10")]
+    pub io_write_bps: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -687,6 +696,8 @@ mod tests {
                 start_time_ms: 1_700_000_002_500,
                 cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service"
                     .into(),
+                io_read_bps: Some(1024),
+                io_write_bps: None,
             }],
             sampled_at_ms: 99,
         };

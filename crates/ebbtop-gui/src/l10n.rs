@@ -604,6 +604,13 @@ strings! {
     // locale only (`docs/l10n-scope.md`).
     ColWorkloadRss => ("RSS", "RSS", "RSS"),
     ColWorkloadRssPct => ("RSS%", "RSS%", "RSS%"),
+    ColIoRead => ("IO read", "IO 读", "IO 讀"),
+    ColIoWrite => ("IO write", "IO 写", "IO 寫"),
+    IoRateHover => (
+        "Block-layer bytes per second, not device throughput",
+        "块层字节/秒，不是设备吞吐量",
+        "塊層位元組/秒，不是裝置吞吐量"
+    ),
     // The tooltip (and AccessKit description) on the roll-up heading and on
     // both memory column headers: what the number is, and why it disagrees with
     // the container runtime's total. It is a hover/description rather than

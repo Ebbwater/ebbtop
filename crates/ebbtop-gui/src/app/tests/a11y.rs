@@ -890,7 +890,7 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
 /// pane title once, and wraps — no keyboard trap.
 ///
 /// This test also owns the tab census behind finding A-2: of 400 presses,
-/// 10 land on anonymous nodes, all of them the egui Window node itself at
+/// 9 land on anonymous nodes, all of them the egui Window node itself at
 /// wrap points, and none are table rows (resolved: rows are named stops
 /// on their first cells). The counts are pinned exactly; a change in the
 /// row/tab model must update the finding, not widen it.
@@ -940,7 +940,7 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     // unchanged, and six fewer stops land on anonymous nodes because the cycle
     // wraps 6 presses earlier).
     assert_eq!(
-        unnamed_stops, 10,
+        unnamed_stops, 9,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
     );
     assert_eq!(
@@ -1210,7 +1210,7 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
         census,
         // Issue 17 adds one visible text run at 100%: the configured host's
         // agent-version chip in the status bar. Higher zooms still clip it.
-        vec![(1.0, (147, 3)), (1.5, (78, 12)), (2.0, (62, 18))],
+        vec![(1.0, (169, 3)), (1.5, (78, 12)), (2.0, (62, 18))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }
