@@ -204,18 +204,20 @@ values at all, and the first paint of the most important numbers is empty at
 scale, plus arrow-key handling on the splitter, so the numbers are reachable
 without discovering the inner scroll area or owning a pointer.
 
-### Minor — secondary text sits just under AA on two surfaces (A-6)
+### Resolved — secondary text clears AA on both surfaces (A-6)
 
 | Pair | Ratio | Required |
 |---|---|---|
-| `DIM` on the status bar (#1e2128) — the *age* readout, kill notes | **4.32:1** | 4.5:1 |
-| `DIM` on a striped row (#1b1f26) — PID/state/MEM/workload cells | **4.43:1** | 4.5:1 |
+| `DIM` on the status bar (#1e2128) — the *age* readout, kill notes | **4.56:1** | 4.5:1 |
+| `DIM` on a striped row (#1b1f26) — PID/state/MEM/workload cells | **4.67:1** | 4.5:1 |
 
-Both are within a few percent of the bar; lightening `DIM` by one step clears
-both without touching the look of the app. Pinned in
-`wcag_aa_contrast_gaps_are_pinned_per_theme`, for the default `dark` theme only:
-the `light` and `contrast` themes clear both pairs (see the themed-palettes
-section below).
+`DIM` was lightened from `#7d8590` to `#818994` (+4 per channel, the smallest
+step that clears both pairs; +3 on the status bar measures 4.50:1 to two
+decimals but 4.4966 unrounded, below the bar). Secondary text on the page
+and in a panel re-measures at 5.30:1 and 4.98:1. The light and
+high-contrast themes already cleared both pairs and are unchanged. Pinned
+in `wcag_aa_contrast_gaps_are_pinned_per_theme` (both pairs left the dark
+gap table) and `wcag_aa_text_contrast_holds_for_every_shipped_theme`.
 
 ### Themed palettes: the same gate, re-derived for every shipped theme (themes, #40)
 
@@ -601,9 +603,11 @@ invisible to a reader, a blanket compliance claim would be false.
 3. **Dialog focus** (A-3): **done.** The kill confirm focuses `Send TERM` on
    open (84 → 0) and Settings focuses its active tab (10 → 0); both prove focus
    can still leave the dialog afterwards.
-4. **Palette** (A-4 resolved; A-6 open, in issue #74): the selection fill and selected-row
-   text now pass AA. The two secondary grey pairs in the status bar and
-   striped rows remain just under 4.5:1.
+4. **Palette** (A-4 and A-6 resolved): the selection fill and selected-row
+   text pass AA, and secondary grey text now clears AA on both tight
+   surfaces (4.56:1 and 4.67:1). The dim/accent palette colours against the
+   selection fill stay pinned gaps by design (selected cells paint
+   `selection_text`).
 5. **Zoom layout** (A-5, in issue #74): per-pane keyboard scrolling or reflow at scale, and
    arrow-key operation of the splitter (A-8), so the values clipped at 150–200 %
    are reachable without a pointer.
