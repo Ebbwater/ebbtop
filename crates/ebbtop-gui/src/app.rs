@@ -966,7 +966,7 @@ impl App {
                         egui::vec2(ui.available_width(), 8.0),
                         egui::Sense::drag(),
                     );
-                    let hover_like = resp.hovered() || resp.dragged();
+                    let hover_like = resp.hovered() || resp.dragged() || resp.has_focus();
                     let line_col = if hover_like { w::accent() } else { w::line() };
                     let cy = rect.center().y;
                     ui.painter_at(rect).line_segment(
@@ -1384,6 +1384,24 @@ impl App {
                     .strong()
                     .color(color),
             );
+            // Live announcement (A-9): an invisible Alert node whose label
+            // is the current kill note or connection word. Screen readers
+            // announce the change when the text flips (live -> stale,
+            // a kill result lands), without any focus move.
+            let (live_rect, live_resp) =
+                ui.allocate_exact_size(egui::vec2(1.0, 1.0), egui::Sense::hover());
+            let announcement = self.kill_note.clone().unwrap_or_else(|| label.to_string());
+            live_resp.ctx.accesskit_node_builder(live_resp.id, |node| {
+                node.set_role(egui::accesskit::Role::Alert);
+                node.set_label(announcement);
+                node.set_live(egui::accesskit::Live::Assertive);
+                node.set_bounds(egui::accesskit::Rect {
+                    x0: live_rect.min.x.into(),
+                    y0: live_rect.min.y.into(),
+                    x1: live_rect.max.x.into(),
+                    y1: live_rect.max.y.into(),
+                });
+            });
             // Metrics hostname when live, else the configured source name,
             // else the empty state. Never a hardcoded host.
             let host = st
@@ -2535,6 +2553,17 @@ impl App {
                                     )
                                     .on_hover_text(hover);
                                 first_resp = Some(resp.clone());
+                                if resp.has_focus() {
+                                    // Focus indicator (A-7): accent frame
+                                    // inside the focused first cell.
+                                    let cell = ui.max_rect();
+                                    ui.painter_at(cell).rect_stroke(
+                                        cell.shrink(1.0),
+                                        egui::CornerRadius::ZERO,
+                                        egui::Stroke::new(2.0, w::accent()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
                                 if resp.has_focus()
                                     && ui.input(|i| {
                                         i.key_pressed(egui::Key::Enter)
@@ -2917,6 +2946,17 @@ impl App {
                                 .sense(egui::Sense::focusable_noninteractive()),
                             );
                             first_resp = Some(resp.clone());
+                            if resp.has_focus() {
+                                // Focus indicator (A-7): accent frame
+                                // inside the focused first cell.
+                                let cell = ui.max_rect();
+                                ui.painter_at(cell).rect_stroke(
+                                    cell.shrink(1.0),
+                                    egui::CornerRadius::ZERO,
+                                    egui::Stroke::new(2.0, w::accent()),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             if resp.has_focus()
                                 && ui.input(|i| {
                                     i.key_pressed(egui::Key::Enter)

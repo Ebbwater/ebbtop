@@ -1017,6 +1017,48 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
         "an unfocused title must not paint white text"
     );
 
+    // Table row: focus paints an accent frame inside the first cell (A-7).
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    let base = w.settle(&mut app, SCREEN);
+    let row_name = base
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Row && n.name().is_some_and(|s| s.contains("(PID ")))
+        .and_then(|n| n.name())
+        .expect("a named process row")
+        .to_string();
+    let row_rect = to_rect(
+        base.nodes
+            .iter()
+            .find(|n| n.name() == Some(row_name.as_str()))
+            .and_then(|n| n.rect)
+            .expect("process row bounds"),
+    );
+    let before_row = paint_in(&base.shapes, row_rect);
+    let (_, focused) = w
+        .focus_matching(&mut app, SCREEN, 400, |n| {
+            n.role == egui::Role::Row && n.name() == Some(row_name.as_str())
+        })
+        .expect("a process row must be focusable");
+    let focused_rect = to_rect(
+        focused
+            .nodes
+            .iter()
+            .find(|n| n.name() == Some(row_name.as_str()))
+            .and_then(|n| n.rect)
+            .expect("focused process row bounds"),
+    );
+    let after_row = paint_in(&focused.shapes, focused_rect);
+    assert_ne!(
+        before_row, after_row,
+        "a focused process row must look different"
+    );
+    assert!(
+        after_row.iter().any(|p| p.contains("#5F_B3_E6")),
+        "the focused row frame must be accent coloured: {after_row:?}"
+    );
+
     // Drag handle: it has real bounds, is focusable, and paints the same line
     // focused or not — no focus indicator (finding A-7).
     let mut w = Walk::new();
@@ -1052,9 +1094,13 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
     let mut after_lines = own_line(&after);
     after_lines.sort();
     after_lines.dedup();
-    assert_eq!(
+    assert_ne!(
         before_lines, after_lines,
-        "pinned gap A-7: a focused splitter paints no focus indicator"
+        "a focused splitter must paint a visible focus indicator"
+    );
+    assert!(
+        after_lines.iter().any(|p| p.contains("#5F_B3_E6")),
+        "the focused splitter line must be accent coloured: {after_lines:?}"
     );
 }
 
@@ -1672,24 +1718,38 @@ fn a11y_token_fields_are_named_and_the_gate_is_reflected() {
     );
 }
 
-/// Finding A-9 (pinned gap): state changes are drawn, not announced. The
-/// connection badge, the kill result and the update prompt all appear as plain
-/// static text; the tree carries no `Alert`/live node and focus never moves to
-/// them, so a screen-reader user is not told that anything changed (WCAG 4.1.3).
-/// The fixing slice adds a live/alert node (or focus) on change and inverts this.
+/// Finding A-9 (resolved): connection-state changes are announced
+/// through an Alert live node in the status bar (kill notes take the
+/// same channel); the badge text itself stays static.
 #[test]
-fn a11y_status_changes_are_not_announced() {
+fn a11y_status_changes_are_announced() {
     let mut w = Walk::new();
     let mut app = dashboard();
     let f = w.settle(&mut app, (960.0, 1000.0));
+    let alert = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Alert)
+        .expect("a live Alert node must carry the state");
     assert!(
-        !f.nodes.iter().any(|n| n.role == egui::Role::Alert),
-        "pinned gap A-9: a live region appeared — flip this assertion"
+        alert.name().is_some_and(|s| s.contains("LIVE")),
+        "live alert must announce LIVE: {alert:?}"
     );
     assert!(
         f.nodes.iter().any(|n| n.name() == Some(" LIVE ")
             && matches!(n.role, egui::Role::Label | egui::Role::TextRun)),
-        "the badge is static text today"
+        "the badge is still static text"
+    );
+    // Age the sample past STALE_MS: the announcement flips with the badge.
+    let f = w.frame_age(&mut app, (960.0, 1000.0), vec![], Some(5_000));
+    let alert = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Alert)
+        .expect("alert node must persist across the transition");
+    assert!(
+        alert.name().is_some_and(|s| s.contains("STALE")),
+        "stale alert must announce STALE: {alert:?}"
     );
 }
 

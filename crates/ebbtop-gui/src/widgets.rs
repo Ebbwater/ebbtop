@@ -466,8 +466,11 @@ fn panel_full(
                 egui::vec2(ui.available_width(), TITLE_RULE),
             );
             ui.painter().rect_filled(line_rect, 0.0, line());
+            // Focused, the accent hairline takes the full rule height:
+            // the cue is thickness, not colour alone (A-7).
+            let accent_h = if resp.has_focus() { TITLE_RULE } else { 1.0 };
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(line_rect.min, egui::vec2(line_rect.width(), 1.0)),
+                egui::Rect::from_min_size(line_rect.min, egui::vec2(line_rect.width(), accent_h)),
                 0.0,
                 accent(),
             );

@@ -309,23 +309,20 @@ interactive label cannot sneak in unmeasured.
 (A-8), but `Top height` in Settings → Display changes the same ratio without a
 drag, which is the alternative the criterion asks for.
 
-### Minor — focus indication is missing on rows and the splitter, colour-only on titles (A-7)
+### Resolved — focus has a visible, non-colour cue everywhere (A-7)
 
 Measured by diffing painted primitives inside the widget's rect, focused vs
 unfocused (`a11y_focus_visual_on_buttons_but_not_on_titles_or_rows`):
 
 - Buttons and text fields: focus paints `widgets.active` — #282828 fill, **1 px
   white frame**, white text. Clearly visible; one frame after the key press.
-- Pane titles and sort headers: the only change is the text turning pure white.
-  Visible, but a colour-only cue on a header that already reads as a link
-  (WCAG 1.4.1 is satisfied only because the cue is not the *sole* affordance —
-  the same control is named and activatable — but it is weak).
-- Table rows: **nothing changes**. Tab lands on a row and the pixels are
-  identical.
-- The splitter (A-7b): focusable, and it paints the same hairline focused or not.
-
-Fix: a focus visual for rows and the splitter (2 px `ACCENT` inner frame on the
-focused row is the cheapest; the splitter needs arrow-key handling as well).
+- Pane titles and sort headers: the text turns pure white **and** the accent
+  rule under the title takes its full 2px height when focused — thickness,
+  not colour alone.
+- Table rows: the focused row's first cell (the focus target since A-2)
+  paints a 2px `ACCENT` inner frame.
+- The splitter: focused, its hairline becomes the 2px accent line it
+  already paints on hover.
 
 ### Resolved — the splitter is operable from the keyboard (A-8)
 
@@ -340,13 +337,15 @@ and PageDown). The handle keeps its 8px full-width allocation: it is a
 separator strip, not a discrete target, and the A-12 census excludes it
 by role for that reason.
 
-### Minor — state changes are drawn, not announced (A-9)
+### Resolved — state changes are announced (A-9)
 
-The connection badge, the kill result and the update prompt are plain static
-text: the tree carries no `Alert`/live node and focus never moves to them, so a
-screen-reader user is not told that a connection went STALE or that a kill was
-refused (WCAG 4.1.3). Pinned by `a11y_status_changes_are_not_announced`; the
-fix is a live/alert node (or a focus move) when the state changes.
+The status bar carries an invisible `Alert` live node whose label is the
+current kill note, or the connection word when there is none. Screen
+readers announce the change when the text flips — connection going STALE,
+a kill result landing — with no focus move (WCAG 4.1.3). Pinned by
+`a11y_status_changes_are_announced`, which asserts the node carries LIVE
+and then STALE as the sample ages past `STALE_MS`; the badge text itself
+stays static.
 
 ### Minor — one global single-key shortcut, and no way to remap it (A-10)
 
@@ -551,8 +550,8 @@ launches.
 
 Known limitations, stated rather than glossed over: at 150-200% zoom
 some values start below the visible area until the pane is tabbed to or
-scrolled.kill being refused) is not announced automatically, and no language hint is
-passed to the screen reader, so a reader may use the wrong voice for Chinese
+scrolled. No language hint is passed to the screen reader, so a reader may
+use the wrong voice for Chinese
 text. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
 buttons, drop-downs, text fields, pane titles, table headers and table
 rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
@@ -560,10 +559,8 @@ with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant", or "screen-reader
-friendly" until the remaining known limitations are fixed: with clipped zoom
-panes, unannounced state changes, no language hint and sub-24px targets, a
-blanket compliance claim would be false.
-reader, a blanket compliance claim would be false.
+friendly" until the remaining known limitation is fixed: without a language
+hint to screen readers, a blanket compliance claim would be false.
 
 ## Follow-up slices this audit asks for
 
@@ -586,8 +583,11 @@ reader, a blanket compliance claim would be false.
    scrolls it into view (gained-focus scroll in `panel_full`), and the
    splitter takes arrow/Page keys (A-8 below), so clipped values are
    reachable without a pointer.
-6. **Focus visuals** (A-7, in issue #74); splitter keys done with A-5 above.
-7. **Live region** (A-9, in issue #74) on connection-state and kill-result changes; and scope
+6. **Focus visuals** (A-7, in issue #74): **done.** Rows paint an accent
+   frame on the focused first cell, the splitter paints its accent line
+   thick when focused, and titles take the full-height accent rule.
+7. **Live region** (A-9, in issue #74): **done** (Alert node in the status
+   bar, kill notes included); scope
    the `/` shortcut to "no text field focused" or make it configurable (A-10).
 8. **Language property** (A-11, in issue #74): get the active BCP-47 tag onto the tree so a
    screen reader switches voice with the UI language. Needs an egui-side change
