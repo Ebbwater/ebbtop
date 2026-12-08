@@ -35,7 +35,7 @@ export AR="$LM/llvm-ar"
 # Release builds must not silently ship an exe without VERSIONINFO.
 export EBBTOP_REQUIRE_VERSIONINFO=1
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang
-export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/w=/build/ebbtop --remap-path-prefix=/usr/local/rustup=/rust --remap-path-prefix=$REPO=/build/ebbtop"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/w=/build/ebbtop --remap-path-prefix=/usr/local/rustup=/rust --remap-path-prefix=$REPO=/build/ebbtop --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rust"
 # Optional feature passthrough: package-msix.sh sets EBBTOP_CARGO_FEATURES=store
 # for the Microsoft Store build (updater compiled out). Empty means the regular
 # release build with default features.

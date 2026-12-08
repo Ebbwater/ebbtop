@@ -406,10 +406,10 @@ mod tests {
     #[test]
     fn filter_matches_name_user_pid_case_insensitive() {
         let rows = vec![
-            p(10, "Hermes", "svc-user", 0.0, 0),
+            p(10, "gateway", "svc-user", 0.0, 0),
             p(222, "sshd", "root", 0.0, 0),
         ];
-        assert_eq!(select_rows(&rows, "herm", SortKey::Pid, false), vec![0]);
+        assert_eq!(select_rows(&rows, "gate", SortKey::Pid, false), vec![0]);
         assert_eq!(select_rows(&rows, "ROOT", SortKey::Pid, false), vec![1]);
         assert_eq!(select_rows(&rows, "22", SortKey::Pid, false), vec![1]);
         assert_eq!(select_rows(&rows, "  ", SortKey::Pid, false), vec![0, 1]);
@@ -705,7 +705,7 @@ mod tests {
     }
 
     /// Name ordering is case-insensitive, like the process table's Name
-    /// column: a unit written "Davy-pg.service" sorts with "atlas-db".
+    /// column: a unit written "Svc-db.service" sorts with "atlas-db".
     #[test]
     fn sort_workloads_name_ignores_case() {
         let mut g = vec![

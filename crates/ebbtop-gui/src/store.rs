@@ -6,8 +6,11 @@ use std::path::PathBuf;
 
 use ebbtop_core::client::Scope;
 
-/// Fresh installs start with no sources (onboarding adds the first). This
-/// URL only identifies a legacy single-host config during migration.
+/// Fresh installs start with no sources (onboarding adds the first). This URL
+/// only identifies a legacy single-host config during migration, where it is
+/// named `host-lab`; the name is also the credential-store account, so a config
+/// migrated by an older build whose default had another name finds no token
+/// until it is re-entered once (see `docs/release-notes-next.md`).
 pub const LEGACY_DEFAULT_URL: &str = "ws://127.0.0.1:45976/ws";
 const KEYRING_SERVICE: &str = "ebbtop";
 
@@ -255,8 +258,11 @@ pub fn parse_config(s: &str) -> Config {
     cfg
 }
 
-/// Display name for a migrated legacy URL: the old default keeps its
-/// historic name, anything else takes the URL host.
+/// Display name for a migrated legacy single-`url` config. The pre-scope
+/// default address is named `host-lab`; any other legacy URL, including the
+/// first-generation default whose literal this tree no longer carries, takes
+/// its URL host. The result is deterministic for a given address, which
+/// matters because the name is also the credential-store account.
 pub fn name_from_url(u: &str) -> String {
     if u == LEGACY_DEFAULT_URL {
         return "host-lab".to_string();
@@ -316,7 +322,10 @@ pub enum TokenSource {
     Error(String),
 }
 
-/// `EBBTOP_TOKEN` overrides the store (development and probes).
+/// `EBBTOP_TOKEN` overrides the store (development and probes). Otherwise the
+/// account is the source's name, so a source whose name changed (a migrated
+/// legacy config, or a rename) looks under a different account and reports
+/// `Missing`; the old entry is left untouched rather than deleted.
 pub fn load_token_for(user: &str) -> (Option<String>, TokenSource) {
     if let Ok(t) = std::env::var("EBBTOP_TOKEN")
         && !t.trim().is_empty()
@@ -729,6 +738,53 @@ mod tests {
         let c = parse_config(&format!(r#"{{"url":"{LEGACY_DEFAULT_URL}"}}"#));
         assert_eq!(c.sources.len(), 1);
         assert_eq!(c.sources[0].name, "host-lab");
+    }
+
+    /// An install upgrading from a legacy single-`url` config keeps its source:
+    /// the URL is preserved verbatim (so the monitor still connects), the scope
+    /// defaults to full (the token it already has was issued for it), and the
+    /// name -- which is also the credential-store account -- is deterministic,
+    /// so a second load cannot look under a different account.
+    #[test]
+    fn legacy_single_url_config_yields_a_usable_source() {
+        let json = r#"{"url":"ws://192.168.1.10:45976/ws","window_s":300,"iface":null}"#;
+        let a = parse_config(json);
+        assert_eq!(a.sources.len(), 1);
+        assert_eq!(a.sources[0].url, "ws://192.168.1.10:45976/ws");
+        assert_eq!(a.sources[0].scope, Scope::Full);
+        assert_eq!(a.sources[0].name, "192.168.1.10");
+        assert_eq!(a.active, 0);
+        // Deterministic across loads: migration is not a one-shot rename.
+        let b = parse_config(json);
+        assert_eq!(a, b);
+        assert_eq!(a.sources[0].name, b.sources[0].name);
+        // The migrated source is what the app then asks the credential store
+        // for: `load_token_for(&source.name)`.
+        assert_eq!(a.sources[0].name, name_from_url(&a.sources[0].url));
+    }
+
+    /// The first generation's default address shares the port and path this
+    /// tree still ships but not the literal, so it migrates through the generic
+    /// host-derived path and its display name is the host the config named.
+    /// That is the honest label: without the removed literal there is no safe
+    /// way to tell that address from any other one, and inventing a name would
+    /// rename a real host. The URL is untouched, so the connection is attempted
+    /// exactly where the config said.
+    #[test]
+    fn first_generation_default_url_migrates_to_a_sensible_name() {
+        let json = r#"{"url":"ws://100.64.0.7:45976/ws"}"#;
+        let c = parse_config(json);
+        assert_eq!(c.sources.len(), 1);
+        assert_eq!(c.sources[0].url, "ws://100.64.0.7:45976/ws");
+        assert_eq!(c.sources[0].scope, Scope::Full);
+        let name = &c.sources[0].name;
+        assert_eq!(name, "100.64.0.7");
+        assert!(
+            !name.contains("ws://") && !name.contains(':') && !name.contains('/'),
+            "display name must be the bare host, not a URL: {name}"
+        );
+        // Deterministic, so a token saved after the re-pair is looked up again.
+        assert_eq!(parse_config(json).sources[0].name, *name);
     }
 
     #[test]

@@ -76,7 +76,7 @@ impl DiscoveryResponse {
 pub struct PairRequest {
     /// The short-lived numeric code printed by `ebbtop-agent --pair`.
     pub code: String,
-    /// Optional human label for the issued credential ("Kyler's laptop").
+    /// Optional human label for the issued credential ("work laptop").
     #[serde(default)]
     pub label: Option<String>,
 }

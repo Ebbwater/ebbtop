@@ -4657,7 +4657,19 @@ impl App {
                     egui::TextEdit::singleline(&mut self.token_edit)
                         .password(true)
                         .desired_width(300.0)
-                        .hint_text(l10n::text(loc, Key::HintKeepSavedToken)),
+                        // Say what the field is for: with nothing stored (for
+                        // example a migrated legacy config whose credential
+                        // account no longer matches) "keep the saved token"
+                        // would be a lie, so that hint is only shown when a
+                        // token really is loaded.
+                        .hint_text(l10n::text(
+                            loc,
+                            if self.token.is_some() {
+                                Key::HintKeepSavedToken
+                            } else {
+                                Key::HintPasteToken
+                            },
+                        )),
                 )
                 .accessible_name(l10n::text(loc, Key::AccessAgentToken));
                 ui.end_row();
@@ -6635,6 +6647,48 @@ mod tests {
             !t.iter().any(|x| x.contains("supersecret")),
             "password field leaked"
         );
+    }
+
+    /// A migrated legacy single-`url` config whose token is not found under the
+    /// source's name must not look like a working install: the Connection tab
+    /// says `no token saved`, states the location as missing, and its token
+    /// field offers to take a token ("paste the agent token") rather than
+    /// claiming there is a saved one to keep. The URL itself still shows, so
+    /// the user can see which host needs the one-time re-pair.
+    #[test]
+    fn migrated_legacy_source_without_token_says_so_and_offers_a_paste() {
+        let (_, dir) = isolated_state("legacy-no-token");
+        let cfg = store::parse_config(r#"{"url":"ws://10.0.0.9:45976/ws"}"#);
+        assert_eq!(cfg.sources[0].name, "10.0.0.9");
+        // Loading by the migrated source's name finds nothing: this is the
+        // real lookup the app performs, not a stubbed one.
+        assert_eq!(
+            store::load_token_for(&cfg.sources[0].name).0.as_deref(),
+            None
+        );
+        let mut app = App::with(cfg, None, TokenSource::Missing, None);
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        app.url_edit = "ws://10.0.0.9:45976/ws".into();
+        let t = render(&mut app, 960.0, 1000.0);
+        let joined = t.join("\n");
+        assert!(
+            t.iter().any(|x| x.contains("no token saved")),
+            "missing state not shown: {joined}"
+        );
+        assert!(
+            t.iter().any(|x| x.contains("paste the agent token")),
+            "field does not offer a paste: {joined}"
+        );
+        assert!(
+            !t.iter().any(|x| x.contains("leave empty to keep")),
+            "field promises a saved token that is not there: {joined}"
+        );
+        assert!(
+            t.iter().any(|x| x.contains("10.0.0.9")),
+            "migrated host not shown: {joined}"
+        );
+        clear_isolated_state(&dir);
     }
 
     fn two_source_cfg() -> Config {

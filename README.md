@@ -20,7 +20,7 @@ build of the desktop app.
 | What you install | Where it comes from | Signing | Check it worked |
 |---|---|---|---|
 | Desktop app, Windows, Store route | Microsoft Store, product ID [`9PJJXH1SBQ23`](https://apps.microsoft.com/detail/9PJJXH1SBQ23) | Microsoft re-signs the MSIX, so a Store install carries a Microsoft signature | `Get-AppxPackage -Name Ebbwater.EbbTop` lists the package and its `SignatureKind` reads `Store` |
-| Desktop app, Windows, ZIP route (no Store, offline) | `EbbTop-Windows-x64.zip` and the individual files on the [Releases page](https://github.com/Ebbwater/ebbtop/releases) | unsigned, so the hash is the check: `sha256sum` must equal the release `SHA256SUMS` before you run it | the hash matches, then launch `EbbTop` |
+| Desktop app, Windows, ZIP route (no Store, offline) | `EbbTop-Windows-x64.zip` and the individual files on the [Releases page](https://github.com/Ebbwater/ebbtop/releases) | unsigned, so the hash is the check: `Get-FileHash -Algorithm SHA256 <file>` must equal the release `SHA256SUMS` before you run it | the hash matches, then launch `EbbTop` |
 | Desktop app, Apple Silicon Mac | `EbbTop.app.zip` on the [Releases page](https://github.com/Ebbwater/ebbtop/releases) | ad-hoc signed only: not Developer ID signed and not notarized, so the first launch may need **System Settings > Privacy & Security > Open Anyway** | the app launches and reads `LIVE` once a host connects |
 | Agent, Linux x86-64 | `ebbtop-install.sh`, the one-liner below | the archive is checked against the sha256 the release reports, then against its own `SHA256SUMS` | `systemctl --user status ebbtop-agent` shows the service running and an authenticated probe prints `probe: ok` |
 | Agent, Apple Silicon Mac | the same `ebbtop-install.sh` | the same checks; the macOS agent fails closed, so a token is always required and the bind must be loopback or private | `launchctl print gui/$(id -u)/com.ebbwater.ebbtop-agent` shows the job and an authenticated probe prints `probe: ok` |
@@ -32,10 +32,11 @@ There is no account and no sign-in, and nothing about you is sent to Ebbwater:
 no analytics, no crash reports, no usage counters. Two network reads happen on
 their own. The desktop app asks the public GitHub releases API once a day
 whether a newer release exists, and it asks before it downloads anything; the
-Store build has no updater at all, because the Store delivers updates. The
-Linux agent installer also adds a weekly systemd user timer that reads the same
-public API and writes one journal line if the agent is behind. Both are plain
-reads of a public release list, with no identifier and no usage data.
+Store build has no updater at all, because the Store delivers updates. An
+upgrade of the Linux agent (`--update`) also adds a weekly systemd user timer
+that reads the same public API and writes one journal line if the agent is
+behind; a fresh install does not add it. Both are plain reads of a public
+release list, with no identifier and no usage data.
 
 **Ask your agent.** Paste:
 ```text
@@ -274,6 +275,12 @@ release is staged and proved before anything is swapped:
 curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --update
 ```
 
+A desktop client upgraded from a build that wrote a single `url` into
+`config.json` keeps that host as a source but needs its token re-entered or
+re-paired once, because the credential was stored under the old default host's
+name and this build looks under a different one (the old entry is left in place,
+not deleted). See `docs/release-notes-next.md`.
+
 `--update` is idempotent: when the installed binary is already the verified
 candidate it reports `already at version` and changes nothing. Add
 `--version v0.3.3` to pin the release to upgrade to; `--archive <path>` works
@@ -302,10 +309,14 @@ journalctl --user -u ebbtop-agent.service -n 40 --no-pager
 
 A weekly, read-only systemd user timer (Linux only) asks the public GitHub
 releases API which release is newest and logs one journal reminder when the
-installed agent is behind it. It never downloads, installs or restarts anything,
-and the macOS installer does not add a timer. On macOS the same one-liner
-re-runs the packaged LaunchAgent install; the Store build of the client has no
-updater because the Store delivers it.
+installed agent is behind it. It never downloads, installs or restarts anything.
+It is installed by an upgrade, not by a fresh install: only the `--update` path
+(`install-agent.sh`, `install_prebuilt_update`) writes and enables the
+`ebbtop-agent-update-reminder.timer` unit, so a host that has only ever been
+fresh-installed has no timer until it is upgraded once. The macOS installer does
+not add a timer. On macOS the same one-liner re-runs the packaged LaunchAgent
+install; the Store build of the client has no updater because the Store
+delivers it.
 
 `CapabilityBoundingSet=` and `ProtectClock=` are deliberately absent from the
 packaged unit: a systemd user manager inside a nested namespace has only
@@ -446,6 +457,39 @@ uninstall, and which checks run natively versus on Linux — is in
 - Themes: Settings → Theme switches the palette between the built-in `dark` (the default, unchanged from previous releases), `light` and `contrast` (a high-contrast dark scheme). A pick repaints the window immediately and only the theme id is stored in `config.json`; a missing or unknown id resolves to `dark` and is never rewritten. A user theme is one JSON file per theme in the `themes` folder beside `config.json` (17 `#rrggbb` colour keys); the pane opens that folder, reloads it without a restart, and can write the active theme out as the worked example of the schema. A file named like a built-in theme replaces it. A file that fails to parse is reported by name and problem and the app stays on the default palette — never a half-applied one. The three shipped themes are contrast-gated per theme (`dark` keeps the previously audited numbers); user themes are not, and the pane says so. Schema and folder rules: `docs/themes.md`; numbers: `docs/accessibility-audit.md`.
 - Language: Settings → Display switches the interface between English, Simplified Chinese (Mainland) and Traditional Chinese (Taiwan); the choice is stored in `config.json` and lasts across launches. Host data stays canonical (hostnames, process names, users, paths and every number are painted as the agent reports them), and the bundled Noto Sans SC/TC faces are compiled in so Chinese renders offline. A stored value the build does not know falls back to English. `docs/l10n-scope.md` lists exactly what is and is not translated, and Settings → Display → Fonts and license shows the bundled font's OFL notice.
 - At under 1100 px wide it switches to a stacked layout. The upper boxes scroll so the process table keeps about 45% of the height down to the 480x420 minimum.
+
+## Development
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs its Rust job on a maintainer-operated
+self-hosted runner (`runs-on: [self-hosted, Linux, ebbtop-ci]`), not on a
+GitHub-hosted machine. That job is therefore not offered to forks or to
+outside-contributor pull requests: a PR from outside the project shows no CI
+result, and a change is checked locally before it is merged. Run the same steps
+the workflow runs, in its order:
+
+```sh
+rustc --version && cargo --version
+cargo test --locked -p ebbtop-core -p ebbtop-agent -p ebbtop-gui
+rustup component add clippy && cargo clippy --locked --workspace --all-targets -- -D warnings
+rustup component add rustfmt && cargo fmt --check
+cargo build --release --locked -p ebbtop-agent   # host compile check only
+```
+
+The last one is a compile check, not the shipped artifact: the release agent is
+built inside a pinned older-glibc image by
+`deploy/linux/build-agent-glibc-floor.sh`, and a host build links this host's
+glibc. The installer and bootstrap fixtures are separate jobs: the Linux ones
+run on the same self-hosted pool, the macOS ones in the GitHub-hosted Apple
+Silicon job. All run offline and need only `bash`:
+
+```sh
+bash deploy/bootstrap/test-install-portable.sh
+bash deploy/linux/test-install-latest.sh
+bash deploy/linux/test-agent-update.sh
+bash deploy/macos/test-install-macos.sh
+```
 
 ## Plan and acceptance
 

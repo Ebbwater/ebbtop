@@ -10,6 +10,10 @@ on:
 
 jobs:
   test:
+    # Maintainer-operated self-hosted runner, addressed by the `ebbtop-ci` label.
+    # It is not a GitHub-hosted runner, so this job is not offered to forks or
+    # outside-contributor pull requests; run the same checks locally instead
+    # (README, "Continuous integration").
     runs-on: [self-hosted, Linux, ebbtop-ci]
     timeout-minutes: 60
     steps:
