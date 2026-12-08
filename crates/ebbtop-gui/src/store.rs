@@ -9,9 +9,9 @@ use ebbtop_core::client::Scope;
 /// Fresh installs start with no sources (onboarding adds the first). This
 /// URL only identifies a legacy single-host config during migration.
 pub const LEGACY_DEFAULT_URL: &str = "ws://127.0.0.1:45976/ws";
-/// First-generation default (pre-scrub private builds). Recognized only so
-/// those installs keep their historic source name and keyring entry.
-const LEGACY_DEFAULT_URL_V1: &str = "ws://100.99.193.22:45976/ws";
+/// First-generation default (pre-scrub private builds). Recognized by
+/// shape only (see `is_legacy_v1_default`), so the address itself is
+/// not shipped in the binary.
 const KEYRING_SERVICE: &str = "ebbtop";
 
 fn default_true() -> bool {
@@ -258,10 +258,39 @@ pub fn parse_config(s: &str) -> Config {
     cfg
 }
 
+/// True for the first-generation default URL shape:
+/// `ws://<100.64.0.0/10 IPv4>:45976/ws` exactly. The pre-scrub builds
+/// defaulted to a tailnet host on the agent port; matching the shape
+/// keeps those installs' historic name and keyring entry without
+/// shipping the address itself. A tailnet URL on any other port, or
+/// with any other path, is an ordinary user-configured source.
+fn is_legacy_v1_default(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("ws://") else {
+        return false;
+    };
+    let Some((host_port, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if path != "ws" {
+        return false;
+    }
+    let Some((host, port)) = host_port.rsplit_once(':') else {
+        return false;
+    };
+    if port != "45976" {
+        return false;
+    }
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
 /// Display name for a migrated legacy URL: the old default keeps its
 /// historic name, anything else takes the URL host.
 pub fn name_from_url(u: &str) -> String {
-    if u == LEGACY_DEFAULT_URL || u == LEGACY_DEFAULT_URL_V1 {
+    if u == LEGACY_DEFAULT_URL || is_legacy_v1_default(u) {
         return "k-server".to_string();
     }
     let host = u
@@ -732,6 +761,29 @@ mod tests {
         let c = parse_config(&format!(r#"{{"url":"{LEGACY_DEFAULT_URL}"}}"#));
         assert_eq!(c.sources.len(), 1);
         assert_eq!(c.sources[0].name, "k-server");
+    }
+
+    #[test]
+    fn legacy_v1_shape_keeps_kserver_name() {
+        // Shape, not the historical address: any CGNAT host on the agent
+        // port with the /ws path migrates under the historic name, so the
+        // keyring entry keyed by that name keeps working.
+        let c = parse_config(r#"{"url":"ws://100.101.2.3:45976/ws"}"#);
+        assert_eq!(c.sources.len(), 1);
+        assert_eq!(c.sources[0].name, "k-server");
+        assert_eq!(name_from_url("ws://100.64.0.1:45976/ws"), "k-server");
+        assert_eq!(name_from_url("ws://100.127.255.255:45976/ws"), "k-server");
+    }
+
+    #[test]
+    fn tailnet_shape_misses_stay_ordinary_sources() {
+        // Outside 100.64.0.0/10, wrong port, wrong path or scheme: an
+        // ordinary user-configured source named by its host.
+        assert_eq!(name_from_url("ws://100.128.0.1:45976/ws"), "100.128.0.1");
+        assert_eq!(name_from_url("ws://100.101.2.3:1234/ws"), "100.101.2.3");
+        assert_eq!(name_from_url("ws://100.101.2.3:45976/other"), "100.101.2.3");
+        assert_eq!(name_from_url("wss://100.101.2.3:45976/ws"), "100.101.2.3");
+        assert_eq!(name_from_url("ws://192.168.1.10:45976/ws"), "192.168.1.10");
     }
 
     #[test]
