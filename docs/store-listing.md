@@ -670,17 +670,18 @@ launches.
 
 Known limitations, stated rather than glossed over: at 150-200% zoom
 some values start below the visible area until the pane is tabbed to or
-scrolled. No language hint is passed to the screen reader, so a reader may
-use the wrong voice for Chinese
-text. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+scrolled. Screen-reader language hints are partial: the app's own nodes
+(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
+do not set it yet, so some Chinese text may be read with the wrong
+voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
 buttons, drop-downs, text fields, pane titles, table headers and table
 rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant" or "screen-reader
-friendly": the remaining known limitation (no language hint to screen
-readers) makes a blanket claim false.
+friendly": the remaining known limitation (only partial language hints to
+screen readers) makes a blanket claim false.
 
 ## Notes for certification
 

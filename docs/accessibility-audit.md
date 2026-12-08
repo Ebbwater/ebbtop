@@ -347,14 +347,18 @@ a kill result landing — with no focus move (WCAG 4.1.3). Pinned by
 and then STALE as the sample ages past `STALE_MS`; the badge text itself
 stays static.
 
-### Minor — one global single-key shortcut, and no way to remap it (A-10)
+### Resolved for the dashboard — the `/` shortcut honours text-field focus (A-10)
 
-`/` focuses the filter from anywhere in the window (WCAG 2.1.4 wants such a
-shortcut to be remappable or limited to the focused component). Measured safe,
-which is why this is minor rather than a failure: typing `/` into a focused
-field does **not** steal the character or the focus — the wizard walkthrough
-types `t0/ken` into the token field and asserts both. Fix: honour the shortcut
-only when no text field has focus, or add a Settings toggle.
+`/` focuses the filter, but only when no text field holds focus: the
+dashboard guard is explicit now (`App::filter_focused`, recorded last
+frame at the filter field — the only text field on that screen), on top
+of the existing settings-open and screen-replacement guards for the
+Settings and onboarding fields. Typing `/` into the focused filter
+inserts it as a character (`a11y_slash_typed_into_the_filter_stays_text`);
+the wizard walkthrough's token-field typing (`t0/ken`) still passes
+unchanged. No Settings remap toggle was added: scoping beats
+configurability here, and the rejected alternative is recorded in
+issue #91.
 
 ### Passing — the Settings chord is a modifier shortcut, and 2.1.4 excludes it
 
@@ -374,15 +378,18 @@ cannot discard the window's unsaved edits. Measured and pinned by
 `a11y_key_command_comma_opens_settings` (unfocused, filter-focused, already-open
 and bare-comma cases in one walk).
 
-### Minor — no language hint reaches the screen reader (A-11)
+### Partially resolved — app-created nodes carry the UI language (A-11)
 
-The client ships three UI languages, but egui 0.37's AccessKit adapter never
-sets a node's `language` property (no `set_language` call exists anywhere in the
-adapter source), so the tree carries no BCP-47 hint in any locale. A screen
-reader therefore reads Chinese text with whatever voice the user has active,
-which is the exact case WCAG 3.1.2 covers. This is wiring egui does not offer
-today; the fix is an egui-side change or a post-pass over the update before it
-reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
+The client ships three UI languages. egui 0.37's AccessKit adapter never
+sets a node's `language` property (no `set_language` call exists anywhere
+in the adapter source), so egui's own widgets still carry no BCP-47 hint.
+Every node this app creates itself now sets it from the active locale
+(`Locale::active`, recorded at the top of `App::draw`): table rows, the
+splitter, painted meter/bar labels, pane titles, table headers and the
+Alert live region. A screen reader switches voice for those subtrees;
+built-in widget text (buttons, fields, menus) remains untagged until
+egui grows the property, and no full 3.1.1/3.1.2 claim is made. Pinned by
+`a11y_custom_nodes_carry_the_ui_language`.
 
 ### Passing inventory
 
@@ -430,7 +437,7 @@ app, and no claim is made about them:
 | 2.5.1–2.5.4 (pointer gestures), 3.3.x autocomplete | no multi-point or path-based gestures and no form autocomplete. **2.5.7 is in scope and satisfied**: the one pointer drag is the splitter, with `Top height` in Settings → Display as the no-drag alternative (A-8). **2.5.8 is in scope and satisfied for pointer targets**: controls, pane titles, table headers and rows measure at least 24px, see A-12. (2.1.4 is **in scope**: see A-10) |
 | 2.2.x (timing), 2.3.x (seizures), 3.2.x on load, 3.2.5, 3.3.4 | no time limits, no flashing, no re-authentication |
 | 2.4.1, 2.4.5, 3.2.3, 3.2.4 | single-window app: no blocks to bypass, no site navigation, consistent identification is trivial. (4.1.3 is **in scope**: see A-9) |
-| 3.1.x (language of page and parts) | **not out of scope any more, and not satisfied.** The client ships three UI languages (English, `zh-Hans-CN`, `zh-Hant-TW`) chosen in Settings → Display, but egui 0.37's AccessKit adapter never sets the `language` property on any node (`grep -rln set_language $CARGO_HOME/registry/src/*/egui-0.37.0/src/` returns nothing), so a screen reader is given no language hint in any locale and reads Chinese text with whatever voice is active. Recorded as gap A-11 for a later slice; no 3.1.1/3.1.2 claim is made. |
+| 3.1.x (language of page and parts) | **partially satisfied.** The client ships three UI languages (English, `zh-Hans-CN`, `zh-Hant-TW`) chosen in Settings → Display. Nodes this app creates itself (rows, meters, headers, titles, alerts) carry the active BCP-47 tag (A-11); egui's own widgets do not set the property yet in egui 0.37, so some Chinese text may still be read with the wrong voice. No full 3.1.1/3.1.2 claim is made. |
 | 1.4.3 (contrast) for disabled controls | exempt by the criterion; measured for the record |
 | 2.4.7 (focus visible), 2.4.3 (focus order), 1.4.11 | **in scope** — these are the ones A-3/A-4/A-7 report on |
 
@@ -550,17 +557,19 @@ launches.
 
 Known limitations, stated rather than glossed over: at 150-200% zoom
 some values start below the visible area until the pane is tabbed to or
-scrolled. No language hint is passed to the screen reader, so a reader may
-use the wrong voice for Chinese
-text. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+scrolled. Screen-reader language hints are partial: the app's own nodes
+(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
+do not set it yet, so some Chinese text may be read with the wrong
+voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
 buttons, drop-downs, text fields, pane titles, table headers and table
 rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant", or "screen-reader
-friendly" until the remaining known limitation is fixed: without a language
-hint to screen readers, a blanket compliance claim would be false.
+friendly" until the remaining known limitation is fixed: with only partial
+language hints to screen readers, a blanket compliance claim would be
+false.
 
 ## Follow-up slices this audit asks for
 
@@ -588,10 +597,12 @@ hint to screen readers, a blanket compliance claim would be false.
    thick when focused, and titles take the full-height accent rule.
 7. **Live region** (A-9, in issue #74): **done** (Alert node in the status
    bar, kill notes included); scope
-   the `/` shortcut to "no text field focused" or make it configurable (A-10).
-8. **Language property** (A-11, in issue #74): get the active BCP-47 tag onto the tree so a
-   screen reader switches voice with the UI language. Needs an egui-side change
-   or a post-pass over the AccessKit update.
+   the `/` shortcut to "no text field focused" or make it configurable (A-10):
+   **done by scoping** on the dashboard (explicit last-frame guard; the
+   Settings toggle alternative was rejected, see #91).
+8. **Language property** (A-11, in issue #74): **partially done.** App-created
+   nodes (rows, meters, headers, titles, alerts) carry the active BCP-47
+   tag; egui's own widgets cannot until egui sets the property upstream.
 9. **Pointer target size** (A-12, issue #73): **done.** One constant
    (`INTERACTIVE_MIN_H`, 24px) floors the widget height and `row_h`;
    controls, titles, headers and rows measure at least 24px (pitch 27px

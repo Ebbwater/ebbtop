@@ -26,6 +26,7 @@ pub(super) struct NodeInfo {
     pub(super) id: NodeId,
     pub(super) role: egui::Role,
     pub(super) label: Option<String>,
+    pub(super) language: Option<String>,
     pub(super) value: Option<String>,
     pub(super) description: Option<String>,
     pub(super) placeholder: Option<String>,
@@ -297,6 +298,7 @@ fn nodes_of(update: &TreeUpdate) -> Vec<NodeInfo> {
             id: *id,
             role: node.role(),
             label: node.label().map(str::to_string),
+            language: node.language().map(|s| s.to_string()),
             value: node.value().map(str::to_string),
             description: node.description().map(str::to_string),
             placeholder: node.placeholder().map(str::to_string),
@@ -1750,6 +1752,68 @@ fn a11y_status_changes_are_announced() {
     assert!(
         alert.name().is_some_and(|s| s.contains("STALE")),
         "stale alert must announce STALE: {alert:?}"
+    );
+}
+
+/// Finding A-11 (partial): nodes this app creates itself (rows, meters,
+/// headers, the Alert live region) carry the active UI language tag, so
+/// a screen reader switches voice for their text. egui's own widgets do
+/// not set the property yet (egui 0.37's AccessKit adapter never calls
+/// `set_language`), so built-in widget text stays untagged upstream.
+#[test]
+fn a11y_custom_nodes_carry_the_ui_language() {
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    app.cfg.language = "zh-Hans-CN".to_string();
+    let f = w.settle(&mut app, (960.0, 1000.0));
+    let alert = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Alert)
+        .expect("alert node");
+    assert_eq!(
+        alert.language.as_deref(),
+        Some("zh-Hans-CN"),
+        "alert node must carry the UI language: {alert:?}"
+    );
+    let row = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Row)
+        .expect("a Row node");
+    assert_eq!(
+        row.language.as_deref(),
+        Some("zh-Hans-CN"),
+        "row node must carry the UI language: {row:?}"
+    );
+    assert!(
+        f.nodes
+            .iter()
+            .any(|n| n.role == egui::Role::Label && n.language.as_deref() == Some("zh-Hans-CN")),
+        "painted meter labels must carry the UI language"
+    );
+}
+
+/// Finding A-10 (resolved for the dashboard): the `/` shortcut focuses
+/// the filter only when no text field holds focus. While typing in the
+/// filter itself, `/` stays a character.
+#[test]
+fn a11y_slash_typed_into_the_filter_stays_text() {
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    w.settle(&mut app, (960.0, 1000.0));
+    w.focus_matching(&mut app, (960.0, 1000.0), 400, |n| {
+        n.name() == Some("Filter processes")
+    })
+    .expect("the filter must be Tab-reachable");
+    w.frame(
+        &mut app,
+        (960.0, 1000.0),
+        vec![egui::Event::Text("a/b".to_string())],
+    );
+    assert_eq!(
+        app.filter, "a/b",
+        "typing / into the focused filter must insert it, not steal focus"
     );
 }
 

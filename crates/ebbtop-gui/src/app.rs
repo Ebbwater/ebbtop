@@ -485,6 +485,10 @@ pub struct App {
     /// drag updates the fraction every frame (in memory) but the config write
     /// happens once, on release — not a JSON serialize + rename per frame.
     splitter_dirty: bool,
+    /// The proc filter field held focus last frame (the `/` shortcut guard:
+    /// while typing there, `/` is a character, not a shortcut). One frame
+    /// of lag is fine: focus state is stable while typing.
+    filter_focused: bool,
 }
 
 fn local_time(ms: u64) -> String {
@@ -706,6 +710,7 @@ impl App {
             font_notice_open: false,
             fonts_locale: None,
             splitter_dirty: false,
+            filter_focused: false,
         }
     }
 
@@ -836,6 +841,7 @@ impl App {
         // test-built app has no `App::new`) and again after a locale switch.
         // Widget ids are positional, so this rebuilds the glyph atlas only.
         let loc = self.loc();
+        crate::l10n::Locale::set_active(loc);
         if self.fonts_locale != Some(loc) {
             l10n::install_fonts(ui.ctx(), loc);
             self.fonts_locale = Some(loc);
@@ -982,6 +988,7 @@ impl App {
                     // slider uses for the value it adjusts.
                     resp.ctx.accesskit_node_builder(resp.id, |node| {
                         node.set_role(egui::accesskit::Role::Splitter);
+                        node.set_language(loc.id());
                         node.set_label(l10n::text(loc, Key::TopHeight));
                         node.set_bounds(egui::accesskit::Rect {
                             x0: resp.rect.min.x.into(),
@@ -1394,6 +1401,7 @@ impl App {
             let announcement = self.kill_note.clone().unwrap_or_else(|| label.to_string());
             sep_resp.ctx.accesskit_node_builder(sep_resp.id, |node| {
                 node.set_role(egui::accesskit::Role::Alert);
+                node.set_language(loc.id());
                 node.set_label(announcement);
                 node.set_live(egui::accesskit::Live::Assertive);
                 node.set_bounds(egui::accesskit::Rect {
@@ -2611,6 +2619,7 @@ impl App {
                             let first = first_resp.expect("workload row has a first cell");
                             first.ctx.accesskit_node_builder(first.id, |node| {
                                 node.set_role(egui::accesskit::Role::Row);
+                                node.set_language(loc.id());
                                 node.set_label(format!(
                                     "{wl_name}: {} PIDs, {:5.1}% CPU, {}",
                                     g.pids,
@@ -2671,7 +2680,9 @@ impl App {
                 }
                 pinned_first(&p.rows, v, self.pinned)
             };
-            let want_focus = !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Slash));
+            let want_focus = !self.settings_open
+                && !self.filter_focused
+                && ui.input(|i| i.key_pressed(egui::Key::Slash));
             let mut clear_workload = false;
             // True while the filter holds the keyboard. The only text field on
             // this screen, and the one place a user types characters.
@@ -2685,6 +2696,7 @@ impl App {
                     )
                     .accessible_name(l10n::text(loc, Key::AccessFilterProcesses));
                 filter_has_focus = r.has_focus();
+                self.filter_focused = filter_has_focus;
                 if want_focus {
                     r.request_focus();
                 }
@@ -3045,6 +3057,7 @@ impl App {
                         let first = first_resp.expect("process row has a first cell");
                         first.ctx.accesskit_node_builder(first.id, |node| {
                             node.set_role(egui::accesskit::Role::Row);
+                            node.set_language(loc.id());
                             node.set_label(row_name);
                             node.set_bounds(egui::accesskit::Rect {
                                 x0: row_resp.rect.min.x.into(),

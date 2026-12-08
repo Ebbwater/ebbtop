@@ -250,6 +250,7 @@ pub fn paint_accesskit_label(ui: &Ui, id: egui::Id, rect: Rect, text: String) {
         // egui's own Label-role nodes carry their text as the value
         // (Response::fill_accesskit_node_from_widget_info); mirror that.
         node.set_value(text);
+        node.set_language(crate::l10n::Locale::active().id());
         node.set_bounds(egui::accesskit::Rect {
             x0: rect.min.x.into(),
             y0: rect.min.y.into(),

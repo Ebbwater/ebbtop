@@ -37,6 +37,10 @@ const FONT_ZH_HANT_NAME: &str = "noto-sans-tc";
 /// displayed text cannot drift from the checked-in bytes.
 pub const FONT_LICENSE_TEXT: &str = include_str!("../assets/fonts/LICENSE-OFL.txt");
 
+thread_local! {
+    static ACTIVE: std::cell::Cell<Locale> = const { std::cell::Cell::new(Locale::English) };
+}
+
 // ---------------------------------------------------------------- locales ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +64,18 @@ impl Locale {
             Locale::ZhHansCn => "zh-Hans-CN",
             Locale::ZhHantTw => "zh-Hant-TW",
         }
+    }
+
+    /// The active locale for this thread, set at the top of `App::draw`.
+    /// Widgets that paint without a `loc` in hand (the painted meters)
+    /// read it to tag their AccessKit nodes with the UI language (A-11).
+    pub fn active() -> Locale {
+        ACTIVE.with(|a| a.get())
+    }
+
+    /// Record the locale `App::draw` resolved for this frame.
+    pub fn set_active(loc: Locale) {
+        ACTIVE.with(|a| a.set(loc));
     }
 
     /// The name shown in the Settings language picker, in its own language.
