@@ -1778,20 +1778,13 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
     );
 
     // 2. The table row pitch, which is what a pointer has to hit to select a
-    //    row. Derived from `row_h = text_style_height(Monospace) + 4.0`.
+    //    row. Derived from `row_h = text_style_height(Monospace) + 4.0`,
+    //    measured on the Row nodes' tops (A-2 made rows Row-role nodes).
     let mut ys: Vec<f32> = f
         .nodes
         .iter()
-        .filter(|n| matches!(n.role, egui::Role::Label))
-        .filter_map(|n| {
-            let r = n.rect?;
-            let name = n.name()?;
-            if name.len() <= 6 && name.chars().all(|c| c.is_ascii_digit()) {
-                Some(r[1])
-            } else {
-                None
-            }
-        })
+        .filter(|n| n.role == egui::Role::Row)
+        .filter_map(|n| n.rect.map(|r| r[1]))
         .collect();
     ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let pitches: Vec<f32> = ys
