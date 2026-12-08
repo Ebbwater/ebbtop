@@ -71,9 +71,10 @@ impl NodeInfo {
     }
 
     /// The drag handle between the top panes and the tables: `Sense::drag()`,
-    /// no role, no name, no keyboard operation (finding A-8).
+    /// named Splitter role since A-2 (still no keyboard operation, finding
+    /// A-8).
     pub(super) fn is_splitter(&self) -> bool {
-        self.role == egui::Role::Unknown
+        self.role == egui::Role::Splitter
     }
 }
 
@@ -542,49 +543,115 @@ fn a11y_theme_pane_lists_every_theme_and_fits_the_minimum_window() {
     }
 }
 
-/// Finding A-2 / A-8 (pinned gap): `egui_extras` table rows and the drag
-/// handle are focusable but carry no role or name, so Tab lands on anonymous
-/// nodes and a screen reader announces nothing. The fixing slice names them
-/// (role `Cell`/`Row` plus the row text) and deletes this test.
+/// Finding A-2 (resolved): `egui_extras` table rows and the drag handle
+/// carry role, name and bounds. Every Row node in the tree is named and
+/// located, no anonymous GenericContainer row remains, the splitter is a
+/// named Splitter, and the tab walk no longer strands unnamed row stops.
 #[test]
-fn a11y_table_rows_and_splitter_have_no_role_or_name() {
+fn a11y_table_rows_and_splitter_have_role_and_name() {
     let mut w = Walk::new();
     let mut app = dashboard();
     let f = w.settle(&mut app, (960.0, 1000.0));
-    let rows = f.nodes.iter().filter(|n| n.is_table_row()).count();
-    let splitters = f.nodes.iter().filter(|n| n.is_splitter()).count();
-    assert!(rows > 0, "expected focusable unnamed table rows");
-    assert_eq!(splitters, 1, "expected exactly one unnamed drag handle");
-    // They also carry no bounds: a screen reader cannot say where the focused
-    // row is, and UIA hit-testing has nothing to point at.
-    let unlocated = f
+    let rows: Vec<_> = f
         .nodes
         .iter()
-        .filter(|n| n.is_table_row())
-        .filter(|n| {
-            n.rect
-                .is_none_or(|r| !r[0].is_finite() || r[2] <= r[0] || r[3] <= r[1])
-        })
+        .filter(|n| n.role == egui::Role::Row)
+        .collect();
+    assert!(
+        rows.len() > 1,
+        "expected rows from both tables, got {}",
+        rows.len()
+    );
+    for n in &rows {
+        assert!(
+            n.name().is_some_and(|s| !s.trim().is_empty()),
+            "table row without a name: {n:?}"
+        );
+        let r = n.rect.expect("table row without bounds");
+        assert!(
+            r[0].is_finite() && r[1].is_finite() && r[2] > r[0] && r[3] > r[1],
+            "table row bounds are empty: {r:?}"
+        );
+    }
+    // Row Uis themselves stay in the tree as unnamed GenericContainers
+    // (layout grouping), but with CLICK sense they are not focusable:
+    // Tab lands on the named first cell, whose node carries the Row role.
+    let focusable_unnamed = f
+        .nodes
+        .iter()
+        .filter(|n| n.is_table_row() && n.focus)
         .count();
     assert_eq!(
-        unlocated, rows,
-        "table rows must stay unlocated until A-2 is fixed"
+        focusable_unnamed, 0,
+        "focusable anonymous table rows remain"
+    );
+    let splitters: Vec<_> = f
+        .nodes
+        .iter()
+        .filter(|n| n.role == egui::Role::Splitter)
+        .collect();
+    assert_eq!(splitters.len(), 1, "expected exactly one named splitter");
+    assert!(
+        splitters[0].name().is_some_and(|s| !s.trim().is_empty()),
+        "splitter without a name"
+    );
+    let r = splitters[0].rect.expect("splitter without bounds");
+    assert!(
+        r[2] > r[0] && r[3] > r[1],
+        "splitter bounds are empty: {r:?}"
     );
 
-    // The rows are what Tab walks through: most stops in a cycle are anonymous.
+    // The rows are what Tab walks through: no stop may be an unnamed row.
     let mut w = Walk::new();
     let mut app = dashboard();
     w.settle(&mut app, (960.0, 1000.0));
     let mut unnamed_stops = 0;
-    for _ in 0..60 {
+    for _ in 0..400 {
         let f = w.tab(&mut app, (960.0, 1000.0));
-        if f.focus().is_some_and(|n| n.name().is_none()) {
+        // The Window node itself is unnamed at wrap points; it is the
+        // viewport, not a control (same exemption as scrollbars above).
+        if f.focus()
+            .is_some_and(|n| n.name().is_none() && n.role != egui::Role::Window)
+        {
             unnamed_stops += 1;
         }
     }
-    assert!(
-        unnamed_stops > 30,
-        "expected the table to dominate the tab order, got {unnamed_stops} unnamed stops"
+    assert_eq!(
+        unnamed_stops, 0,
+        "tab walk still strands {unnamed_stops} unnamed stops in 400 tabs"
+    );
+}
+
+/// The named first cell is the keyboard target (A-2): tabbing to a
+/// process row and pressing Space selects it, exactly as a click does.
+#[test]
+fn a11y_space_on_a_focused_process_row_selects_it() {
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    let (_, f) = w
+        .focus_matching(&mut app, (960.0, 1000.0), 400, |n| {
+            n.role == egui::Role::Row && n.name().is_some_and(|s| s.contains("(PID "))
+        })
+        .expect("a process row must be Tab-reachable");
+    let name = f
+        .focus()
+        .and_then(|n| n.name())
+        .expect("focused row without a name")
+        .to_string();
+    let pid = name
+        .split("(PID ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .expect("row name without a PID")
+        .trim()
+        .parse()
+        .expect("row PID does not parse");
+    w.frame(&mut app, (960.0, 1000.0), vec![key(egui::Key::Space)]);
+    w.frame(&mut app, (960.0, 1000.0), vec![]);
+    assert_eq!(
+        app.selected,
+        Some(pid),
+        "Space on a focused process row must select it (row {name:?})"
     );
 }
 
@@ -820,10 +887,11 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
 /// Invariant (passes): the tab order starts at the status bar, visits every
 /// pane title once, and wraps — no keyboard trap.
 ///
-/// This test also owns the tab census behind finding A-2: of 400 presses, 319
-/// land on anonymous nodes and 314 of those are `egui_extras` table rows. The
-/// counts are pinned exactly; a change in the row/tab model must update the
-/// finding, not widen it.
+/// This test also owns the tab census behind finding A-2: of 400 presses,
+/// 9 land on anonymous nodes, all of them the egui Window node itself at
+/// wrap points, and none are table rows (resolved: rows are named stops
+/// on their first cells). The counts are pinned exactly; a change in the
+/// row/tab model must update the finding, not widen it.
 #[test]
 fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
@@ -870,11 +938,11 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     // unchanged, and six fewer stops land on anonymous nodes because the cycle
     // wraps 6 presses earlier).
     assert_eq!(
-        unnamed_stops, 319,
+        unnamed_stops, 9,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
     );
     assert_eq!(
-        row_stops, 314,
+        row_stops, 0,
         "the table-row stop census moved; update A-2's numbers instead of widening the finding"
     );
 }
@@ -957,13 +1025,13 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
     let handle = to_rect(
         base.nodes
             .iter()
-            .find(|n| n.role == egui::Role::Unknown)
+            .find(|n| n.role == egui::Role::Splitter)
             .and_then(|n| n.rect)
             .expect("the splitter must have bounds"),
     );
     let before = paint_in(&base.shapes, handle);
     let (_, focused) = w
-        .focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Unknown)
+        .focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Splitter)
         .expect("the splitter must be focusable");
     let after = paint_in(&focused.shapes, handle);
     assert_eq!(
@@ -1151,7 +1219,7 @@ fn a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent() {
     let mut app = dashboard();
     w.settle(&mut app, SCREEN);
     let before = app.cfg.top_frac;
-    w.focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Unknown)
+    w.focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Splitter)
         .expect("the splitter must be focusable");
     for k in [
         egui::Key::ArrowDown,

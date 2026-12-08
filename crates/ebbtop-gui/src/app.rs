@@ -977,6 +977,19 @@ impl App {
                         egui::Stroke::new(if hover_like { 2.0 } else { 1.0 }, line_col),
                     );
                     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                    // Name the handle for assistive tech (A-2): the
+                    // splitter role plus the same label the Settings
+                    // slider uses for the value it adjusts.
+                    resp.ctx.accesskit_node_builder(resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::Splitter);
+                        node.set_label(l10n::text(loc, Key::TopHeight));
+                        node.set_bounds(egui::accesskit::Rect {
+                            x0: resp.rect.min.x.into(),
+                            y0: resp.rect.min.y.into(),
+                            x1: resp.rect.max.x.into(),
+                            y1: resp.rect.max.y.into(),
+                        });
+                    });
                     if resp.dragged() {
                         let d = resp.drag_delta().y;
                         if d.abs() > 0.0 && total_h > 0.0 {
@@ -2359,7 +2372,10 @@ impl App {
                 let mut tb = TableBuilder::new(ui)
                     .id_salt("workloads-table")
                     .striped(true)
-                    .sense(egui::Sense::click())
+                    // CLICK, not click(): rows keep whole-row mouse clicks
+                    // but leave the tab order; the named first cell is the
+                    // focusable row target (A-2).
+                    .sense(egui::Sense::CLICK)
                     .auto_shrink([false, true])
                     .max_scroll_height(row_h * 7.0)
                     .column(Column::remainder().at_least(120.0).clip(true))
@@ -2444,6 +2460,8 @@ impl App {
                         body.rows(row_h, groups.len(), |mut row| {
                             let g = &groups[row.index()];
                             let active = self.workload_filter.as_deref() == Some(g.key.as_str());
+                            let mut kb_activate = false;
+                            let mut first_resp = None;
                             row.set_selected(active);
                             let mono = |s: String, c: Color32| {
                                 RichText::new(s).monospace().color(if active {
@@ -2455,14 +2473,25 @@ impl App {
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
                                 let (label, hover) = workload_display(&g.key, st, loc);
-                                ui.add(
-                                    egui::Label::new(mono(
-                                        label,
-                                        if active { w::accent() } else { w::text() },
-                                    ))
-                                    .selectable(false),
-                                )
-                                .on_hover_text(hover);
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(mono(
+                                            label,
+                                            if active { w::accent() } else { w::text() },
+                                        ))
+                                        .selectable(false)
+                                        .sense(egui::Sense::focusable_noninteractive()),
+                                    )
+                                    .on_hover_text(hover);
+                                first_resp = Some(resp.clone());
+                                if resp.has_focus()
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::Enter)
+                                            || i.key_pressed(egui::Key::Space)
+                                    })
+                                {
+                                    kb_activate = true;
+                                }
                             });
                             row.col(|ui| {
                                 ui.add(
@@ -2494,7 +2523,30 @@ impl App {
                                     );
                                 });
                             }
-                            if row.response().clicked() {
+                            // Name the row node so a screen reader
+                            // announces the workload, not "group" (A-2).
+                            let row_resp = row.response();
+                            let (wl_name, _) = workload_display(&g.key, st, loc);
+                            let first = first_resp.expect("workload row has a first cell");
+                            first.ctx.accesskit_node_builder(first.id, |node| {
+                                node.set_role(egui::accesskit::Role::Row);
+                                node.set_label(format!(
+                                    "{wl_name}: {} PIDs, {:5.1}% CPU, {}",
+                                    g.pids,
+                                    g.cpu_usage,
+                                    view::bytes(g.mem_bytes)
+                                ));
+                                node.set_bounds(egui::accesskit::Rect {
+                                    x0: row_resp.rect.min.x.into(),
+                                    y0: row_resp.rect.min.y.into(),
+                                    x1: row_resp.rect.max.x.into(),
+                                    y1: row_resp.rect.max.y.into(),
+                                });
+                                if active {
+                                    node.set_selected(true);
+                                }
+                            });
+                            if row.response().clicked() || kb_activate {
                                 pick = Some(g.key.clone());
                             }
                         });
@@ -2699,7 +2751,8 @@ impl App {
             let mut tb = TableBuilder::new(ui)
                 .id_salt("proc-table")
                 .striped(true)
-                .sense(egui::Sense::click())
+                // CLICK, not click(): see the workloads table (A-2).
+                .sense(egui::Sense::CLICK)
                 .auto_shrink([false, false])
                 .max_scroll_height(max_h)
                 .column(Column::exact(64.0))
@@ -2779,6 +2832,8 @@ impl App {
                         let r = &p.rows[idx[row.index()]];
                         let row_wk = st.row_workload.get(idx[row.index()]).map(String::as_str);
                         let sel = selected == Some(r.pid);
+                        let mut kb_activate = false;
+                        let mut first_resp = None;
                         row.set_selected(sel);
                         let mono = |s: String, c: Color32| {
                             RichText::new(s).monospace().color(if sel {
@@ -2792,13 +2847,23 @@ impl App {
                             let pinned_here = self.pinned.is_some_and(|(pid, start)| {
                                 pid == r.pid && start == r.start_time_ms
                             });
-                            ui.add(
+                            let resp = ui.add(
                                 egui::Label::new(mono(
                                     r.pid.to_string(),
                                     if pinned_here { w::accent() } else { w::dim() },
                                 ))
-                                .selectable(false),
+                                .selectable(false)
+                                .sense(egui::Sense::focusable_noninteractive()),
                             );
+                            first_resp = Some(resp.clone());
+                            if resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        || i.key_pressed(egui::Key::Space)
+                                })
+                            {
+                                kb_activate = true;
+                            }
                         });
                         row.col(|ui| {
                             ui.add(
@@ -2859,7 +2924,37 @@ impl App {
                                     .on_hover_text(hover);
                             });
                         }
-                        if row.response().clicked() {
+                        // Name the row node like the workload rows (A-2):
+                        // identity first, then the numbers the row paints.
+                        let row_resp = row.response();
+                        let row_display = if r.name.trim().is_empty() {
+                            format!("PID {}", r.pid)
+                        } else {
+                            format!("{} (PID {})", r.name, r.pid)
+                        };
+                        let mut row_name =
+                            format!("{row_display}: {:5.1}% CPU, {:5.1}% MEM", r.cpu_usage, memf);
+                        if let Some(wk) = row_wk {
+                            let (wl_label, _) = workload_display(wk, st, loc);
+                            if !wl_label.is_empty() {
+                                row_name.push_str(&format!(", {wl_label}"));
+                            }
+                        }
+                        let first = first_resp.expect("process row has a first cell");
+                        first.ctx.accesskit_node_builder(first.id, |node| {
+                            node.set_role(egui::accesskit::Role::Row);
+                            node.set_label(row_name);
+                            node.set_bounds(egui::accesskit::Rect {
+                                x0: row_resp.rect.min.x.into(),
+                                y0: row_resp.rect.min.y.into(),
+                                x1: row_resp.rect.max.x.into(),
+                                y1: row_resp.rect.max.y.into(),
+                            });
+                            if sel {
+                                node.set_selected(true);
+                            }
+                        });
+                        if row.response().clicked() || kb_activate {
                             selected = if selected == Some(r.pid) {
                                 None
                             } else {

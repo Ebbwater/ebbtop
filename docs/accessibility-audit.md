@@ -53,33 +53,31 @@ a new painted-only string fails by name. Everything drawn through egui
 widgets was already exposed, so the gap was confined to these two painted
 widgets.
 
-### Blocker — table rows are anonymous, unlocated, and dominate the tab order (A-2)
+### Resolved — table rows are named, located, and named stops in the tab order (A-2)
 
-`egui_extras::TableRow` reports nothing: the row `Ui` senses clicks (so it is
-focusable and clickable) but the node has role `GenericContainer`, no name and
-**no bounds** (`Rect::NOTHING`). A screen reader announces "group" with nothing
-else; UIA has no rectangle to hit-test or highlight. The workload roll-up rows
-and the process rows fail the same way.
+`egui_extras::TableRow` still reports nothing itself, so each row's node is
+set from app code. The first cell is the focusable row target
+(`Sense::focusable_noninteractive`, activated with Enter/Space into the same
+path as a click; mouse clicks anywhere on the row still work through the
+table's `Sense::CLICK`, which keeps the anonymous row `Ui` out of the tab
+order). A `Row`-role node carrying the row's name (identity first, then the
+numbers the row paints), the union rect as bounds, and selection state is
+attached to that first cell's response. The splitter carries the `Splitter`
+role and the existing `Top height` label.
 
-```
-cargo test -p ebbtop-gui --locked a11y_table_rows_and_splitter_have_no_role_or_name
-```
-
-The same node class is what Tab walks through, so the tab order is the table: over
-400 Tab presses, **319 land on unnamed nodes, 314 of them table rows** (80 %).
-The census is pinned in the retained test, which prints it with `--nocapture`:
-
-```
-$ cargo test -p ebbtop-gui --locked a11y_tab_order_starts_in_the_status_bar_and_wraps -- --nocapture
-tab census: 319/400 unnamed stops, 314 of them table rows (wrap at press 143)
-```
+Measured after the fix: every Row node named with finite non-empty bounds,
+0 focusable anonymous row stops, and the 400-press census moved from 319
+unnamed stops (314 of them table rows, wrap at press 143) to 9 unnamed
+stops, all of them the egui Window node itself at wrap points (wrap at
+press 42). Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
+the census assertions in `a11y_tab_order_starts_in_the_status_bar_and_wraps`.
 
 Documented tab order (dashboard, no selection), 13 named stops before the table:
 
 1. `Settings` 2. `Dense` 3. `5m` 4. `60s` 5. pane title `v cpu · <model>`
 6. `v gpu · <model>` 7. `v mem` 8. `v disk` 9. `v net` 10. network-interface
 picker `ComboBox` (shows the fixture NIC) 11. `log scale` check box 12. the
-splitter (anonymous, see A-8) 13. `v workloads` (its hover text and AccessKit
+splitter (named `Top height` since A-2; keyboard operation is A-8) 13. `v workloads` (its hover text and AccessKit
 description explain the RSS-sum accounting), then the
 workload rows, that pane's five sort headers (the two memory headers carry the
 same explanation), the filter field, the
@@ -90,11 +88,6 @@ it.
 
 With a selection the detail pane appears before the table, so `v proc-detail` is
 stop 13 and `Kill` is stop 14 (`Tab` index 13).
-
-Fix (structural, not in this slice): give rows `Role::Row`/`Cell`, a name from
-the row's text, selection state, bounds, and a row focus model
-(`set_active_descendant` on a `Grid`/`Table` container is the UIA-friendly
-shape).
 
 ### Resolved — dialogs take focus when they open (A-3)
 
@@ -562,9 +555,7 @@ Language: the interface is available in English, Simplified Chinese and
 Traditional Chinese, chosen in Settings > Display and remembered between
 launches.
 
-Known limitations, stated rather than glossed over: the process table's rows are
-not yet announced individually by screen readers (the row data is read cell by
-cell), and at 150-200% zoom
+Known limitations, stated rather than glossed over: at 150-200% zoom
 the memory and disk panes keep some values below the visible area, where only a
 mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
 kill being refused) is not announced automatically, and no language hint is
@@ -576,14 +567,16 @@ with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant", or "screen-reader
-friendly" until A-2 is fixed: with the table rows invisible to a
+friendly" until the remaining known limitations are fixed: with clipped zoom
+panes, unannounced state changes, no language hint and sub-24px targets, a
+blanket compliance claim would be false.
 reader, a blanket compliance claim would be false.
 
 ## Follow-up slices this audit asks for
 
-1. **Rows** (A-2, issue #72): role, name, selection state, bounds and a focus
-   model for process and workload rows; delete
-   `a11y_table_rows_and_splitter_have_no_role_or_name`.
+1. **Rows** (A-2, issue #72): **done.** Row nodes carry role, name, bounds
+   and selection state; the splitter is a named Splitter; the tab census is
+   9 unnamed (Window) stops in 400 presses, 0 of them rows.
 2. **Painted gauges** (A-1, issue #71): **done.** Each meter/bar attaches a
    named Label node (`paint_accesskit_label`);
    `a11y_painted_metrics_are_in_the_tree` asserts every painted string is
