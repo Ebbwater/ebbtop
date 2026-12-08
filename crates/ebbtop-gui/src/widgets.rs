@@ -880,8 +880,8 @@ mod tests {
                 ("body text in a panel", 12.79),
                 ("body text in the status bar", 11.70),
                 ("body text in a table row", 12.01),
-                ("secondary text on the page", 5.03),
-                ("secondary text in a panel", 4.72),
+                ("secondary text on the page", 5.30),
+                ("secondary text in a panel", 4.98),
                 ("pane titles and the wordmark in panels", 7.61),
                 ("pane titles in the status bar", 6.96),
                 ("LIVE badge", 7.63),
@@ -945,11 +945,11 @@ mod tests {
     /// The audited gap ratios per theme: pairs pinned *below* AA on purpose.
     fn recorded_gaps(id: &str) -> &'static [(&'static str, f64)] {
         match id {
-            // A-6 stays open on the default scheme, exactly as audited.
+            // A-6 is closed on the default scheme (dim lightened, see the
+            // audit); only the selected-row pairs remain gaps, and selected
+            // cells paint selection_text there by design.
             "dark" => &[
-                ("secondary text in the status bar", 4.32),
-                ("secondary text in a striped row", 4.43),
-                ("dim palette on a selected row", 1.53),
+                ("dim palette on a selected row", 1.61),
                 ("accent palette on a selected row", 2.46),
             ],
             // The light and high-contrast schemes clear A-6 on both surfaces;
