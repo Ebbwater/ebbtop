@@ -221,6 +221,40 @@ fn probe_command() -> anyhow::Result<()> {
 ///
 /// Counters are block-layer bytes (`read_bytes`/`write_bytes`), not device
 /// throughput and not syscall bytes; see `io_rate` for the difference.
+/// `ebbtop-agent --spike-record <secs> <path>` (issue #56 prototype).
+///
+/// Samples active processes once a second and appends them to `path`
+/// as JSON lines (see `recorder.rs` for the record shape and bounds).
+/// Prints one summary JSON line at the end. Offline only: no listener,
+/// no token read, nothing served.
+fn spike_record_command() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let secs: u64 = arg_value("--spike-record")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let pos = args.iter().position(|a| a == "--spike-record").unwrap_or(0);
+    let Some(path) = args.get(pos + 2) else {
+        eprintln!("ebbtop-agent: --spike-record <secs> <path>");
+        std::process::exit(2);
+    };
+    let summary = ebbtop_agent::recorder::run_loop(secs, std::path::Path::new(path))
+        .map_err(|e| anyhow::anyhow!("spike-record: {e}"))?;
+    let (peak_pid, peak_start, peak_delta, peak_elapsed) = summary.peak.unwrap_or((0, 0, 0, 0));
+    println!(
+        "{{\"ticks\":{},\"records\":{},\"bytes\":{},\"pass_us_avg\":{},\"pass_us_max\":{},\"peak_pid\":{},\"peak_start_ticks\":{},\"peak_delta_ticks\":{},\"peak_elapsed_ms\":{}}}",
+        summary.ticks,
+        summary.records,
+        summary.bytes,
+        summary.pass_us_avg,
+        summary.pass_us_max,
+        peak_pid,
+        peak_start,
+        peak_delta,
+        peak_elapsed
+    );
+    Ok(())
+}
+
 fn io_sample_command() -> anyhow::Result<()> {
     let secs = arg_value("--io-sample")
         .and_then(|v| v.parse::<u64>().ok())
@@ -253,6 +287,10 @@ async fn async_main() -> anyhow::Result<()> {
 
     if arg_flag("--io-sample") {
         return io_sample_command();
+    }
+
+    if arg_flag("--spike-record") {
+        return spike_record_command();
     }
 
     if arg_flag("--pair") {
