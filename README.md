@@ -483,8 +483,9 @@ built inside a pinned older-glibc image by
 glibc. The installer and bootstrap fixtures are not all wired into CI: only the
 portable and macOS fixtures run, in the GitHub-hosted Apple Silicon job
 (`macos-agent.yml`). The Linux update and install-latest fixtures and the
-negative controls are run locally. All run offline and need `bash`, `shasum`
-and `python3`:
+negative controls are run locally. All run offline. The portable and macOS
+fixtures need `bash`, `shasum` and `python3`; the Linux ones need `bash` and
+`sha256sum`:
 
 ```sh
 bash deploy/bootstrap/test-install-portable.sh

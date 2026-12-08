@@ -206,8 +206,8 @@ release commit.
   executable inside a tarball and is ad-hoc (linker) signed only. The
   installer extracts it from a verified archive, and the LaunchAgent runs it
   as the user. A copy that carries the download quarantine attribute and is run
-  by hand can be killed by macOS; the installer path does not hit this in the
-  runs recorded so far. Signing remains a distribution decision and is not to
+  by hand can be killed by macOS. Whether the installer path is affected has
+  not been tested on a real install; only a dry run and stubbed fixtures exist. Signing remains a distribution decision and is not to
   be worked around with weaker Gatekeeper settings.
 - **No Intel Mac support.** The archive is `arm64` only.
 - **No pre-login startup.** A LaunchAgent needs a logged-in user.
