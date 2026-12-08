@@ -339,8 +339,8 @@ by role for that reason.
 
 ### Resolved — state changes are announced (A-9)
 
-The status bar carries an invisible `Alert` live node whose label is the
-current kill note, or the connection word when there is none. Screen
+The status bar's hairline separator node doubles as the `Alert` live
+region, its label the current kill note or connection word. Screen
 readers announce the change when the text flips — connection going STALE,
 a kill result landing — with no focus move (WCAG 4.1.3). Pinned by
 `a11y_status_changes_are_announced`, which asserts the node carries LIVE

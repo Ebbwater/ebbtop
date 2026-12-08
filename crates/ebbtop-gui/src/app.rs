@@ -1359,7 +1359,8 @@ impl App {
             // Hairline between the wordmark and the status cluster: a LINE
             // pixel, so the brand reads as the bar's mark rather than as the
             // first chip of the status line.
-            let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
+            let (sep, sep_resp) =
+                ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
             ui.painter().rect_filled(sep, 0.0, w::line());
             ui.add_space(1.0);
             let age = st.since_new_sample_ms(now);
@@ -1384,22 +1385,22 @@ impl App {
                     .strong()
                     .color(color),
             );
-            // Live announcement (A-9): an invisible Alert node whose label
-            // is the current kill note or connection word. Screen readers
-            // announce the change when the text flips (live -> stale,
-            // a kill result lands), without any focus move.
-            let (live_rect, live_resp) =
-                ui.allocate_exact_size(egui::vec2(1.0, 1.0), egui::Sense::hover());
+            // Live announcement (A-9): the hairline separator's node
+            // doubles as the Alert live region (zero layout cost; the
+            // bar is full at zoom 2). Its label is the current kill
+            // note or connection word, so screen readers announce the
+            // flip (live -> stale, a kill result lands) with no focus
+            // move.
             let announcement = self.kill_note.clone().unwrap_or_else(|| label.to_string());
-            live_resp.ctx.accesskit_node_builder(live_resp.id, |node| {
+            sep_resp.ctx.accesskit_node_builder(sep_resp.id, |node| {
                 node.set_role(egui::accesskit::Role::Alert);
                 node.set_label(announcement);
                 node.set_live(egui::accesskit::Live::Assertive);
                 node.set_bounds(egui::accesskit::Rect {
-                    x0: live_rect.min.x.into(),
-                    y0: live_rect.min.y.into(),
-                    x1: live_rect.max.x.into(),
-                    y1: live_rect.max.y.into(),
+                    x0: sep.min.x.into(),
+                    y0: sep.min.y.into(),
+                    x1: sep.max.x.into(),
+                    y1: sep.max.y.into(),
                 });
             });
             // Metrics hostname when live, else the configured source name,
