@@ -10,6 +10,7 @@ success.
 import contextlib
 import hashlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -368,6 +369,113 @@ class PublishTests(unittest.TestCase):
         verifier_patch.start()
         self.addCleanup(verifier_patch.stop)
 
+        self.submission_fixture_path = self.dir / "submission-fixture.json"
+        self.submission_state_path = self.dir / "submission-state.json"
+        self.write_submission_fixture()
+
+    def submission_fixture(self):
+        """A draft submission JSON shaped like the CLI's model output."""
+
+        def listing(image_name):
+            return {
+                "BaseListing": {
+                    "Title": "EbbTop",
+                    "Description": "old description",
+                    "ReleaseNotes": "old notes",
+                    "Images": [
+                        {
+                            "Id": "img-1",
+                            "ImageType": "Screenshot",
+                            "FileName": image_name,
+                            "FileStatus": "Uploaded",
+                        }
+                    ],
+                }
+            }
+
+        en = listing("ebbtop-store-1366x768-dashboard.png")
+        en["BaseListing"]["Images"].append(
+            {
+                "Id": "img-2",
+                "ImageType": "StoreLogo9x16",
+                "FileName": "ebbtop-store-1440x2160-poster.png",
+                "FileStatus": "Uploaded",
+            }
+        )
+        return {
+            "Id": "1152921504621243610",
+            "Pricing": {"PriceId": "Free"},
+            "FileUploadUrl": "https://fake.invalid/fileupload?se=2099",
+            "Listings": {
+                "en-us": en,
+                "zh-cn": listing("ebbtop-store-1366x768-dashboard-zh-cn.png"),
+                "zh-tw": listing("ebbtop-store-1366x768-dashboard-zh-tw.png"),
+            },
+            "ApplicationPackages": [
+                {"FileName": "EbbTop-0.3.3-x64.msix", "FileStatus": "Uploaded"}
+            ],
+        }
+
+    def write_submission_fixture(self, data=None):
+        payload = data if data is not None else self.submission_fixture()
+        self.submission_fixture_path.write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        self.submission_state_path.unlink(missing_ok=True)
+        return payload
+
+    def listing_tree(self, blocks=None):
+        """A temp repo tree: listing doc plus the art files the patcher needs."""
+        root = self.dir / "listing-tree"
+        art = root / "docs" / "store-art"
+        shots = root / "docs" / "store-screenshots"
+        art.mkdir(parents=True, exist_ok=True)
+        shots.mkdir(parents=True, exist_ok=True)
+        for name in (
+            "ebbtop-store-1366x768-dashboard.png",
+            "ebbtop-store-1366x768-dashboard-zh-cn.png",
+            "ebbtop-store-1366x768-dashboard-zh-tw.png",
+        ):
+            (shots / name).write_bytes(b"png")
+        for name in (
+            "ebbtop-store-1440x2160-poster.png",
+            "ebbtop-store-1440x2160-poster-zh-cn.png",
+            "ebbtop-store-1440x2160-poster-zh-tw.png",
+            "ebbtop-store-3840x2160-hero.png",
+            "ebbtop-store-3840x2160-hero-zh-cn.png",
+            "ebbtop-store-3840x2160-hero-zh-tw.png",
+            "ebbtop-store-1080x1080-box-art.png",
+        ):
+            (art / name).write_bytes(b"png")
+        merged = {
+            "en-us": "New since 0.3.2: two things.\n\n- One. First bullet.\n- Two. Second bullet.",
+            "zh-cn": "New since 0.3.2: x.\n\n- 甲。第一。\n- 乙。第二。",
+            "zh-tw": "New since 0.3.2: y.\n\n- 甲。第一。\n- 乙。第二。",
+        }
+        if blocks:
+            merged.update(blocks)
+        doc = root / "docs" / "store-listing.md"
+        doc.write_text(
+            f"### zh-CN What's new\n\n```\n{merged['zh-cn']}\n```\n\n"
+            f"### zh-TW What's new\n\n```\n{merged['zh-tw']}\n```\n\n"
+            f"## What's new in this version\n\n```\n{merged['en-us']}\n```\n",
+            encoding="utf-8",
+        )
+        return doc, root, merged
+
+    def publish_with_listing(self, fake, blocks=None):
+        source, root, expected = self.listing_tree(blocks)
+        report = publish(
+            self.artifact(),
+            "v0.3.3",
+            "9PJJXH1SBQ23",
+            fake,
+            self.env(),
+            listing_source=source,
+            art_root=root,
+        )
+        return report, expected
+
     def stdout(self):
         return self.out.getvalue()
 
@@ -428,15 +536,20 @@ class PublishTests(unittest.TestCase):
         script = self.dir / "fake-msstore.py"
         script.write_text(
             "#!/usr/bin/env python3\n"
+            "import json\n"
             "import os\n"
             "import sys\n"
             "from pathlib import Path\n"
             f"log = Path({str(self.cli_log_path)!r})\n"
+            f"state = Path({str(self.submission_state_path)!r})\n"
+            f"fixture = Path({str(self.submission_fixture_path)!r})\n"
             "sub = sys.argv[1] if len(sys.argv) > 1 else ''\n"
             "action = sys.argv[2] if len(sys.argv) > 2 else ''\n"
             "with log.open('a', encoding='utf-8') as fh:\n"
             "    fh.write(' '.join([sub, action]) + chr(10))\n"
-            "was_published = 'publish' in log.read_text(encoding='utf-8').split()\n"
+            "log_lines = log.read_text(encoding='utf-8').splitlines() if log.exists() else []\n"
+            "publish_calls = sum(1 for line in log_lines if line.startswith('publish '))\n"
+            "was_published = publish_calls > 0 or 'submission publish' in log_lines\n"
             "stream = sys.stderr if os.environ.get('FAKE_STATUS_STREAM') == 'stderr' else sys.stdout\n"
             "fallback = os.environ.get('FAKE_STATUS', 'Submission Status = Published')\n"
             "def answer(key):\n"
@@ -446,14 +559,41 @@ class PublishTests(unittest.TestCase):
             "    if os.environ.get('FAKE_EMPTY_KEYS', '').find(key) >= 0:\n"
             "        return ''\n"
             "    return os.environ.get(key, fallback)\n"
-            "if sub == 'submission' and action == 'status':\n"
-            "    key = 'FAKE_POST_STATUS' if was_published else 'FAKE_PRE_STATUS'\n"
-            "    print(answer(key), file=stream)\n"
-            "elif sub == 'publish':\n"
+            "if sub == 'submission' and action == 'get':\n"
+            "    stale = os.environ.get('FAKE_GET_STALE') == '1'\n"
+            "    source = fixture if stale or not state.exists() else state\n"
+            "    print(source.read_text(encoding='utf-8'))\n"
+            "elif sub == 'submission' and action == 'update':\n"
+            "    if len(sys.argv) < 5:\n"
+            "        print('update without a JSON argument', file=sys.stderr)\n"
+            "        raise SystemExit(2)\n"
+            "    state.write_text(sys.argv[4], encoding='utf-8')\n"
+            "    print('ok', file=stream)\n"
+            "elif sub == 'submission' and action == 'publish':\n"
             "    msg = answer('FAKE_PUBLISH_STATUS')\n"
             "    if msg:\n"
             "        print(msg, file=stream)\n"
+            "elif sub == 'publish':\n"
+            "    if publish_calls >= 2 and state.exists():\n"
+            "        data = json.loads(state.read_text(encoding='utf-8'))\n"
+            "        for lang, listing in (data.get('Listings') or {}).items():\n"
+            "            base = (listing or {}).get('BaseListing') or {}\n"
+            "            for img in base.get('Images') or []:\n"
+            "                if img.get('FileStatus') == 'PendingUpload':\n"
+            "                    leaf = str(img.get('FileName', '')).rsplit('/', 1)[-1]\n"
+            "                    img['FileName'] = lang + '/' + str(img.get('ImageType', '')) + '_' + leaf\n"
+            "                    img['FileStatus'] = 'Uploaded'\n"
+            "        state.write_text(json.dumps(data), encoding='utf-8')\n"
+            "    if '--noCommit' in sys.argv or '-nc' in sys.argv:\n"
+            "        print('ok', file=stream)\n"
+            "    else:\n"
+            "        msg = answer('FAKE_PUBLISH_STATUS')\n"
+            "        if msg:\n"
+            "            print(msg, file=stream)\n"
             f"    raise SystemExit({int(publish_exit)})\n"
+            "elif sub == 'submission' and action == 'status':\n"
+            "    key = 'FAKE_POST_STATUS' if was_published else 'FAKE_PRE_STATUS'\n"
+            "    print(answer(key), file=stream)\n"
             "else:\n"
             "    print('ok', file=stream)\n",
             encoding="utf-8",
@@ -461,7 +601,7 @@ class PublishTests(unittest.TestCase):
         script.chmod(0o755)
         return self.launcher(script)
 
-    def fake_failing_cli(self, subcommand, message, exit_code=1):
+    def fake_failing_cli(self, subcommand, message, exit_code=1, action=""):
         """A fake msstore that fails one subcommand with a real-looking error.
 
         The 0.4.2 publish died at `reconfigure`, a path no fixture exercised:
@@ -474,10 +614,12 @@ class PublishTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import sys\n"
             f"FAIL_ON = {subcommand!r}\n"
+            f"FAIL_ACTION = {action!r}\n"
             f"MESSAGE = {message!r}\n"
             f"EXIT = {int(exit_code)}\n"
             "sub = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-            "if sub == FAIL_ON:\n"
+            "action_argv = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "if sub == FAIL_ON and (not FAIL_ACTION or action_argv == FAIL_ACTION):\n"
             "    print(MESSAGE, file=sys.stderr)\n"
             "    raise SystemExit(EXIT)\n"
             "print('Submission Status = Published')\n",
@@ -519,6 +661,7 @@ class PublishTests(unittest.TestCase):
     def reset_cli_state(self):
         """Forget earlier calls, so a subtest's pre-flight read is the first."""
         self.cli_log_path.unlink(missing_ok=True)
+        self.submission_state_path.unlink(missing_ok=True)
 
     # --- pre-flight gates -------------------------------------------------
 
@@ -793,6 +936,122 @@ class PublishTests(unittest.TestCase):
         for value in env.values():
             self.assertNotIn(value, plan + self.stderr())
 
+    # --- listing automation (draft flow) -----------------------------------
+
+    def test_listing_update_patches_notes_and_images_then_commits(self):
+        fake = self.fake_cli({
+            "FAKE_PRE_STATUS": "Submission Status = Published",
+            "FAKE_PUBLISH_STATUS": "Submission Committed with status CommitStarted",
+            "FAKE_POST_STATUS": "Submission Status = Certification",
+        })
+        report, expected = self.publish_with_listing(fake)
+        self.assertTrue(report.accepted)
+        self.assertEqual(report.listing_languages, ("en-us", "zh-cn", "zh-tw"))
+        state = json.loads(self.submission_state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["Pricing"]["PriceId"], "Free")
+        for language, block in expected.items():
+            self.assertEqual(
+                state["Listings"][language]["BaseListing"]["ReleaseNotes"], block
+            )
+        en_images = state["Listings"]["en-us"]["BaseListing"]["Images"]
+        by_type = {}
+        for img in en_images:
+            by_type.setdefault(img["ImageType"], []).append(img)
+        # Existing screenshot slot re-uploaded through the bundle rewrite.
+        self.assertTrue(
+            by_type["Screenshot"][0]["FileName"].startswith("en-us/Screenshot_")
+        )
+        self.assertEqual(by_type["Screenshot"][0]["FileStatus"], "Uploaded")
+        # Existing poster slot kept, not duplicated by the addition pass.
+        self.assertEqual(len(by_type["StoreLogo9x16"]), 1)
+        self.assertIn(
+            "1440x2160-poster.png", by_type["StoreLogo9x16"][0]["FileName"]
+        )
+        # Hero slot added (the fixture has no PromotionalArt16x9 entry).
+        self.assertEqual(len(by_type["PromotionalArt16x9"]), 1)
+        self.assertIn(
+            "3840x2160-hero.png", by_type["PromotionalArt16x9"][0]["FileName"]
+        )
+        # en: screenshot + poster + hero + box; zh: screenshot + poster + hero.
+        self.assertEqual(report.listing_images, 10)
+        log = self.cli_log()
+        self.assertIn("submission get", log)
+        self.assertIn("submission update", log)
+        self.assertIn("submission publish", log)
+        self.assertEqual(
+            sum(1 for line in log.splitlines() if line.startswith("publish ")), 2
+        )
+
+    def test_listing_gate_refuses_long_block_before_any_cli_call(self):
+        fake = self.fake_cli({})
+        long_block = "- One.\n" + "x" * 1500
+        with self.assertRaises(PublishError):
+            self.publish_with_listing(fake, blocks={"en-us": long_block})
+        self.assertEqual(self.cli_log(), "")
+
+    def test_listing_gate_refuses_bullet_mismatch_before_any_cli_call(self):
+        fake = self.fake_cli({})
+        with self.assertRaises(PublishError):
+            self.publish_with_listing(
+                fake, blocks={"zh-cn": "- Only. One bullet."}
+            )
+        self.assertEqual(self.cli_log(), "")
+
+    def test_unpreservable_pricing_refuses_before_commit(self):
+        data = self.submission_fixture()
+        data["Pricing"]["PriceId"] = "Base"
+        self.write_submission_fixture(data)
+        fake = self.fake_cli({})
+        with self.assertRaises(PublishError) as caught:
+            self.publish_with_listing(fake)
+        self.assertIn("PriceId", str(caught.exception))
+        self.assertNotIn("submission update", self.cli_log())
+        self.assertNotIn("submission publish", self.cli_log())
+
+    def test_readback_mismatch_refuses_commit(self):
+        fake = self.fake_cli({
+            "FAKE_GET_STALE": "1",
+            "FAKE_PRE_STATUS": "Submission Status = Published",
+            "FAKE_PUBLISH_STATUS": "Submission Committed with status CommitStarted",
+            "FAKE_POST_STATUS": "Submission Status = Certification",
+        })
+        with self.assertRaises(PublishError) as caught:
+            self.publish_with_listing(fake)
+        self.assertIn("readback", str(caught.exception))
+        self.assertNotIn("submission publish", self.cli_log())
+
+    def test_submission_get_failure_fails_closed(self):
+        fake = self.fake_failing_cli(
+            "submission", "Error: get exploded", action="get"
+        )
+        source, root, _ = self.listing_tree()
+        with self.assertRaises(PublishError) as caught:
+            publish(
+                self.artifact(),
+                "v0.3.3",
+                "9PJJXH1SBQ23",
+                fake,
+                self.env(),
+                listing_source=source,
+                art_root=root,
+            )
+        self.assertIn("submission get", str(caught.exception))
+        self.assertIn("get exploded", str(caught.exception))
+
+    def test_dry_run_plan_shows_the_draft_flow(self):
+        fake = self.fake_cli({})
+        publish(
+            self.artifact(), "v0.3.3", "9PJJXH1SBQ23", fake, self.env(),
+            dry_run=True,
+        )
+        plan = self.stdout()
+        self.assertIn("--noCommit", plan)
+        self.assertIn("submission get", plan)
+        self.assertIn("submission update", plan)
+        self.assertIn("submission publish", plan)
+        self.assertNotIn("poll", plan)
+        self.assertEqual(self.cli_log(), "")
+
     def test_cli_argv_runs_a_windows_shim_through_the_interpreter(self):
         """A `.cmd` cannot be started by CreateProcess; it must go via Python.
 
@@ -849,6 +1108,7 @@ class PublishTests(unittest.TestCase):
 
     def test_publish_reconfigure_prefers_certificate_over_secret(self):
         calls = []
+        stored = {}
 
         def capture_cli(cmd, label, timeout=None, *, creds=None):
             calls.append(cmd)
@@ -861,7 +1121,20 @@ class PublishTests(unittest.TestCase):
                     if count == 1
                     else "Submission Status = Certification\n"
                 )
+            if cmd[1:3] == ["submission", "get"]:
+                return json.dumps(stored.get("submission") or self.submission_fixture())
+            if cmd[1:3] == ["submission", "update"]:
+                stored["submission"] = json.loads(cmd[4])
+                return ""
+            if cmd[1:3] == ["submission", "publish"]:
+                return "Submission Committed with status CommitStarted\n"
             if cmd[1] == "publish":
+                # The second draft publish consumes PendingUpload images.
+                if stored.get("submission") is not None:
+                    for listing in stored["submission"]["Listings"].values():
+                        for img in listing["BaseListing"].get("Images") or []:
+                            if img.get("FileStatus") == "PendingUpload":
+                                img["FileStatus"] = "Uploaded"
                 return "Submission Committed with status CommitStarted\n"
             return ""
 
