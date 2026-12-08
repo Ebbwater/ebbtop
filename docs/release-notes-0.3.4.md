@@ -25,4 +25,5 @@ A release for unified agent updating, issue 17.
 The agent version is additive and already shipped; existing agents keep working
 with their current tokens. No wire-format or privilege change.
 
-See `ISSUE-17-WORKPLAN.md` for verification evidence.
+The behaviour is covered by the suite: agent-update, portable-install and
+probe-token tests under `deploy/` and `crates/`.

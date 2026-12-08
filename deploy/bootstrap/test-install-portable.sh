@@ -60,8 +60,7 @@ if [[ -n "${EBBTOP_BASH32:-}" && -x "${EBBTOP_BASH32}" ]]; then
   BASH32="$EBBTOP_BASH32"
 fi
 if [[ -z "$BASH32" ]] && (( RUN_BASH32 )); then
-  for c in /home/kyler/.hermes/profiles/builder-hard/cache/scratch/bash32/bash-3.2.57/bash \
-           /opt/bash-3.2/bin/bash /usr/local/bin/bash3.2; do
+  for c in /opt/bash-3.2/bin/bash /usr/local/bin/bash3.2 /usr/local/bin/bash-3.2; do
     [[ -x "$c" ]] && { BASH32="$c"; break; }
   done
 fi
@@ -205,7 +204,7 @@ case " $* " in
   *" -t "*) echo 4242; exit 0 ;;
 esac
 echo "COMMAND     PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME"
-echo "ebbtop-age 4242 kyler    7u  IPv4 0x1234567890abcdef      0t0  TCP $(cat "$STATE/bind"):45976 (LISTEN)"
+echo "ebbtop-age 4242 svc-user    7u  IPv4 0x1234567890abcdef      0t0  TCP $(cat "$STATE/bind"):45976 (LISTEN)"
 EOF
 
 # ps: `-p <pid> -o comm=`. A real launchd job's comm is the executable it

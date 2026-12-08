@@ -393,8 +393,8 @@ mod tests {
     fn sort_cpu_desc_with_pid_tiebreak() {
         let rows = vec![
             p(3, "a", "root", 1.0, 0),
-            p(1, "b", "kyler", 5.0, 0),
-            p(2, "c", "kyler", 1.0, 0),
+            p(1, "b", "svc-user", 5.0, 0),
+            p(2, "c", "svc-user", 1.0, 0),
         ];
         let pids: Vec<u32> = select_rows(&rows, "", SortKey::Cpu, true)
             .iter()
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn filter_matches_name_user_pid_case_insensitive() {
         let rows = vec![
-            p(10, "Hermes", "kyler", 0.0, 0),
+            p(10, "Hermes", "svc-user", 0.0, 0),
             p(222, "sshd", "root", 0.0, 0),
         ];
         assert_eq!(select_rows(&rows, "herm", SortKey::Pid, false), vec![0]);
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn root_owned() {
         assert!(is_root_owned("root"));
-        assert!(!is_root_owned("kyler"));
+        assert!(!is_root_owned("svc-user"));
         assert!(!is_root_owned(""));
     }
 
@@ -455,25 +455,26 @@ mod tests {
         assert_eq!(uptime(420), "7m");
     }
 
-    /// Real cgroup paths from k-server (podman 5.7.0, rootless, quadlet units).
+    /// Real cgroup path shapes (podman 5.7.0, rootless, quadlet units); the
+    /// container id is a fixture, not a live one.
     const ID: &str = "65326a2caf20c491810c381f5b09e81c74c0fef5819e05ddd4205ec0335d25d7";
 
     fn pg(cgroup: &str, mem: u64, cpu: f32) -> Process {
         Process {
             cgroup: cgroup.into(),
-            ..p(1, "x", "kyler", cpu, mem)
+            ..p(1, "x", "svc-user", cpu, mem)
         }
     }
 
     #[test]
     fn workload_key_groups_payload_with_its_helpers() {
         let payload = format!(
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-{ID}"
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/libpod-payload-{ID}"
         );
         let conmon =
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/runtime";
-        assert_eq!(workload_key(&payload), "davy-pg.service");
-        assert_eq!(workload_key(conmon), "davy-pg.service");
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/runtime";
+        assert_eq!(workload_key(&payload), "atlas-db.service");
+        assert_eq!(workload_key(conmon), "atlas-db.service");
     }
 
     /// Wire values are untrusted: near-u64::MAX RSS rows must saturate the
@@ -530,9 +531,9 @@ mod tests {
     fn workload_key_units_scopes_and_host() {
         assert_eq!(
             workload_key(
-                "/user.slice/user-1000.slice/user@1000.service/app.slice/wn-ci-runner-2.service"
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/ci-runner.service"
             ),
-            "wn-ci-runner-2.service"
+            "ci-runner.service"
         );
         assert_eq!(workload_key("/init.scope"), "init.scope");
         assert_eq!(workload_key(""), "");
@@ -545,13 +546,13 @@ mod tests {
         assert_eq!(container_id(&format!("libpod-conmon-{ID}.scope")), Some(ID));
         assert_eq!(container_id(&format!("libpod-{ID}.scope")), Some(ID));
         assert_eq!(container_id("libpod-notanid"), None);
-        assert_eq!(container_id("davy-pg.service"), None);
+        assert_eq!(container_id("atlas-db.service"), None);
     }
 
     #[test]
     fn workload_labels_are_short_but_identifying() {
         assert_eq!(workload_label(""), "(host)");
-        assert_eq!(workload_label("davy-pg.service"), "davy-pg");
+        assert_eq!(workload_label("atlas-db.service"), "atlas-db");
         assert_eq!(workload_label("init.scope"), "init.scope");
         assert_eq!(
             workload_label(&format!("libpod-{ID}")),
@@ -562,11 +563,11 @@ mod tests {
     #[test]
     fn group_by_workload_sums_and_orders() {
         let payload = format!(
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-{ID}"
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/libpod-payload-{ID}"
         );
         let conmon =
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/runtime";
-        let ci = "/user.slice/user-1000.slice/user@1000.service/app.slice/wn-ci-runner-2.service";
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/runtime";
+        let ci = "/user.slice/user-1000.slice/user@1000.service/app.slice/ci-runner.service";
         let rows = vec![
             pg(&payload, 900 << 20, 4.0),
             pg(conmon, 3 << 20, 0.5),
@@ -575,34 +576,34 @@ mod tests {
         ];
         let groups = group_by_workload(&rows);
         assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].key, "davy-pg.service");
+        assert_eq!(groups[0].key, "atlas-db.service");
         assert_eq!(groups[0].pids, 2);
         assert_eq!(groups[0].mem_bytes, 903 << 20);
         assert_eq!(groups[0].cpu_usage, 4.5);
-        assert_eq!(groups[1].key, "wn-ci-runner-2.service");
+        assert_eq!(groups[1].key, "ci-runner.service");
         assert_eq!(groups[2].key, "");
     }
 
-    /// Four groups with distinct PIDs and CPU%, one memory tie (davy-pg and
-    /// wan-ci) and one CPU tie (davy-pg and the host group, whose label is
+    /// Four groups with distinct PIDs and CPU%, one memory tie (atlas-db and
+    /// ci-runner) and one CPU tie (atlas-db and the host group, whose label is
     /// "(host)"), so every direction is unambiguous and the tiebreak is
     /// exercised on both numeric keys.
     fn sort_fixture() -> Vec<WorkloadGroup> {
         vec![
             WorkloadGroup {
-                key: "davy-pg.service".into(),
+                key: "atlas-db.service".into(),
                 pids: 3,
                 cpu_usage: 4.5,
                 mem_bytes: 900 << 20,
             },
             WorkloadGroup {
-                key: "hindsight.service".into(),
+                key: "atlas-search.service".into(),
                 pids: 2,
                 cpu_usage: 6.0,
                 mem_bytes: 700 << 20,
             },
             WorkloadGroup {
-                key: "wan-ci.service".into(),
+                key: "ci-runner.service".into(),
                 pids: 5,
                 cpu_usage: 1.0,
                 mem_bytes: 900 << 20,
@@ -628,43 +629,83 @@ mod tests {
     fn sort_workloads_covers_every_key_in_both_directions() {
         assert_eq!(
             keys_after(WorkloadSortKey::Name, false),
-            ["", "davy-pg.service", "hindsight.service", "wan-ci.service"]
+            [
+                "",
+                "atlas-db.service",
+                "atlas-search.service",
+                "ci-runner.service"
+            ]
         );
         assert_eq!(
             keys_after(WorkloadSortKey::Name, true),
-            ["wan-ci.service", "hindsight.service", "davy-pg.service", ""]
+            [
+                "ci-runner.service",
+                "atlas-search.service",
+                "atlas-db.service",
+                ""
+            ]
         );
         assert_eq!(
             keys_after(WorkloadSortKey::Pids, false),
-            ["hindsight.service", "davy-pg.service", "wan-ci.service", ""]
+            [
+                "atlas-search.service",
+                "atlas-db.service",
+                "ci-runner.service",
+                ""
+            ]
         );
         assert_eq!(
             keys_after(WorkloadSortKey::Pids, true),
-            ["", "wan-ci.service", "davy-pg.service", "hindsight.service"]
+            [
+                "",
+                "ci-runner.service",
+                "atlas-db.service",
+                "atlas-search.service"
+            ]
         );
         // Equal CPU: the tiebreak is the key, ascending in both directions,
         // so a reversed sort does not shuffle equal rows between ticks.
         assert_eq!(
             keys_after(WorkloadSortKey::Cpu, true),
-            ["hindsight.service", "", "davy-pg.service", "wan-ci.service"]
+            [
+                "atlas-search.service",
+                "",
+                "atlas-db.service",
+                "ci-runner.service"
+            ]
         );
         assert_eq!(
             keys_after(WorkloadSortKey::Cpu, false),
-            ["wan-ci.service", "", "davy-pg.service", "hindsight.service"]
+            [
+                "ci-runner.service",
+                "",
+                "atlas-db.service",
+                "atlas-search.service"
+            ]
         );
         // Equal memory, same rule.
         assert_eq!(
             keys_after(WorkloadSortKey::Mem, true),
-            ["davy-pg.service", "wan-ci.service", "hindsight.service", ""]
+            [
+                "atlas-db.service",
+                "ci-runner.service",
+                "atlas-search.service",
+                ""
+            ]
         );
         assert_eq!(
             keys_after(WorkloadSortKey::Mem, false),
-            ["", "hindsight.service", "davy-pg.service", "wan-ci.service"]
+            [
+                "",
+                "atlas-search.service",
+                "atlas-db.service",
+                "ci-runner.service"
+            ]
         );
     }
 
     /// Name ordering is case-insensitive, like the process table's Name
-    /// column: a unit written "Davy-pg.service" sorts with "davy-pg".
+    /// column: a unit written "Davy-pg.service" sorts with "atlas-db".
     #[test]
     fn sort_workloads_name_ignores_case() {
         let mut g = vec![
@@ -698,10 +739,10 @@ mod tests {
     #[test]
     fn default_workload_sort_matches_group_by_workload() {
         let payload = format!(
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-{ID}"
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/libpod-payload-{ID}"
         );
         let conmon =
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/runtime";
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/runtime";
         let rows = vec![
             pg(&payload, 900 << 20, 4.0),
             pg(conmon, 3 << 20, 0.5),
@@ -713,12 +754,12 @@ mod tests {
         let mut sorted = expected.clone();
         sort_workloads(&mut sorted, WorkloadSortKey::Mem, true);
         assert_eq!(sorted, expected);
-        // The memory tie on two groups broke on key, and the summed davy-pg
+        // The memory tie on two groups broke on key, and the summed atlas-db
         // group outranks both of them.
         assert_eq!(
             expected.iter().map(|w| w.key.as_str()).collect::<Vec<_>>(),
             [
-                "davy-pg.service",
+                "atlas-db.service",
                 "a-1.service",
                 "b-2.service",
                 "init.scope"
@@ -732,10 +773,10 @@ mod tests {
     fn select_rows_sorts_by_workload_label_then_pid() {
         let base = "/user.slice/user-1000.slice/user@1000.service/app.slice";
         let mut rows = vec![
-            p(9, "a", "kyler", 0.0, 0),
-            p(4, "b", "kyler", 0.0, 0),
-            p(7, "c", "kyler", 0.0, 0),
-            p(2, "d", "kyler", 0.0, 0),
+            p(9, "a", "svc-user", 0.0, 0),
+            p(4, "b", "svc-user", 0.0, 0),
+            p(7, "c", "svc-user", 0.0, 0),
+            p(2, "d", "svc-user", 0.0, 0),
         ];
         rows[1].cgroup = format!("{base}/zulu.service");
         rows[2].cgroup = format!("{base}/alpha.service");
@@ -799,9 +840,9 @@ mod tests {
         );
 
         let mut rows = vec![
-            p(1, "a", "kyler", 0.0, 0),
-            p(2, "b", "kyler", 0.0, 0),
-            p(3, "c", "kyler", 0.0, 0),
+            p(1, "a", "svc-user", 0.0, 0),
+            p(2, "b", "svc-user", 0.0, 0),
+            p(3, "c", "svc-user", 0.0, 0),
         ];
         rows[0].cgroup = format!("{base}/libpod-{zb}.scope");
         rows[1].cgroup = format!("{base}/libpod-{za}.scope");

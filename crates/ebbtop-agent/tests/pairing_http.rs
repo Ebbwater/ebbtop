@@ -103,7 +103,7 @@ async fn a_code_is_exchanged_once_for_a_read_only_token() {
     let (status, head, body) = post(
         h.addr,
         "/pair",
-        &format!(r#"{{"code":"{}","label":"kyler-laptop"}}"#, pending.code),
+        &format!(r#"{{"code":"{}","label":"ops-laptop"}}"#, pending.code),
     )
     .await;
     assert_eq!(status, 200, "body: {body}");

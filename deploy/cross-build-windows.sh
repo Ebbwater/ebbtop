@@ -5,7 +5,7 @@
 # ~/.local/opt/llvm-mingw. Static CRT so the exe needs only system DLLs.
 # EBBTOP_LLVM_MINGW_BIN overrides that bin/ path; the hosted release workflow
 # (.github/workflows/windows-build.yml) downloads the same pinned tarball and
-# runs THIS script, so k-server and GitHub-hosted builds cannot drift.
+# runs THIS script, so a local and a GitHub-hosted build cannot drift.
 # The .exe icon and the VERSIONINFO block (crates/*/build.rs, winresource)
 # need the rc step: llvm-windres/llvm-ar. winresource shells out to them for
 # *-gnullvm targets, so PATH with $LM first is load-bearing, and WINDRES/AR are
@@ -35,7 +35,7 @@ export AR="$LM/llvm-ar"
 # Release builds must not silently ship an exe without VERSIONINFO.
 export EBBTOP_REQUIRE_VERSIONINFO=1
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang
-export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/w=/build/ebbtop --remap-path-prefix=/usr/local/rustup=/rust --remap-path-prefix=$REPO=/build/ebbtop"
 # Optional feature passthrough: package-msix.sh sets EBBTOP_CARGO_FEATURES=store
 # for the Microsoft Store build (updater compiled out). Empty means the regular
 # release build with default features.

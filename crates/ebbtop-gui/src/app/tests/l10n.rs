@@ -245,7 +245,7 @@ fn l10n_english_default_unchanged() {
 /// without losing the rest of the config.
 #[test]
 fn l10n_old_config_defaults_to_english() {
-    let old = store::parse_config(r#"{"sources":[{"name":"k-server","url":"ws://h:45976/ws"}]}"#);
+    let old = store::parse_config(r#"{"sources":[{"name":"host-lab","url":"ws://h:45976/ws"}]}"#);
     assert_eq!(old.language, "en");
     assert_eq!(old.locale(), Locale::English);
     assert_eq!(old.sources.len(), 1, "old config keeps its sources");
@@ -1000,7 +1000,7 @@ fn l10n_no_localized_text_in_config_or_log() {
 fn dash_in(locale: Locale) -> App {
     let mut app = app_in(locale);
     app.cfg.sources = vec![store::Source {
-        name: "k-server".into(),
+        name: "host-lab".into(),
         url: "ws://h:45976/ws".into(),
         ..Default::default()
     }];
@@ -1038,7 +1038,7 @@ fn l10n_kill_dialog_localized_both_scripts() {
         let want = l10n::fmt(
             loc,
             Key::KillConfirmBody,
-            &["hottest-proc", "4242", "k-server"],
+            &["hottest-proc", "4242", "host-lab"],
         );
         assert!(
             text.contains(&want),
@@ -1090,7 +1090,7 @@ fn l10n_kill_dialog_localized_both_scripts() {
         );
     }
     assert!(
-        text.contains(r#"Send SIGTERM to "hottest-proc" (pid 4242)? k-server will terminate this process. This cannot be undone."#),
+        text.contains(r#"Send SIGTERM to "hottest-proc" (pid 4242)? host-lab will terminate this process. This cannot be undone."#),
         "English confirmation sentence changed: {text:.600}"
     );
 }
@@ -1476,7 +1476,7 @@ fn l10n_discovery_and_pairing_localized_both_scripts() {
             let ob = found.onboard.as_mut().expect("wizard");
             ob.discovery
                 .agents
-                .push(agent("k-server", "0.2.9", "10.0.0.5", 45976));
+                .push(agent("host-lab", "0.2.9", "10.0.0.5", 45976));
         }
         let text = all_painted(&mut found, 960.0, 1000.0);
         assert!(
@@ -1487,7 +1487,7 @@ fn l10n_discovery_and_pairing_localized_both_scripts() {
         // The pairing prompt (wizard, second step).
         let mut pair = wizard_in(loc);
         pair.onboard.as_mut().expect("wizard").pair =
-            Some(Pairing::for_address("k-server", "ws://10.0.0.5/ws"));
+            Some(Pairing::for_address("host-lab", "ws://10.0.0.5/ws"));
         let text = all_painted(&mut pair, 960.0, 1000.0);
         for key in [
             Key::LabelPairingCode,
@@ -1501,14 +1501,14 @@ fn l10n_discovery_and_pairing_localized_both_scripts() {
             );
         }
         assert!(
-            text.contains(&l10n::fmt(loc, Key::PairWith, &["k-server"])),
+            text.contains(&l10n::fmt(loc, Key::PairWith, &["host-lab"])),
             "{loc}: pairing prompt does not name the host"
         );
 
         // A classified pairing failure: headline and next action localized, the
         // scrubbed detail verbatim.
         let mut refused = wizard_in(loc);
-        let mut p = Pairing::for_address("k-server", "ws://10.0.0.5/ws");
+        let mut p = Pairing::for_address("host-lab", "ws://10.0.0.5/ws");
         p.error = Some(ebbtop_core::pairing::PairError::from_status(
             403,
             "invalid code",
@@ -1544,7 +1544,7 @@ fn l10n_discovery_and_pairing_localized_both_scripts() {
         );
     }
     let mut pe = wizard_in(Locale::English);
-    let mut p = Pairing::for_address("k-server", "ws://10.0.0.5/ws");
+    let mut p = Pairing::for_address("host-lab", "ws://10.0.0.5/ws");
     p.error = Some(ebbtop_core::pairing::PairError::from_status(
         403,
         "invalid code",
@@ -1932,7 +1932,7 @@ fn l10n_new_surfaces_layout_480x420() {
         let sentence = l10n::fmt(
             loc,
             Key::KillConfirmBody,
-            &["hottest-proc", "4242", "k-server"],
+            &["hottest-proc", "4242", "host-lab"],
         );
         let head: String = sentence.chars().take(12).collect();
         assert!(
@@ -2086,8 +2086,8 @@ fn l10n_screenshots() {
             let ob = wiz.onboard.as_mut().expect("wizard");
             ob.discovery
                 .agents
-                .push(agent("k-server", "0.2.9", "10.0.0.5", 45976));
-            ob.pair = Some(Pairing::for_address("k-server", "ws://10.0.0.5/ws"));
+                .push(agent("host-lab", "0.2.9", "10.0.0.5", 45976));
+            ob.pair = Some(Pairing::for_address("host-lab", "ws://10.0.0.5/ws"));
         }
         shot(
             &format!("{tag}-wizard-pairing-960x1040.png"),

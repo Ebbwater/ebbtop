@@ -439,7 +439,7 @@ To turn it on, in this order:
 4. Dispatch `store-publish.yml` against the last release run with `dry_run` on
    (the default) to see the planned commands. Then cut the next real `v*` tag.
 
-The k-server Arc identity is not used for Store publishing. Rollback: delete the
+No Azure Arc identity is used for Store publishing. Rollback: delete the
 pending submission in Partner Center or with
 `msstore submission delete 9PJJXH1SBQ23 --no-confirm`. Setting
 `STORE_PUBLISH_ENABLED` to anything other than `true`, or removing the

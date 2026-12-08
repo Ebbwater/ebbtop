@@ -165,7 +165,7 @@ pub struct Process {
     #[prost(uint64, tag = "7")]
     pub start_time_ms: u64,
     /// ebbtop: cgroup path the process runs in, e.g.
-    /// "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-<id>".
+    /// "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/libpod-payload-<id>".
     /// Empty on a legacy agent or a platform without cgroups. The client
     /// decides how to group; see `view::workload_key`.
     #[prost(string, tag = "8")]
@@ -438,7 +438,7 @@ mod tests {
     }
 
     const METRICS: &str = r#"{"sampled_at_ms":1762500000123,"cpu_total":12.5,"cpu_per_core":[10.0,15.0],
-      "mem_total":1000,"mem_used":250,"swap_total":0,"swap_used":0,"hostname":"k-server",
+      "mem_total":1000,"mem_used":250,"swap_total":0,"swap_used":0,"hostname":"host-lab",
       "cpu_temp_c":null,"disks":[],"networks":[{"name":"eth0","received":10,"transmitted":20}],
       "top_processes":[],"gpus":null}"#;
 
@@ -682,10 +682,10 @@ mod tests {
                 name: "btop".into(),
                 cpu_usage: 3.5,
                 mem_bytes: 4096,
-                user: "kyler".into(),
+                user: "svc-user".into(),
                 state: "Sleeping".into(),
                 start_time_ms: 1_700_000_002_500,
-                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service"
+                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service"
                     .into(),
             }],
             sampled_at_ms: 99,

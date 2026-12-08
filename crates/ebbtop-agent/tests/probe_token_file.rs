@@ -10,7 +10,7 @@ fn probe_refuses_an_env_file_and_names_the_token_file() {
     let env = dir.path().join("agent.env");
     fs::write(
         &env,
-        "EBBTOP_BIND=100.99.193.22\nEBBTOP_TOKEN=secret-token-value\n",
+        "EBBTOP_BIND=203.0.113.9\nEBBTOP_TOKEN=secret-token-value\n",
     )
     .unwrap();
 

@@ -132,7 +132,7 @@ make_package() {
 
 run_update() {
   env -i PATH="$STUB:/usr/bin:/bin" HOME="$HOME_DIR" FIX_STATE="$STATE" \
-    XDG_RUNTIME_DIR=/run/user/1000 EBBTOP_ADDR=100.99.193.22 \
+    XDG_RUNTIME_DIR=/run/user/1000 EBBTOP_ADDR=203.0.113.9 \
     EBBTOP_STABILITY_SAMPLES=2 EBBTOP_STABILITY_GAP=0 \
     bash "$PKG/install-agent.sh" --prebuilt --update "$@"
 }
@@ -204,7 +204,7 @@ grep -qF 'staged candidate failed its loopback probe' "$STATE/journal.log" \
 pass probe "failed probe left the previous binary in place"
 
 # 5. Host that refuses the packaged hardening: keep the working unit.
-# The already-installed unit is the known-good one from the k-server finding:
+# The already-installed unit is the known-good one from the service finding:
 # same service, without the two capability directives.
 reset_state
 echo 1 > "$STATE/refuse"

@@ -9,9 +9,6 @@ use ebbtop_core::client::Scope;
 /// Fresh installs start with no sources (onboarding adds the first). This
 /// URL only identifies a legacy single-host config during migration.
 pub const LEGACY_DEFAULT_URL: &str = "ws://127.0.0.1:45976/ws";
-/// First-generation default (pre-scrub private builds). Recognized only so
-/// those installs keep their historic source name and keyring entry.
-const LEGACY_DEFAULT_URL_V1: &str = "ws://100.99.193.22:45976/ws";
 const KEYRING_SERVICE: &str = "ebbtop";
 
 fn default_true() -> bool {
@@ -261,8 +258,8 @@ pub fn parse_config(s: &str) -> Config {
 /// Display name for a migrated legacy URL: the old default keeps its
 /// historic name, anything else takes the URL host.
 pub fn name_from_url(u: &str) -> String {
-    if u == LEGACY_DEFAULT_URL || u == LEGACY_DEFAULT_URL_V1 {
-        return "k-server".to_string();
+    if u == LEGACY_DEFAULT_URL {
+        return "host-lab".to_string();
     }
     let host = u
         .split("://")
@@ -728,10 +725,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_default_url_keeps_kserver_name() {
+    fn legacy_default_url_keeps_historic_name() {
         let c = parse_config(&format!(r#"{{"url":"{LEGACY_DEFAULT_URL}"}}"#));
         assert_eq!(c.sources.len(), 1);
-        assert_eq!(c.sources[0].name, "k-server");
+        assert_eq!(c.sources[0].name, "host-lab");
     }
 
     #[test]
@@ -768,7 +765,7 @@ mod tests {
         let c = Config {
             sources: vec![
                 Source {
-                    name: "k-server".into(),
+                    name: "host-lab".into(),
                     url: "ws://10.0.0.1:1/ws".into(),
                     ..Default::default()
                 },
@@ -943,7 +940,7 @@ mod tests {
     fn support_summary_keeps_token_address_and_path_out() {
         let cfg = Config {
             sources: vec![Source {
-                name: "k-server".into(),
+                name: "host-lab".into(),
                 url: format!("ws://10.9.9.9:45976/ws?token={SENTINEL}"),
                 ..Default::default()
             }],
@@ -965,7 +962,7 @@ mod tests {
         let s = support_summary(&facts, Some(SENTINEL));
         assert!(!s.contains(SENTINEL), "token leaked:\n{s}");
         assert!(!s.contains("10.9.9.9"), "address leaked:\n{s}");
-        assert!(!s.contains("k-server"), "source name leaked:\n{s}");
+        assert!(!s.contains("host-lab"), "source name leaked:\n{s}");
         assert!(!s.contains("/home/"), "path leaked:\n{s}");
         assert!(!s.contains("?token="), "query leaked:\n{s}");
         assert!(

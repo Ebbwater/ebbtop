@@ -515,7 +515,7 @@ mod tests {
             "192.168.1.10",
             "169.254.4.4",
             "100.64.0.1",
-            "100.99.193.22", // the agent's tailnet address shape
+            "100.64.0.10", // inside the CGNAT/tailnet range the agent uses
             "100.127.255.255",
             "::1",
             "fd7a:115c:a1e0::1", // tailscale ULA
@@ -548,7 +548,7 @@ mod tests {
     fn discovery_roundtrips() {
         let r = DiscoveryResponse {
             ebbtop_discovery: DISCOVERY_PROTOCOL,
-            name: "k-server".into(),
+            name: "host-lab".into(),
             agent_version: "0.2.8".into(),
             nonce: "00112233445566778899aabbccddeeff".into(),
             port: 45976,
@@ -599,14 +599,14 @@ mod tests {
         );
 
         let resp: PairResponse = serde_json::from_str(
-            r#"{"token":"aa","host":"k-server","agent_version":"0.2.8","nonce":"n","scope":"read_only"}"#,
+            r#"{"token":"aa","host":"host-lab","agent_version":"0.2.8","nonce":"n","scope":"read_only"}"#,
         )
         .unwrap();
         assert_eq!(resp.scope, "read_only");
         assert_eq!(resp.nonce.as_deref(), Some("n"));
         // nonce and scope are optional for forward/backward tolerance
         let legacy: PairResponse =
-            serde_json::from_str(r#"{"token":"aa","host":"k-server","agent_version":"0.2.8"}"#)
+            serde_json::from_str(r#"{"token":"aa","host":"host-lab","agent_version":"0.2.8"}"#)
                 .unwrap();
         assert!(legacy.nonce.is_none());
         assert_eq!(legacy.scope, "");
@@ -615,13 +615,13 @@ mod tests {
     /// The exact bytes `ebbtop-agent`'s discovery responder emits. The same
     /// literal is pinned in `ebbtop_agent::discovery::tests::FIXTURE`; a field
     /// rename on either side fails one of the two tests.
-    const DISCOVERY_FIXTURE: &str = r#"{"ebbtop_discovery":1,"name":"k-server","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","port":45976}"#;
+    const DISCOVERY_FIXTURE: &str = r#"{"ebbtop_discovery":1,"name":"host-lab","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","port":45976}"#;
 
     #[test]
     fn discovery_fixture_is_the_agents_bytes() {
         let r: DiscoveryResponse = serde_json::from_str(DISCOVERY_FIXTURE).unwrap();
         assert_eq!(r.ebbtop_discovery, DISCOVERY_PROTOCOL);
-        assert_eq!(r.name, "k-server");
+        assert_eq!(r.name, "host-lab");
         assert_eq!(r.agent_version, "0.2.8");
         assert_eq!(r.nonce, "00112233445566778899aabbccddeeff");
         assert_eq!(r.port, 45976);
@@ -631,13 +631,13 @@ mod tests {
 
     /// The exact bytes `ebbtop-agent`'s `/pair` handler returns, pinned in
     /// `ebbtop_agent::pairing::tests::PAIR_RESPONSE_FIXTURE` too.
-    const PAIR_RESPONSE_FIXTURE: &str = r#"{"token":"placeholder-not-a-credential","host":"k-server","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","scope":"read_only"}"#;
+    const PAIR_RESPONSE_FIXTURE: &str = r#"{"token":"placeholder-not-a-credential","host":"host-lab","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","scope":"read_only"}"#;
 
     #[test]
     fn pair_response_fixture_is_the_agents_bytes() {
         let r: PairResponse = serde_json::from_str(PAIR_RESPONSE_FIXTURE).unwrap();
         assert_eq!(r.token, "placeholder-not-a-credential");
-        assert_eq!(r.host, "k-server");
+        assert_eq!(r.host, "host-lab");
         assert_eq!(r.scope, "read_only");
         assert!(r.nonce.is_some());
         assert_eq!(serde_json::to_string(&r).unwrap(), PAIR_RESPONSE_FIXTURE);
@@ -673,8 +673,8 @@ mod tests {
         // Bare host, custom port and a token-bearing URL all reduce to the
         // endpoint: the code never rides a query string.
         assert_eq!(
-            pair_url("k-server").as_deref(),
-            Ok("http://k-server:45976/pair")
+            pair_url("host-lab").as_deref(),
+            Ok("http://host-lab:45976/pair")
         );
         assert_eq!(
             pair_url("ws://h:9000/custom").as_deref(),
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn discovery_decode_ignores_foreign_and_oversize_replies() {
         let r = decode_discovery_reply(DISCOVERY_FIXTURE.as_bytes()).expect("agent fixture");
-        assert_eq!(r.name, "k-server");
+        assert_eq!(r.name, "host-lab");
         assert_eq!(r.port, 45976);
         // Not our protocol, no name, empty, oversized: never listed.
         assert!(decode_discovery_reply(br#"{"hello":"world"}"#).is_none());
@@ -862,7 +862,7 @@ mod tests {
     fn discovered_agent_prefills_the_source_url_and_row_label() {
         let reply = DiscoveryResponse {
             ebbtop_discovery: DISCOVERY_PROTOCOL,
-            name: "k-server".into(),
+            name: "host-lab".into(),
             agent_version: "0.2.8".into(),
             nonce: "00ff".into(),
             port: 45977,
@@ -872,7 +872,7 @@ mod tests {
         // The three facts a picker needs are all on the row.
         assert_eq!(
             (a.name.as_str(), a.agent_version.as_str(), a.host(), a.port),
-            ("k-server", "0.2.8", "10.0.0.5".to_string(), 45977)
+            ("host-lab", "0.2.8", "10.0.0.5".to_string(), 45977)
         );
 
         // A responder that predates `port` still preflights to the default.
@@ -893,10 +893,10 @@ mod tests {
 
     #[test]
     fn a_second_host_with_the_same_name_gets_a_suffix() {
-        let taken = vec!["k-server".to_string(), "k-server-2".to_string()];
+        let taken = vec!["host-lab".to_string(), "host-lab-2".to_string()];
         assert_eq!(unique_source_name("lab", &taken), "lab");
-        assert_eq!(unique_source_name("k-server", &taken), "k-server-3");
-        assert_eq!(unique_source_name("  k-server ", &[]), "k-server");
+        assert_eq!(unique_source_name("host-lab", &taken), "host-lab-3");
+        assert_eq!(unique_source_name("  host-lab ", &[]), "host-lab");
         assert_eq!(unique_source_name("", &[]), "host");
     }
 }

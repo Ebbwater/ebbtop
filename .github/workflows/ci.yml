@@ -1,6 +1,6 @@
 name: ci
 
-# Runs on the k-server self-hosted runner slot (rootless podman, one fresh
+# Runs on the self-hosted runner slot (rootless podman, one fresh
 # container per job, private networks blackholed). Jobs on self-hosted runners
 # do not consume Actions minutes.
 on:

@@ -3,7 +3,7 @@
 # 1) probes the live agent over its tailnet/LAN address for N seconds
 # 2) prints top's view of the busiest processes in the same second, as
 #    ground truth for the "top process name/PID match" check.
-# Prints no secret. Usage: deploy/acceptance-kserver.sh [seconds]
+# Prints no secret. Usage: deploy/acceptance-agent.sh [seconds]
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

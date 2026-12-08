@@ -5173,7 +5173,7 @@ mod tests {
                         mem_used: 12 << 30,
                         swap_total: 8 << 30,
                         swap_used: 1 << 30,
-                        hostname: "k-server".into(),
+                        hostname: "host-lab".into(),
                         cpu_temp_c: Some(51.0),
                         disks: vec![],
                         networks: vec![
@@ -5220,7 +5220,7 @@ mod tests {
                 user: if i % 3 == 0 {
                     "root".into()
                 } else {
-                    "kyler".into()
+                    "svc-user".into()
                 },
                 state: "Sleeping".into(),
                 start_time_ms: 1_700_000_000_000 + i as u64,
@@ -5232,7 +5232,7 @@ mod tests {
             name: "hottest-proc".into(),
             cpu_usage: 87.5,
             mem_bytes: 3 << 30,
-            user: "kyler".into(),
+            user: "svc-user".into(),
             state: "Runnable".into(),
             start_time_ms: 1_700_000_002_500,
             cgroup: String::new(),
@@ -5331,7 +5331,7 @@ mod tests {
                 "100998",
                 640 << 20,
                 3.4,
-                format!("{base}/davy-pg.service/libpod-payload-{PG}"),
+                format!("{base}/atlas-db.service/libpod-payload-{PG}"),
             ),
             mk(
                 2862,
@@ -5339,23 +5339,23 @@ mod tests {
                 "100998",
                 240 << 20,
                 1.1,
-                format!("{base}/davy-pg.service/libpod-payload-{PG}"),
+                format!("{base}/atlas-db.service/libpod-payload-{PG}"),
             ),
             mk(
                 2727,
                 "conmon",
-                "kyler",
+                "svc-user",
                 3 << 20,
                 0.4,
-                format!("{base}/davy-pg.service/runtime"),
+                format!("{base}/atlas-db.service/runtime"),
             ),
             mk(
                 2920,
-                "hindsight-api",
-                "kyler",
+                "atlas-search-api",
+                "svc-user",
                 900 << 20,
                 6.2,
-                format!("{base}/davy-hindsight.service/libpod-payload-{HS}"),
+                format!("{base}/atlas-search.service/libpod-payload-{HS}"),
             ),
             mk(
                 2855,
@@ -5363,39 +5363,39 @@ mod tests {
                 "100998",
                 180 << 20,
                 0.9,
-                format!("{base}/davy-hindsight.service/libpod-payload-{HS}"),
+                format!("{base}/atlas-search.service/libpod-payload-{HS}"),
             ),
             mk(
                 2853,
                 "conmon",
-                "kyler",
+                "svc-user",
                 2 << 20,
                 0.3,
-                format!("{base}/davy-hindsight.service/runtime"),
+                format!("{base}/atlas-search.service/runtime"),
             ),
             mk(
                 2066,
                 "Runner.Worker",
-                "kyler",
+                "svc-user",
                 210 << 20,
                 2.7,
-                format!("{base}/wn-ci-runner-2.service/libpod-payload-{CI}"),
+                format!("{base}/ci-runner.service/libpod-payload-{CI}"),
             ),
             mk(
                 2061,
                 "node",
-                "kyler",
+                "svc-user",
                 300 << 20,
                 4.0,
-                format!("{base}/wn-ci-runner-2.service/libpod-payload-{CI}"),
+                format!("{base}/ci-runner.service/libpod-payload-{CI}"),
             ),
             mk(
                 2106,
-                "hermes",
-                "kyler",
+                "home-gw",
+                "svc-user",
                 660 << 20,
                 0.8,
-                format!("{base}/hermes-gateway.service"),
+                format!("{base}/home-gw.service"),
             ),
         ];
         let shared = app.shared();
@@ -5612,7 +5612,7 @@ mod tests {
         // Connection dot + chip, host name, age chip with its diagnostics.
         let t = render_age(&mut app, 960.0, 1040.0, vec![], Some(0));
         assert!(has(&t, " LIVE "), "live chip: {t:?}");
-        assert!(has(&t, "k-server"), "host name: {t:?}");
+        assert!(has(&t, "host-lab"), "host name: {t:?}");
         assert!(has(&t, "age "), "age chip: {t:?}");
         let t = render_age(&mut app, 960.0, 1040.0, vec![], Some(5_000));
         assert!(has(&t, " STALE "), "stale chip: {t:?}");
@@ -5766,7 +5766,7 @@ mod tests {
             let t = render(&mut app, w, h);
             let has = |s: &str| t.iter().any(|x| x.contains(s));
             assert!(has(" LIVE "), "{w}: status not LIVE: {t:?}");
-            assert!(has("k-server"), "{w}");
+            assert!(has("host-lab"), "{w}");
             assert!(
                 has("hottest-proc"),
                 "{w}: top cpu process not first visible row"
@@ -5996,7 +5996,7 @@ mod tests {
         );
         // End to end still renders: the window, and the cpu body once expanded.
         assert!(
-            t.iter().any(|x| x.contains("k-server")),
+            t.iter().any(|x| x.contains("host-lab")),
             "window must still render: {t:?}"
         );
         app.cfg.collapsed_cpu = false;
@@ -6421,7 +6421,7 @@ mod tests {
                 name: format!("p{pid}"),
                 cpu_usage: 0.0,
                 mem_bytes: 0,
-                user: "kyler".into(),
+                user: "svc-user".into(),
                 state: "Sleeping".into(),
                 start_time_ms: 1,
                 cgroup: String::new(),
@@ -6459,7 +6459,7 @@ mod tests {
                 name: format!("p{pid}"),
                 cpu_usage: 0.0,
                 mem_bytes: 0,
-                user: "kyler".into(),
+                user: "svc-user".into(),
                 state: "Sleeping".into(),
                 start_time_ms: start,
                 cgroup: String::new(),
@@ -6510,7 +6510,7 @@ mod tests {
             ("libpod-abcdef123456".to_string(), String::new())
         );
         assert_eq!(workload_display("", &st, en).0, "(host)");
-        assert_eq!(workload_display("davy-pg.service", &st, en).0, "davy-pg");
+        assert_eq!(workload_display("atlas-db.service", &st, en).0, "atlas-db");
 
         let mut labels = ContainerLabels::default();
         labels.labels.insert(
@@ -6534,8 +6534,8 @@ mod tests {
         );
         // A unit key is never a container, whatever the label map holds.
         assert_eq!(
-            workload_display("davy-pg.service", &st, en),
-            ("davy-pg".to_string(), String::new())
+            workload_display("atlas-db.service", &st, en),
+            ("atlas-db".to_string(), String::new())
         );
         assert_eq!(workload_display("", &st, en).0, "(host)");
     }
@@ -6615,12 +6615,12 @@ mod tests {
         );
         assert_eq!(
             workload_fact(
-                "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-abcdef123456",
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/libpod-payload-abcdef123456",
                 &st,
                 en
             )
             .map(|(l, _)| l),
-            Some("davy-pg".to_string())
+            Some("atlas-db".to_string())
         );
     }
 
@@ -6641,7 +6641,7 @@ mod tests {
         Config {
             sources: vec![
                 store::Source {
-                    name: "k-server".into(),
+                    name: "host-lab".into(),
                     url: "ws://10.0.0.1:1/ws".into(),
                     ..Default::default()
                 },
@@ -6909,7 +6909,7 @@ mod tests {
         app.settings_tab = SettingsTab::Sources;
         let t = render(&mut app, 960.0, 1000.0);
         for s in [
-            "k-server",
+            "host-lab",
             "lab",
             "ws://10.0.0.1:1/ws",
             "ws://10.0.0.2:1/ws",
@@ -7518,7 +7518,7 @@ mod tests {
     #[test]
     fn existing_install_unlocks_the_gate_without_a_test() {
         let (creds, dir) = isolated_state("gate-existing");
-        store::save_token_for("k-server", &seed_token()).expect("store a credential");
+        store::save_token_for("host-lab", &seed_token()).expect("store a credential");
         let mut app = App::with(
             two_source_cfg(),
             Some(seed_token()),
@@ -7541,7 +7541,7 @@ mod tests {
             !j.contains("the token field unlocks once there is a source"),
             "the reason must be gone when the gate is open:\n{j}"
         );
-        assert!(creds.borrow().iter().any(|(u, _)| u == "k-server"));
+        assert!(creds.borrow().iter().any(|(u, _)| u == "host-lab"));
         clear_isolated_state(&dir);
     }
 
@@ -8593,7 +8593,7 @@ mod tests {
             "empty state missing: {t:?}"
         );
         assert!(
-            !t.iter().any(|x| x.contains("k-server")),
+            !t.iter().any(|x| x.contains("host-lab")),
             "legacy name leaks: {t:?}"
         );
     }
@@ -8740,7 +8740,10 @@ mod tests {
             t.iter().any(|x| x.contains("4242 hottest-proc")),
             "detail pid/name missing: {t:?}"
         );
-        assert!(t.iter().any(|x| x.contains("kyler")), "detail user missing");
+        assert!(
+            t.iter().any(|x| x.contains("svc-user")),
+            "detail user missing"
+        );
         assert!(
             t.iter().any(|x| x.contains("Running")),
             "detail state missing"
@@ -8826,10 +8829,10 @@ mod tests {
         // Read-only applies to every row, so it is the reason shown even for
         // a row that also fails a row-level rule.
         assert_eq!(kill_gate("root", 0, true), Err(Key::KillReadOnly));
-        assert_eq!(kill_gate("kyler", 1, true), Err(Key::KillReadOnly));
+        assert_eq!(kill_gate("svc-user", 1, true), Err(Key::KillReadOnly));
         assert_eq!(kill_gate("root", 1, false), Err(Key::KillRootOwned));
-        assert_eq!(kill_gate("kyler", 0, false), Err(Key::KillNoStartTimes));
-        assert_eq!(kill_gate("kyler", 1, false), Ok(()));
+        assert_eq!(kill_gate("svc-user", 0, false), Err(Key::KillNoStartTimes));
+        assert_eq!(kill_gate("svc-user", 1, false), Ok(()));
     }
 
     /// The safety net behind the disabled button: a read-only session queues
@@ -9232,7 +9235,7 @@ mod tests {
         app.shared().lock().unwrap().reconnects = 3;
         let t = render(&mut app, 1920.0, 1080.0);
         assert!(t.iter().any(|x| x.contains(" LIVE ")), "{t:?}");
-        assert!(t.iter().any(|x| x.contains("k-server")), "{t:?}");
+        assert!(t.iter().any(|x| x.contains("host-lab")), "{t:?}");
         assert!(
             !t.iter().any(|x| x.contains("sample ")),
             "sample belongs in the tooltip: {t:?}"
@@ -9476,7 +9479,7 @@ mod tests {
             {
                 let ob = app.onboard.as_mut().expect("wizard open");
                 ob.discovery.agents = vec![
-                    agent("k-server", "0.2.8", "10.0.0.164", 45976),
+                    agent("host-lab", "0.2.8", "10.0.0.164", 45976),
                     agent("pi", "0.2.8", "10.0.0.22", 45976),
                 ];
                 ob.discovery.finished = true;
@@ -9489,9 +9492,9 @@ mod tests {
             let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
             {
                 let ob = app.onboard.as_mut().expect("wizard open");
-                ob.name = "k-server".into();
+                ob.name = "host-lab".into();
                 ob.url = "ws://10.0.0.164:45976/ws".into();
-                let mut p = Pairing::for_address("k-server", "ws://10.0.0.164:45976/ws");
+                let mut p = Pairing::for_address("host-lab", "ws://10.0.0.164:45976/ws");
                 // A fixture value, not a real code: no host minted it.
                 p.code = "123456".into();
                 p.error = Some(PairError::from_status(403, "invalid pairing code"));
@@ -9505,9 +9508,9 @@ mod tests {
             fake_state(&app, client::now_ms());
             app.settings_open = true;
             app.settings_tab = SettingsTab::Sources;
-            app.pair_discovery.agents = vec![agent("k-server", "0.2.8", "10.0.0.164", 45976)];
+            app.pair_discovery.agents = vec![agent("host-lab", "0.2.8", "10.0.0.164", 45976)];
             app.pair_discovery.finished = true;
-            app.pair_new = Some(Pairing::for_address("k-server", "ws://10.0.0.164:45976/ws"));
+            app.pair_new = Some(Pairing::for_address("host-lab", "ws://10.0.0.164:45976/ws"));
             shot(&dir, "ebbtop-960x1040-settings-pair.png", app);
         }
 
@@ -9602,7 +9605,7 @@ mod tests {
             {
                 let ob = app.onboard.as_mut().expect("wizard open");
                 ob.discovery.agents = vec![
-                    agent("k-server", "0.3.0", "192.168.1.20", 45976),
+                    agent("host-lab", "0.3.0", "192.168.1.20", 45976),
                     agent("build-box", "0.3.0", "192.168.1.31", 45976),
                 ];
                 ob.discovery.finished = true;
@@ -9615,9 +9618,9 @@ mod tests {
             let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
             {
                 let ob = app.onboard.as_mut().expect("wizard open");
-                ob.name = "k-server".into();
+                ob.name = "host-lab".into();
                 ob.url = "ws://192.168.1.20:45976/ws".into();
-                let mut p = Pairing::for_address("k-server", "ws://192.168.1.20:45976/ws");
+                let mut p = Pairing::for_address("host-lab", "ws://192.168.1.20:45976/ws");
                 p.code = "123456".into();
                 ob.pair = Some(p);
             }
@@ -9776,7 +9779,7 @@ mod tests {
     }
 
     /// Workloads pane and per-row workload column, rendered headlessly with
-    /// real cgroup paths from k-server. Also covers the click-to-filter path
+    /// real cgroup path shapes. Also covers the click-to-filter path
     /// (the filter state is what a click sets; the click itself is egui's).
     #[test]
     fn workloads_panel_groups_rows_and_filters_the_proc_table() {
@@ -9804,27 +9807,27 @@ mod tests {
                 user: "100998".into(),
                 state: "Sleeping".into(),
                 start_time_ms: 2,
-                cgroup: format!("{base}/davy-pg.service/libpod-payload-{PG_ID}"),
+                cgroup: format!("{base}/atlas-db.service/libpod-payload-{PG_ID}"),
             },
             Process {
                 pid: 2727,
                 name: "conmon".into(),
                 cpu_usage: 0.5,
                 mem_bytes: 3 << 20,
-                user: "kyler".into(),
+                user: "svc-user".into(),
                 state: "Sleeping".into(),
                 start_time_ms: 3,
-                cgroup: format!("{base}/davy-pg.service/runtime"),
+                cgroup: format!("{base}/atlas-db.service/runtime"),
             },
             Process {
                 pid: 2920,
-                name: "hindsight-api".into(),
+                name: "atlas-search-api".into(),
                 cpu_usage: 1.0,
                 mem_bytes: 700 << 20,
-                user: "kyler".into(),
+                user: "svc-user".into(),
                 state: "Sleeping".into(),
                 start_time_ms: 4,
-                cgroup: format!("{base}/davy-hindsight.service/libpod-payload-{HS_ID}"),
+                cgroup: format!("{base}/atlas-search.service/libpod-payload-{HS_ID}"),
             },
             // Legacy agent row: no cgroup reported, belongs to the host group.
             Process {
@@ -9832,7 +9835,7 @@ mod tests {
                 name: "legacy-proc".into(),
                 cpu_usage: 0.0,
                 mem_bytes: 2 << 20,
-                user: "kyler".into(),
+                user: "svc-user".into(),
                 state: "Sleeping".into(),
                 start_time_ms: 5,
                 cgroup: String::new(),
@@ -9864,12 +9867,12 @@ mod tests {
             "workload column header missing: {t:?}"
         );
         assert!(
-            t.iter().any(|x| x.contains("davy-pg")),
-            "davy-pg group missing: {t:?}"
+            t.iter().any(|x| x.contains("atlas-db")),
+            "atlas-db group missing: {t:?}"
         );
         assert!(
-            t.iter().any(|x| x.contains("davy-hindsight")),
-            "hindsight group missing: {t:?}"
+            t.iter().any(|x| x.contains("atlas-search")),
+            "atlas-search group missing: {t:?}"
         );
         assert!(
             t.iter().any(|x| x.contains("init.scope")),
@@ -9880,18 +9883,18 @@ mod tests {
             "host group missing: {t:?}"
         );
 
-        app.workload_filter = Some("davy-pg.service".into());
+        app.workload_filter = Some("atlas-db.service".into());
         let t2 = render(&mut app, 1600.0, 1000.0);
         assert!(
             t2.iter().any(|x| x.contains("2 of 5")),
             "workload filter not applied: {t2:?}"
         );
         assert!(
-            t2.iter().any(|x| x.contains("workload: davy-pg")),
+            t2.iter().any(|x| x.contains("workload: atlas-db")),
             "active chip missing: {t2:?}"
         );
         assert!(
-            !t2.iter().any(|x| x.contains("hindsight-api")),
+            !t2.iter().any(|x| x.contains("atlas-search-api")),
             "unrelated row still listed: {t2:?}"
         );
     }
@@ -9912,7 +9915,7 @@ mod tests {
             name: name.into(),
             cpu_usage: cpu,
             mem_bytes: mem,
-            user: "kyler".into(),
+            user: "svc-user".into(),
             state: "Sleeping".into(),
             start_time_ms: 1_700_000_000_000 + pid as u64,
             cgroup: cg,
@@ -10522,7 +10525,7 @@ mod tests {
                     name: format!("p{w:02}-{k}"),
                     cpu_usage: k as f32,
                     mem_bytes: (w as u64 + 1) * (10 << 20),
-                    user: "kyler".into(),
+                    user: "svc-user".into(),
                     state: "Sleeping".into(),
                     start_time_ms: pid as u64,
                     cgroup: cg.clone(),
@@ -10762,9 +10765,9 @@ mod tests {
         style(&ctx);
         let (w, h) = (1600.0, 1000.0);
 
-        // Workload -> proc: davy-pg owns pid 2730, 2862 and 2727, so a mirror
+        // Workload -> proc: atlas-db owns pid 2730, 2862 and 2727, so a mirror
         // would light exactly those.
-        let (shapes, row) = aim_row(&ctx, &mut app, w, h, "davy-pg", false);
+        let (shapes, row) = aim_row(&ctx, &mut app, w, h, "atlas-db", false);
         assert!(
             row_highlighted(&shapes, &row),
             "the hovered workload row must still show its own hover highlight"
@@ -10772,12 +10775,12 @@ mod tests {
         for (label, rect) in table_rows(&shapes, true) {
             assert!(
                 !row_highlighted(&shapes, &rect),
-                "hovering workload davy-pg lit proc row pid {label}: {rect:?}"
+                "hovering workload atlas-db lit proc row pid {label}: {rect:?}"
             );
         }
 
-        // Proc -> workload: hovering pid 2730 (a davy-pg process) must not light
-        // the davy-pg roll-up row or any other workload row.
+        // Proc -> workload: hovering pid 2730 (a atlas-db process) must not light
+        // the atlas-db roll-up row or any other workload row.
         let (shapes, row) = aim_row(&ctx, &mut app, w, h, "2730", true);
         assert!(
             row_highlighted(&shapes, &row),
@@ -10828,7 +10831,7 @@ mod tests {
         }
 
         // Workload table: exactly the aimed-at workload row is highlighted.
-        let (shapes, _) = aim_row(&ctx, &mut app, w, h, "davy-pg", false);
+        let (shapes, _) = aim_row(&ctx, &mut app, w, h, "atlas-db", false);
         let rows = table_rows(&shapes, false);
         assert!(
             rows.len() > 2,
@@ -10841,7 +10844,7 @@ mod tests {
             .collect();
         assert_eq!(
             lit,
-            vec!["davy-pg"],
+            vec!["atlas-db"],
             "only the hovered workload row may be highlighted: {lit:?}"
         );
         for (label, rect) in table_rows(&shapes, true) {
@@ -11666,7 +11669,7 @@ mod tests {
     fn support_summary_from_the_app_carries_no_token_or_address() {
         let cfg = Config {
             sources: vec![store::Source {
-                name: "k-server".into(),
+                name: "host-lab".into(),
                 url: format!("ws://10.9.9.9:45976/ws?token={SENTINEL}"),
                 ..Default::default()
             }],
@@ -11879,7 +11882,7 @@ mod tests {
         {
             let ob = app.onboard.as_mut().expect("wizard open");
             ob.discovery.agents = vec![
-                agent("k-server", "0.2.8", "10.0.0.5", 45976),
+                agent("host-lab", "0.2.8", "10.0.0.5", 45976),
                 agent("pi", "0.2.7", "10.0.0.22", 45977),
             ];
             ob.discovery.finished = true;
@@ -11887,7 +11890,7 @@ mod tests {
         let t = joined(&render(&mut app, 960.0, 1000.0));
         // Name, version and address for every discovered agent.
         for s in [
-            "k-server",
+            "host-lab",
             "v0.2.8",
             "10.0.0.5:45976",
             "pi",
@@ -11961,7 +11964,7 @@ mod tests {
         {
             let ob = app.onboard.as_mut().expect("wizard open");
             ob.discovery.agents = vec![
-                agent("k-server", "0.2.8", "10.0.0.5", 45976),
+                agent("host-lab", "0.2.8", "10.0.0.5", 45976),
                 agent("pi", "0.2.7", "10.0.0.22", 45976),
             ];
             ob.discovery.finished = true;
@@ -12000,14 +12003,14 @@ mod tests {
             .pair
             .as_ref()
             .expect("picking a host must open the code prompt");
-        assert_eq!(p.name, "k-server");
+        assert_eq!(p.name, "host-lab");
         assert_eq!(p.url, "ws://10.0.0.5:45976/ws");
         // The fields were prefilled from the reply, and the prompt asks for
         // the six-digit code: name/version/address were already chosen.
-        assert_eq!(ob.name, "k-server");
+        assert_eq!(ob.name, "host-lab");
         assert_eq!(ob.url, "ws://10.0.0.5:45976/ws");
         for s in [
-            "Pair with k-server",
+            "Pair with host-lab",
             "Pairing code",
             "Pair",
             "ebbtop-agent --pair",
@@ -12020,9 +12023,9 @@ mod tests {
     fn wizard_pair_step_renders_the_code_entry() {
         let mut app = wizard_app();
         app.onboard.as_mut().unwrap().pair =
-            Some(Pairing::for_address("k-server", "ws://10.0.0.5/ws"));
+            Some(Pairing::for_address("host-lab", "ws://10.0.0.5/ws"));
         let t = joined(&render(&mut app, 960.0, 1000.0));
-        for s in ["Pair with k-server", "Pairing code", "Pair"] {
+        for s in ["Pair with host-lab", "Pairing code", "Pair"] {
             assert!(t.contains(s), "{s} missing:\n{t}");
         }
         assert!(
@@ -12064,7 +12067,7 @@ mod tests {
         };
         for (status, want) in cases {
             let mut app = wizard_app();
-            let mut p = Pairing::for_address("k-server", "ws://10.0.0.5/ws");
+            let mut p = Pairing::for_address("host-lab", "ws://10.0.0.5/ws");
             let err = match status {
                 Some((s, body)) => PairError::from_status(s, body),
                 None => PairError::from_transport(transport(want)),
@@ -12107,18 +12110,18 @@ mod tests {
 
         let mut app = wizard_app();
         app.onboard_paired(
-            "k-server",
+            "host-lab",
             "ws://10.0.0.5:45976/ws",
             PairOutcome {
                 token: token.clone(),
-                host: "k-server".into(),
+                host: "host-lab".into(),
                 agent_version: "0.2.8".into(),
                 scope: "read_only".into(),
             },
         );
         {
             let ob = app.onboard.as_ref().expect("wizard open");
-            assert_eq!(ob.name, "k-server");
+            assert_eq!(ob.name, "host-lab");
             assert_eq!(ob.url, "ws://10.0.0.5:45976/ws");
             assert!(
                 ob.token.is_empty(),
@@ -12130,7 +12133,7 @@ mod tests {
         // It was written to the existing per-host credential store under the
         // source name, and nowhere else.
         assert_eq!(
-            store::load_token_for("k-server").0.as_deref(),
+            store::load_token_for("host-lab").0.as_deref(),
             Some(token.as_str())
         );
 
@@ -12156,7 +12159,7 @@ mod tests {
 
         // Test -> Save is the existing flow: a green Test of these exact
         // values unlocks Save, and Save stores the source with the same token.
-        deliver_probe(&mut app, Ok("k-server".into()));
+        deliver_probe(&mut app, Ok("host-lab".into()));
         let _ = render(&mut app, 960.0, 1000.0);
         assert!(
             app.onboard_save_gate(),
@@ -12173,7 +12176,7 @@ mod tests {
             "the wizard carries the /pair scope to the saved source"
         );
         assert_eq!(
-            store::load_token_for("k-server").0.as_deref(),
+            store::load_token_for("host-lab").0.as_deref(),
             Some(token.as_str())
         );
         assert_eq!(
@@ -12185,7 +12188,7 @@ mod tests {
         // The log records the class and host, never the secret or the code.
         let logged = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(
-            logged.contains("pairing ok host=k-server"),
+            logged.contains("pairing ok host=host-lab"),
             "no pairing log line:\n{logged}"
         );
         assert!(!logged.contains(&token), "token logged:\n{logged}");
@@ -12198,11 +12201,11 @@ mod tests {
         let (creds, dir) = isolated_state("override");
         let mut app = wizard_app();
         app.onboard_paired(
-            "k-server",
+            "host-lab",
             "ws://10.0.0.5:45976/ws",
             PairOutcome {
                 token: issued_token(),
-                host: "k-server".into(),
+                host: "host-lab".into(),
                 agent_version: "0.2.8".into(),
                 scope: "read_only".into(),
             },
@@ -12226,14 +12229,14 @@ mod tests {
         app.settings_open = true;
         app.settings_tab = SettingsTab::Sources;
         {
-            app.pair_discovery.agents = vec![agent("k-server", "0.2.8", "10.0.0.5", 45976)];
+            app.pair_discovery.agents = vec![agent("host-lab", "0.2.8", "10.0.0.5", 45976)];
             app.pair_discovery.finished = true;
         }
         let t = joined(&render(&mut app, 960.0, 1000.0));
         for s in [
             "Pair a new host",
             "Find agents on this network",
-            "k-server",
+            "host-lab",
             "v0.2.8",
             "10.0.0.5:45976",
             "Use this host",
@@ -12247,7 +12250,7 @@ mod tests {
         app.pair_new = Some(Pairing::for_agent(&app.pair_discovery.agents[0].clone()));
         let t = joined(&render(&mut app, 960.0, 1000.0));
         assert!(
-            t.contains("Pair with k-server"),
+            t.contains("Pair with host-lab"),
             "no code prompt in Settings:\n{t}"
         );
         assert!(
@@ -12269,7 +12272,7 @@ mod tests {
         );
 
         // A success adds the source under a free name and stores its token;
-        // "k-server" is taken by the existing fixture, so it suffixes.
+        // "host-lab" is taken by the existing fixture, so it suffixes.
         let token = issued_token();
         let ctx = egui::Context::default();
         app.settings_paired(
@@ -12277,7 +12280,7 @@ mod tests {
             "ws://10.0.0.5:45976/ws",
             PairOutcome {
                 token: token.clone(),
-                host: "k-server".into(),
+                host: "host-lab".into(),
                 agent_version: "0.2.8".into(),
                 scope: "read_only".into(),
             },
@@ -12290,14 +12293,14 @@ mod tests {
             .iter()
             .find(|s| s.url == "ws://10.0.0.5:45976/ws");
         let added = added.expect("paired source present");
-        assert_eq!(added.name, "k-server-2", "a taken name must not be reused");
+        assert_eq!(added.name, "host-lab-2", "a taken name must not be reused");
         assert_eq!(
             added.scope,
             client::Scope::ReadOnly,
             "the /pair scope is stored with the source"
         );
         assert_eq!(
-            store::load_token_for("k-server-2").0.as_deref(),
+            store::load_token_for("host-lab-2").0.as_deref(),
             Some(token.as_str())
         );
         assert!(!app.pair_msg.clone().unwrap_or_default().contains(&token));
@@ -12305,11 +12308,11 @@ mod tests {
             app.pair_msg
                 .clone()
                 .unwrap_or_default()
-                .contains("paired k-server-2")
+                .contains("paired host-lab-2")
         );
         // The existing sources keep their names and tokens.
-        assert_eq!(app.cfg.sources[0].name, "k-server");
-        assert!(creds.borrow().iter().any(|(u, _)| u == "k-server-2"));
+        assert_eq!(app.cfg.sources[0].name, "host-lab");
+        assert!(creds.borrow().iter().any(|(u, _)| u == "host-lab-2"));
         clear_isolated_state(&dir);
     }
 
@@ -12327,7 +12330,7 @@ mod tests {
         {
             let ob = discovered.onboard.as_mut().expect("wizard open");
             ob.discovery.agents = vec![
-                agent("k-server", "0.2.8", "10.0.0.164", 45976),
+                agent("host-lab", "0.2.8", "10.0.0.164", 45976),
                 agent("pi", "0.2.8", "10.0.0.22", 45976),
             ];
             ob.discovery.finished = true;
@@ -12345,7 +12348,7 @@ mod tests {
 
         let mut code = wizard_app();
         code.onboard.as_mut().unwrap().pair =
-            Some(Pairing::for_address("k-server", "ws://10.0.0.164/ws"));
+            Some(Pairing::for_address("host-lab", "ws://10.0.0.164/ws"));
         scene("wizard: pairing-code step", code);
 
         for (label, err) in [
@@ -12385,7 +12388,7 @@ mod tests {
             ),
         ] {
             let mut app = wizard_app();
-            let mut p = Pairing::for_address("k-server", "ws://10.0.0.164/ws");
+            let mut p = Pairing::for_address("host-lab", "ws://10.0.0.164/ws");
             p.error = Some(err);
             app.onboard.as_mut().unwrap().pair = Some(p);
             scene(label, app);
@@ -12394,19 +12397,19 @@ mod tests {
         let (creds, dir) = isolated_state("evidence");
         let mut paired = wizard_app();
         paired.onboard_paired(
-            "k-server",
+            "host-lab",
             "ws://10.0.0.164:45976/ws",
             PairOutcome {
                 token: issued_token(),
-                host: "k-server".into(),
+                host: "host-lab".into(),
                 agent_version: "0.2.8".into(),
                 scope: "read_only".into(),
             },
         );
         scene("wizard: paired, Save still locked until Test", paired);
-        let stored = store::load_token_for("k-server").0;
+        let stored = store::load_token_for("host-lab").0;
         println!(
-            "=== credential store ===\nentry present for k-server: {}\nentry shape: {} chars\n\n",
+            "=== credential store ===\nentry present for host-lab: {}\nentry shape: {} chars\n\n",
             stored.is_some(),
             stored.map(|s| s.chars().count()).unwrap_or(0)
         );
@@ -12415,9 +12418,9 @@ mod tests {
         let mut settings = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
         settings.settings_open = true;
         settings.settings_tab = SettingsTab::Sources;
-        settings.pair_discovery.agents = vec![agent("k-server", "0.2.8", "10.0.0.164", 45976)];
+        settings.pair_discovery.agents = vec![agent("host-lab", "0.2.8", "10.0.0.164", 45976)];
         settings.pair_discovery.finished = true;
-        settings.pair_new = Some(Pairing::for_address("k-server", "ws://10.0.0.164/ws"));
+        settings.pair_new = Some(Pairing::for_address("host-lab", "ws://10.0.0.164/ws"));
         scene("settings: pair a new host", settings);
         clear_isolated_state(&dir);
     }

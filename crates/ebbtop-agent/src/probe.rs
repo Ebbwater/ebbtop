@@ -459,7 +459,7 @@ mod tests {
         let p = dir.path().join("agent.env");
         std::fs::write(
             &p,
-            "EBBTOP_BIND=100.99.193.22\nEBBTOP_TOKEN=secret-token-value\n",
+            "EBBTOP_BIND=203.0.113.9\nEBBTOP_TOKEN=secret-token-value\n",
         )
         .unwrap();
         let err = read_token_file(p.to_str().unwrap()).expect_err("must refuse agent.env");

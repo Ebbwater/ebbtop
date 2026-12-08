@@ -121,7 +121,7 @@ BIN="$HOME/Library/Application Support/ebbtop-agent/bin/ebbtop-agent"
 # checked first: that is the case where a fresh install must refuse.
 if [[ -f "$STATE/foreign-holder" ]]; then
   case " $* " in *" -t "*) echo 9999 ;; *) echo "COMMAND   PID USER   FD TYPE DEVICE SIZE/OFF NODE NAME"
-                                   echo "postgres 9999 kyler 7u IPv4 0x1 0t0 TCP *:45976 (LISTEN)" ;; esac
+                                   echo "postgres 9999 svc-user 7u IPv4 0x1 0t0 TCP *:45976 (LISTEN)" ;; esac
   exit 0
 fi
 [[ -x "$BIN" ]] || exit 1
@@ -130,7 +130,7 @@ case " $* " in
   *" -t "*) echo 4242; exit 0 ;;
 esac
 echo "COMMAND     PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME"
-echo "ebbtop-age 4242 kyler 7u IPv4 0x1 0t0 TCP $(sed -n 's/^EBBTOP_BIND=//p' "$HOME/Library/Application Support/ebbtop-agent/agent.env" 2>/dev/null | head -n 1):45976 (LISTEN)"
+echo "ebbtop-age 4242 svc-user 7u IPv4 0x1 0t0 TCP $(sed -n 's/^EBBTOP_BIND=//p' "$HOME/Library/Application Support/ebbtop-agent/agent.env" 2>/dev/null | head -n 1):45976 (LISTEN)"
 EOF
 
 cat > "$STUB/ps" <<'EOF'
@@ -484,7 +484,7 @@ case_bash32() {
   local name=bash32
   local b32="${EBBTOP_BASH32:-}"
   if [[ -z "$b32" ]]; then
-    for c in /bin/bash /home/kyler/.hermes/profiles/builder-hard/cache/scratch/bash32/bash-3.2.57/bash; do
+    for c in /bin/bash /usr/local/bin/bash-3.2; do
       if [[ -x "$c" ]] && "$c" --version 2>/dev/null | grep -q 'version 3\.2'; then b32="$c"; break; fi
     done
   fi

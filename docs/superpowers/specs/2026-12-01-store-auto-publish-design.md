@@ -25,7 +25,7 @@ Non-goals:
   at publish time.
 - No listing text or screenshot changes. The existing listing remains in the
   submission as Partner Center holds it.
-- No use of the k-server Azure Arc identity and no new Azure RBAC roles.
+- No use of an Azure Arc identity and no new Azure RBAC roles.
 - No flight or gradual rollout in the first cut.
 
 ## 2. Release flow
@@ -139,8 +139,8 @@ Chosen shape:
   `AZURE_AD_APPLICATION_SECRET` or certificate equivalents.
 - A `store-publish` GitHub environment holds the secrets. No required
   reviewers and no wait timer, so full auto remains intact.
-- The k-server ARC identity (`kserver-arc-onboard`, appId `43e2371b`) stays
-  unchanged. The supported CLI has no managed identity option, and a
+- The existing Azure Arc identity (an app registration with no client secret)
+  stays unchanged. The supported CLI has no managed identity option, and a
   system-assigned Arc identity has no client secret that Partner Center can
   register. A GitHub-hosted runner cannot reach the Arc token endpoint.
   Driving the REST API with an Arc token is unproven and is not part of this

@@ -781,7 +781,7 @@ EBBTOP_TOKEN=$tok
 "
   BIND_TAIL_CRLF="EBBTOP_AGENT_PROCESSES_TTL_MS=500"$'\r\n'"EBBTOP_AGENT_METRICS_TTL_MS=100"$'\r\n'"EBBTOP_TOKEN=$tok"$'\r\n'
   # The key set a host installed before the EBBTOP_* rename carries (the same
-  # shape as the live k-server agent.env): SOCKTOP_BIND/SOCKTOP_TOKEN plus both
+  # shape as a live agent.env): SOCKTOP_BIND/SOCKTOP_TOKEN plus both
   # TTL spellings, and no EBBTOP_BIND at all.
   LEGACY_TAIL="SOCKTOP_AGENT_PROCESSES_TTL_MS=500
 SOCKTOP_AGENT_METRICS_TTL_MS=100

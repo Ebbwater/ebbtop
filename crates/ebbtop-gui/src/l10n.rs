@@ -1016,8 +1016,8 @@ mod tests {
         assert_eq!(fmt(Locale::English, Key::CountOf, &["3", "7"]), "3 of 7");
         assert_eq!(fmt(Locale::ZhHansCn, Key::CountOf, &["3", "7"]), "3 / 7 项");
         assert_eq!(
-            fmt(Locale::ZhHantTw, Key::ConnectedTo, &["k-server"]),
-            "已連線：k-server"
+            fmt(Locale::ZhHantTw, Key::ConnectedTo, &["host-lab"]),
+            "已連線：host-lab"
         );
     }
 
