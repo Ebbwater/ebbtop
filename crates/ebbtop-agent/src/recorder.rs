@@ -18,10 +18,10 @@
 //! whole file (up to 16 MiB/s); rewrites are now throttled to at
 //! most one per [`REWRITE_MIN_TICKS`] ticks, so the file can lag
 //! the ring by up to that many ticks while a cap is bound. The
-//! final flush of a run always rewrites, so a finished recording
-//! never lags. Flush time is reported in the summary separately
-//! from sampler pass time (`pass_us` stays sampler-only), so the
-//! cost being measured is not understated. RSS is computed with
+//! final flush of a run syncs via [`Recorder::flush_final`], so a
+//! finished recording is exact. Append+flush time is reported in
+//! the summary separately from sampler pass time (`pass_us` stays
+//! sampler-only), so the cost being measured is not understated. RSS is computed with
 //! the host page size (`getpagesize`, cached), not a 4 KiB
 //! assumption: a 64K-page host would otherwise understate RSS
 //! sixteenfold.
@@ -179,15 +179,15 @@ impl Recorder {
     /// bound and eviction happens every tick, rewrites are throttled
     /// to one per [`REWRITE_MIN_TICKS`] ticks: between rewrites the
     /// file lags the ring (it may still hold already-evicted lines
-    /// and lacks the newest records). [`Self::flush_final`] always
-    /// rewrites, so a finished run's file is exact.
+    /// and lacks the newest records). [`Self::flush_final`] syncs
+    /// the file to the ring at the end of a run in all cases.
     pub fn flush(&mut self, path: &Path) -> std::io::Result<()> {
         self.flush_inner(path, false)
     }
 
-    /// Like [`Self::flush`], but always rewrites when eviction has
-    /// happened since the last rewrite, regardless of the throttle.
-    /// Use once at the end of a run.
+    /// Syncs the file to the ring regardless of the throttle:
+    /// rewrites when eviction has happened since the last rewrite,
+    /// appends otherwise. Use once at the end of a run.
     pub fn flush_final(&mut self, path: &Path) -> std::io::Result<()> {
         self.flush_inner(path, true)
     }
@@ -477,15 +477,20 @@ pub struct Summary {
     pub pass_us_avg: u64,
     /// Flush time, measured separately so the recorder's total
     /// cost is not understated by the sampler-only pass figures.
+    /// Covers the append step too (serialization + eviction):
+    /// the timer starts before `append_rows`.
     pub flush_us_max: u64,
     pub flush_us_avg: u64,
-    /// Whole-file rewrites performed (post-cap throttle counter).
+    /// Whole-file rewrites performed, including the initial
+    /// creation; the post-cap throttle bounds the rest.
     pub rewrites: u64,
     pub peak: Option<(u32, u64, u64, u64)>,
 }
 
 /// Run the sampler for `secs` seconds, appending to `path` each tick.
 /// Returns the run summary (also printed by the command caller).
+/// The `secs` check runs before flushing, so flush time does not
+/// eat into the recording window.
 pub fn run_loop(secs: u64, path: &Path) -> std::io::Result<Summary> {
     let mut recorder = Recorder::new(boot_id());
     let mut prev: HashMap<(u32, u64), (u64, i64)> = HashMap::new();
@@ -515,9 +520,12 @@ pub fn run_loop(secs: u64, path: &Path) -> std::io::Result<Summary> {
         let pass_us = t0.elapsed().as_micros() as u64;
         pass_us_total += pass_us;
         pass_us_max = pass_us_max.max(pass_us);
+        // Timed from here so append_rows (serialization + eviction)
+        // is counted in the flush figures, not lost between the
+        // pass window and the flush.
+        let ft0 = Instant::now();
         recorder.append_rows(now_ms(start), &rows);
         let done = start.elapsed().as_secs() >= secs;
-        let ft0 = Instant::now();
         if done {
             recorder.flush_final(path)?;
         } else {
@@ -662,10 +670,10 @@ mod tests {
             r.append_record(rec(i, 1, 1, i as u64));
             r.flush(&path).unwrap();
         }
-        assert!(
-            r.rewrites() >= 1 && r.rewrites() <= 6,
-            "35 evicting ticks must not rewrite 35 times (got {})",
-            r.rewrites()
+        assert_eq!(
+            r.rewrites(),
+            4,
+            "creation + one rewrite per REWRITE_MIN_TICKS over 35 ticks"
         );
         r.flush_final(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -678,6 +686,11 @@ mod tests {
             got.first().unwrap().ts_ms,
             r.records.front().unwrap().ts_ms,
             "no stale (evicted) lines after the final flush"
+        );
+        assert_eq!(
+            got.last().unwrap().ts_ms,
+            r.records.back().unwrap().ts_ms,
+            "final flush must include the newest records"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
