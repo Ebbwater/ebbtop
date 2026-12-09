@@ -241,12 +241,15 @@ fn spike_record_command() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("spike-record: {e}"))?;
     let (peak_pid, peak_start, peak_delta, peak_elapsed) = summary.peak.unwrap_or((0, 0, 0, 0));
     println!(
-        "{{\"ticks\":{},\"records\":{},\"bytes\":{},\"pass_us_avg\":{},\"pass_us_max\":{},\"peak_pid\":{},\"peak_start_ticks\":{},\"peak_delta_ticks\":{},\"peak_elapsed_ms\":{}}}",
+        "{{\"ticks\":{},\"records\":{},\"bytes\":{},\"pass_us_avg\":{},\"pass_us_max\":{},\"flush_us_avg\":{},\"flush_us_max\":{},\"rewrites\":{},\"peak_pid\":{},\"peak_start_ticks\":{},\"peak_delta_ticks\":{},\"peak_elapsed_ms\":{}}}",
         summary.ticks,
         summary.records,
         summary.bytes,
         summary.pass_us_avg,
         summary.pass_us_max,
+        summary.flush_us_avg,
+        summary.flush_us_max,
+        summary.rewrites,
         peak_pid,
         peak_start,
         peak_delta,

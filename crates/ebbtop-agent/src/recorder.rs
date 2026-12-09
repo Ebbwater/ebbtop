@@ -14,6 +14,17 @@
 //!
 //! Bounds are the pilot settings from #56: a one-hour span and a
 //! 16 MiB file cap, evicting oldest first when either is reached.
+//! Once a cap binds, eviction used to make every tick rewrite the
+//! whole file (up to 16 MiB/s); rewrites are now throttled to at
+//! most one per [`REWRITE_MIN_TICKS`] ticks, so the file can lag
+//! the ring by up to that many ticks while a cap is bound. The
+//! final flush of a run always rewrites, so a finished recording
+//! never lags. Flush time is reported in the summary separately
+//! from sampler pass time (`pass_us` stays sampler-only), so the
+//! cost being measured is not understated. RSS is computed with
+//! the host page size (`getpagesize`, cached), not a 4 KiB
+//! assumption: a 64K-page host would otherwise understate RSS
+//! sixteenfold.
 //! On a few-hundred-pid host at 1 Hz with only active processes
 //! recorded, the byte cap binds long before the hour does; the
 //! offline run in #94 measures by how much. The sampler therefore
@@ -37,6 +48,11 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// window are recorded. Idle processes carry no spike evidence and
 /// would spend the byte cap in minutes.
 pub const ACTIVE_CPU_PCT: f64 = 0.5;
+/// Minimum ticks between whole-file rewrites once a cap binds and
+/// eviction forces them. The sampler ticks at 1 Hz, so this bounds
+/// rewrite traffic at 16 MiB per 10 s worst case instead of per
+/// second. The final flush of a run is exempt (see `flush_final`).
+pub const REWRITE_MIN_TICKS: u64 = 10;
 const TICKS_PER_SEC: u64 = 100;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +85,8 @@ pub struct Recorder {
     bytes: usize,
     flushed: usize,
     evicted_since_flush: bool,
+    ticks_since_rewrite: u64,
+    rewrites: u64,
     max_span_ms: i64,
     max_bytes: usize,
 }
@@ -86,6 +104,8 @@ impl Recorder {
             bytes: 0,
             flushed: 0,
             evicted_since_flush: false,
+            ticks_since_rewrite: 0,
+            rewrites: 0,
             max_span_ms,
             max_bytes,
         }
@@ -155,8 +175,30 @@ impl Recorder {
     /// Persist buffered records to `path` (mode 0600). Appends only new
     /// lines unless eviction happened since the last flush, in which
     /// case the file is rewritten (via a sibling tmp + rename) so it
-    /// never claims records the ring no longer holds.
+    /// never claims records the ring no longer holds. Once a cap is
+    /// bound and eviction happens every tick, rewrites are throttled
+    /// to one per [`REWRITE_MIN_TICKS`] ticks: between rewrites the
+    /// file lags the ring (it may still hold already-evicted lines
+    /// and lacks the newest records). [`Self::flush_final`] always
+    /// rewrites, so a finished run's file is exact.
     pub fn flush(&mut self, path: &Path) -> std::io::Result<()> {
+        self.flush_inner(path, false)
+    }
+
+    /// Like [`Self::flush`], but always rewrites when eviction has
+    /// happened since the last rewrite, regardless of the throttle.
+    /// Use once at the end of a run.
+    pub fn flush_final(&mut self, path: &Path) -> std::io::Result<()> {
+        self.flush_inner(path, true)
+    }
+
+    /// Whole-file rewrites performed so far (diagnostic for the
+    /// throttle in [`Self::flush`]).
+    pub fn rewrites(&self) -> u64 {
+        self.rewrites
+    }
+
+    fn flush_inner(&mut self, path: &Path, force: bool) -> std::io::Result<()> {
         use std::fs::OpenOptions;
         #[cfg(unix)]
         let mut opts = {
@@ -167,7 +209,14 @@ impl Recorder {
         };
         #[cfg(not(unix))]
         let mut opts = OpenOptions::new();
+        self.ticks_since_rewrite += 1;
         if self.evicted_since_flush || !path.exists() {
+            if !force && path.exists() && self.ticks_since_rewrite < REWRITE_MIN_TICKS {
+                // Throttled: the file lags the ring until the next
+                // rewrite (or flush_final). flushed/evicted state is
+                // left untouched so the eventual rewrite sees it.
+                return Ok(());
+            }
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
             let tmp = Path::new(&tmp_os);
@@ -178,6 +227,8 @@ impl Recorder {
                 }
             }
             std::fs::rename(tmp, path)?;
+            self.rewrites += 1;
+            self.ticks_since_rewrite = 0;
         } else if self.flushed < self.records.len() {
             let mut f = opts.append(true).create(true).open(path)?;
             for rec in self.records.iter().skip(self.flushed) {
@@ -321,16 +372,41 @@ fn cgroup_of(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// Host page size in KiB, queried once. `/proc/<pid>/statm` counts
+/// resident pages, so RSS needs this rather than a 4 KiB constant:
+/// aarch64 hosts with 16K or 64K pages would otherwise be off by
+/// 4x or 16x. Falls back to 4 KiB where the query is unavailable.
+fn page_size_kb() -> u64 {
+    static PAGE_KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE_KB.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn getpagesize() -> std::ffi::c_int;
+            }
+            // SAFETY: pure query with no arguments or preconditions.
+            let bytes = unsafe { getpagesize() };
+            if bytes > 0 {
+                return ((bytes as u64) / 1024).max(1);
+            }
+        }
+        4
+    })
+}
+
+fn rss_kb_of_pages(pages: u64, page_kb: u64) -> u64 {
+    pages * page_kb
+}
+
 fn rss_kb_of(pid: u32) -> u64 {
-    // /proc/<pid>/statm second field is resident pages (4 KiB pages on
-    // x86_64 and aarch64, the only Linux targets the agent ships).
+    // /proc/<pid>/statm second field is resident pages.
     let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/statm")) else {
         return 0;
     };
     text.split_whitespace()
         .nth(1)
         .and_then(|p| p.parse::<u64>().ok())
-        .map(|pages| pages * 4)
+        .map(|pages| rss_kb_of_pages(pages, page_size_kb()))
         .unwrap_or(0)
 }
 
@@ -396,8 +472,15 @@ pub struct Summary {
     pub ticks: u64,
     pub records: usize,
     pub bytes: usize,
+    /// Sampler pass time only (excludes flushing).
     pub pass_us_max: u64,
     pub pass_us_avg: u64,
+    /// Flush time, measured separately so the recorder's total
+    /// cost is not understated by the sampler-only pass figures.
+    pub flush_us_max: u64,
+    pub flush_us_avg: u64,
+    /// Whole-file rewrites performed (post-cap throttle counter).
+    pub rewrites: u64,
     pub peak: Option<(u32, u64, u64, u64)>,
 }
 
@@ -422,6 +505,8 @@ pub fn run_loop(secs: u64, path: &Path) -> std::io::Result<Summary> {
     let mut ticks = 0u64;
     let mut pass_us_total: u64 = 0;
     let mut pass_us_max: u64 = 0;
+    let mut flush_us_total: u64 = 0;
+    let mut flush_us_max: u64 = 0;
     loop {
         std::thread::sleep(Duration::from_millis(1000));
         ticks += 1;
@@ -431,8 +516,17 @@ pub fn run_loop(secs: u64, path: &Path) -> std::io::Result<Summary> {
         pass_us_total += pass_us;
         pass_us_max = pass_us_max.max(pass_us);
         recorder.append_rows(now_ms(start), &rows);
-        recorder.flush(path)?;
-        if start.elapsed().as_secs() >= secs {
+        let done = start.elapsed().as_secs() >= secs;
+        let ft0 = Instant::now();
+        if done {
+            recorder.flush_final(path)?;
+        } else {
+            recorder.flush(path)?;
+        }
+        let flush_us = ft0.elapsed().as_micros() as u64;
+        flush_us_total += flush_us;
+        flush_us_max = flush_us_max.max(flush_us);
+        if done {
             break;
         }
     }
@@ -442,6 +536,9 @@ pub fn run_loop(secs: u64, path: &Path) -> std::io::Result<Summary> {
         bytes: recorder.bytes(),
         pass_us_max,
         pass_us_avg: pass_us_total.checked_div(ticks).unwrap_or(0),
+        flush_us_max,
+        flush_us_avg: flush_us_total.checked_div(ticks).unwrap_or(0),
+        rewrites: recorder.rewrites(),
         peak: recorder.overall_peak(),
     })
 }
@@ -546,6 +643,51 @@ mod tests {
             "oldest evicted from file too"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrites_throttle_after_cap_binds_and_final_flush_syncs() {
+        let dir = std::env::temp_dir().join(format!(
+            "ebbtop-recorder-test-{}-throttle",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rec-throttle.jsonl");
+        let _ = std::fs::remove_file(&path);
+        // 400-byte cap: eviction binds within the first few ticks and
+        // then on every tick, which is exactly the rewrite-per-tick
+        // case the throttle exists for.
+        let mut r = Recorder::with_limits("b".into(), i64::MAX, 400);
+        for i in 0..35 {
+            r.append_record(rec(i, 1, 1, i as u64));
+            r.flush(&path).unwrap();
+        }
+        assert!(
+            r.rewrites() >= 1 && r.rewrites() <= 6,
+            "35 evicting ticks must not rewrite 35 times (got {})",
+            r.rewrites()
+        );
+        r.flush_final(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let got: Vec<Record> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(got.len(), r.len(), "final flush must sync file to ring");
+        assert_eq!(
+            got.first().unwrap().ts_ms,
+            r.records.front().unwrap().ts_ms,
+            "no stale (evicted) lines after the final flush"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rss_conversion_uses_host_page_size() {
+        assert_eq!(rss_kb_of_pages(10, 4), 40, "4K pages");
+        assert_eq!(rss_kb_of_pages(10, 16), 160, "16K pages");
+        assert_eq!(rss_kb_of_pages(10, 64), 640, "64K pages");
+        assert!(page_size_kb() >= 1, "host page size must resolve");
     }
 
     #[test]
