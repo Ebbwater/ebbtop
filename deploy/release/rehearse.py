@@ -1209,7 +1209,8 @@ def _publish_args(run: Run, *, draft_only: bool = False) -> list[str]:
 
 
 def _publish_env(run: Run) -> dict:
-    return {"GH": str(run.bin / "gh"), "CURL": str(run.bin / "curl")}
+    return {"GH": str(run.bin / "gh"), "CURL": str(run.bin / "curl"),
+            "GH_TOKEN": "rehearsal-token-not-real"}
 
 
 def case_publish_happy(run: Run) -> Result:
@@ -1347,7 +1348,7 @@ def case_publish_resume_missing_member(run: Run) -> Result:
     assets = build_asset_dir(run.tmp / "dist")
     write_manifest(run.tmp / "manifest.json", assets)
     first = run.python(run.scripts / "publish_github_release.py",
-                       *_publish_args(run, draft_only=True))
+                       *_publish_args(run, draft_only=True), **_publish_env(run))
 
     def drop(state):
         release = state["release"]
@@ -1378,7 +1379,7 @@ def case_publish_draft_damaged(run: Run) -> Result:
     assets = build_asset_dir(run.tmp / "dist")
     write_manifest(run.tmp / "manifest.json", assets)
     run.python(run.scripts / "publish_github_release.py",
-               *_publish_args(run, draft_only=True))
+               *_publish_args(run, draft_only=True), **_publish_env(run))
 
     def damage(state):
         release = state["release"]

@@ -44,6 +44,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,6 +56,7 @@ RECEIPT_SCHEMA = "ebbtop.release.receipt/1"
 # these three, and the choice is structural rather than a convention: a reviewer
 # (or a test) can read this tuple and know there is no overwrite and no
 # delete path anywhere in the publisher.
+UPLOAD_BASE = "https://uploads.github.com"
 WRITE_METHODS = ("create-draft", "upload-asset", "publish-draft")
 MARKER_PREFIX = "ebbtop-release"
 MARKER_RE = re.compile(
@@ -150,6 +152,9 @@ class Gh:
             )
         return proc.stdout
 
+    def token(self) -> str:
+        return self.env.get("GH_TOKEN") or self.env.get("GITHUB_TOKEN") or ""
+
 
 def _json_or_empty(raw: bytes) -> dict:
     if not raw.strip():
@@ -167,6 +172,38 @@ class Curl:
     def __init__(self, curl: str = "curl", env: dict | None = None) -> None:
         self.curl = curl
         self.env = env if env is not None else dict(os.environ)
+
+    def upload(self, url: str, path: Path, token: str) -> dict:
+        """POST a file to uploads.github.com as a release asset.
+
+        The upload endpoint is not on api.github.com, and it requires an explicit
+        Content-Type. The token goes in a 0600 header file, never in argv.
+        """
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            header = Path(tmp) / "auth"
+            header.write_text(f"Authorization: Bearer {token}\n", encoding="utf-8")
+            header.chmod(0o600)
+            proc = subprocess.run(
+                [
+                    self.curl, "-sS", "--max-time", "600", "-X", "POST",
+                    "-H", f"@{header}",
+                    "-H", "Accept: application/vnd.github+json",
+                    "-H", "Content-Type: application/octet-stream",
+                    "--data-binary", f"@{path}",
+                    "-w", "\n%{http_code}", url,
+                ],
+                check=False, capture_output=True, env=self.env,
+            )
+        out = proc.stdout.decode("utf-8", "replace")
+        body, _, code = out.rpartition("\n")
+        if proc.returncode != 0 or not code.startswith("2"):
+            raise PublishRefused(
+                "asset upload failed",
+                f"POST {url.split('?')[0]} -> curl exit {proc.returncode}, HTTP {code or '?'}",
+            )
+        return _json_or_empty(body.encode("utf-8"))
 
     def fetch(self, url: str) -> bytes:
         proc = subprocess.run(
@@ -218,7 +255,18 @@ class Publisher:
         status, _raw, payload = self.gh.call(
             "GET", f"repos/{self.repo}/releases/tags/{self.tag}", allow=(404,)
         )
-        return None if status == 404 else payload
+        if status != 404:
+            return payload
+        # The by-tag endpoint serves published releases only: a draft answers
+        # 404 even to a contents:write token. The list endpoint includes
+        # drafts, so a 404 falls back to matching tag_name there.
+        _s, _raw, listing = self.gh.call(
+            "GET", f"repos/{self.repo}/releases?per_page=100"
+        )
+        for release in listing.get("value") or []:
+            if str(release.get("tag_name")) == self.tag:
+                return release
+        return None
 
     def _assets(self, release: dict) -> dict[str, int]:
         return {
@@ -324,15 +372,16 @@ class Publisher:
 
     def _upload(self, release_id: int, name: str) -> None:
         self.write_calls.append(WRITE_METHODS[1])
-        # Asset uploads go to the uploads host, not api.github.com: the
-        # api host answers POST /repos/{repo}/releases/{id}/assets with
-        # 404. The asset name is a query parameter; `--input` supplies
-        # the bytes, so a binary never passes through argv.
-        self.gh.call(
-            "POST",
-            f"https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets?name={name}",
-            input_file=self.asset_dir / name,
-            accept="application/octet-stream",
+        # Assets are uploaded to uploads.github.com, not the REST host, with an
+        # explicit Content-Type; the bytes are read from the file, not argv.
+        token = self.gh.token()
+        if not token:
+            raise PublishRefused("no GH_TOKEN available for the asset upload")
+        self.curl.upload(
+            f"{UPLOAD_BASE}/repos/{self.repo}/releases/{release_id}/assets"
+            f"?name={urllib.parse.quote(name, safe='')}",
+            self.asset_dir / name,
+            token,
         )
         self.uploads += 1
 
