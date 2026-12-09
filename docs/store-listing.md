@@ -139,14 +139,18 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 **0.5.0** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 147 个字符。
+适用于 **0.5.0** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 363 个字符。
 
 ```
-自 0.4.4 以来的新功能：屏幕阅读器可以读取仪表盘数值，深色主题的文字更清晰。
+自 0.4.4 以来的新功能：屏幕阅读器可以读取仪表盘数值，深色主题的文字更清晰，现在完全可以用键盘操作。
 
 - 仪表盘数值。屏幕阅读器可以读取资源仪表的数值和进程表中的 CPU 使用率。
 - 深色主题对比度。状态栏和交替底色表格行中的次要文字更易阅读。
 - 旧版连接设置。应用迁移最初的默认连接时会保留已保存的凭据。
+- 键盘操作。方向键和 Page 键可以移动面板分隔条，键盘滚动可以查看在 150%-200% 缩放下被截断的数值。
+- 焦点与播报。行、标题和分隔条有可见的焦点框，连接状态和终止结果的变化会向屏幕阅读器播报。
+- 点击目标。按钮、下拉框、文本框、表头和表格行现在至少有 24 像素高。
+- 进程 IO 速率。Linux 代理会报告每个进程的磁盘读取和写入速率；无法读取的计数器显示为不可用，绝不显示为零。
 ```
 
 ### zh-CN Previous releases
@@ -221,14 +225,18 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 **0.5.0** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 155 個字元。
+適用於 **0.5.0** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 381 個字元。
 
 ```
-自 0.4.4 以來的新功能：螢幕閱讀器可以讀取儀表板數值，深色佈景主題的文字更清楚。
+自 0.4.4 以來的新功能：螢幕閱讀器可以讀取儀表板數值，深色佈景主題的文字更清楚，現在完全可以用鍵盤操作。
 
 - 儀表板數值。螢幕閱讀器可以讀取資源儀表的數值和處理程序表中的 CPU 使用率。
 - 深色佈景主題對比。狀態列和交替底色表格列中的次要文字更容易閱讀。
 - 舊版連線設定。應用程式移轉最初的預設連線時會保留已儲存的認證。
+- 鍵盤操作。方向鍵和 Page 鍵可以移動面板分隔條，鍵盤捲動可以查看在 150%-200% 縮放下被截斷的數值。
+- 焦點與播報。列、標題和分隔條有可見的焦點框，連線狀態和終止結果的變化會向螢幕閱讀器播報。
+- 點擊目標。按鈕、下拉式選單、文字方塊、表頭和表格列現在至少有 24 像素高。
+- 處理程序 IO 速率。Linux 代理程式會回報每個處理程序的磁碟讀取和寫入速率；無法讀取的計數器顯示為無法使用，絕不顯示為零。
 ```
 
 ### zh-TW Previous releases
@@ -267,11 +275,15 @@ release branch after the `v0.4.4` tag.
 | Dashboard readings | #103 | `a11y_painted_metrics_are_in_the_tree` in `crates/ebbtop-gui/src/app/tests/a11y.rs` |
 | Dark-theme contrast | #102 | A-6 in `docs/accessibility-audit.md` and the `DARK` palette in `crates/ebbtop-gui/src/theme.rs` |
 | Older connection settings | #101 | `legacy_v1_shape_keeps_kserver_name` in `crates/ebbtop-gui/src/store.rs` |
+| Keyboard operation | #104 | `a11y_keyboard_reveals_the_values_clipped_at_200_percent` in `crates/ebbtop-gui/src/app/tests/a11y.rs` |
+| Focus and announcements | #104 | `a11y_focus_visual_on_buttons_but_not_on_titles_or_rows`, `a11y_status_changes_are_announced` in the same file |
+| Pointer targets | #104 | `wcag_258_pointer_targets_meet_the_minimum` in the same file |
+| Process IO rates | #104 | `apply_io_rates_matches_by_pid_and_start_only` in `crates/ebbtop-agent/src/metrics.rs`; `view::io_rate` in `crates/ebbtop-core/src/view.rs` |
 
 ## What's new in this version
 
 Applies to the **0.5.0** submission. Partner Center's What's new field takes
-1500 characters. The block below is 418 characters.
+1500 characters. The block below is 981 characters.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -281,11 +293,15 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.4.4: dashboard readings for screen readers and clearer text in the dark theme.
+New since 0.4.4: dashboard readings for screen readers and clearer text in the dark theme, now fully keyboard-operable.
 
 - Dashboard readings. Screen readers can read the resource gauges and CPU percentages in the process table.
 - Dark-theme contrast. Secondary text is easier to read on the status bar and in striped table rows.
 - Older connection settings. The app preserves the saved credential when it migrates the original default connection.
+- Keyboard operation. Arrow and Page keys move the pane splitter, and keyboard scrolling reveals values clipped at 150-200% zoom.
+- Focus and announcements. Rows, titles and the splitter show a visible focus frame, and connection or kill-result changes are announced to screen readers.
+- Pointer targets. Buttons, drop-downs, text fields, headers and table rows now measure at least 24 pixels high.
+- Process IO rates. Linux agents report per-process disk read and write rates; an unreadable counter shows as unavailable, never zero.
 ```
 
 ## How these lengths were measured
@@ -313,7 +329,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 418, zh-CN 147, zh-TW 155 characters against the 1500 limit,
+Measured: en-US 981, zh-CN 363, zh-TW 381 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
