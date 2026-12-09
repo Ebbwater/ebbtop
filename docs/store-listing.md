@@ -276,7 +276,7 @@ release branch after the `v0.4.4` tag.
 | Dark-theme contrast | #102 | A-6 in `docs/accessibility-audit.md` and the `DARK` palette in `crates/ebbtop-gui/src/theme.rs` |
 | Older connection settings | #101 | `legacy_v1_shape_keeps_kserver_name` in `crates/ebbtop-gui/src/store.rs` |
 | Keyboard operation | #104 | `a11y_keyboard_reveals_the_values_clipped_at_200_percent` in `crates/ebbtop-gui/src/app/tests/a11y.rs` |
-| Focus and announcements | #104 | `a11y_focus_visual_on_buttons_but_not_on_titles_or_rows`, `a11y_status_changes_are_announced` in the same file |
+| Focus and announcements | #104 | `a11y_focus_visuals_on_buttons_titles_rows_and_splitter`, `a11y_status_changes_are_announced` in the same file |
 | Pointer targets | #104 | `wcag_258_pointer_targets_meet_the_minimum` in the same file |
 | Process IO rates | #104 | `apply_io_rates_matches_by_pid_and_start_only` in `crates/ebbtop-agent/src/metrics.rs`; `view::io_rate` in `crates/ebbtop-core/src/view.rs` |
 

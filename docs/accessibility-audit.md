@@ -313,7 +313,7 @@ changes the same ratio without a drag either.
 ### Resolved — focus has a visible, non-colour cue everywhere (A-7)
 
 Measured by diffing painted primitives inside the widget's rect, focused vs
-unfocused (`a11y_focus_visual_on_buttons_but_not_on_titles_or_rows`):
+unfocused (`a11y_focus_visuals_on_buttons_titles_rows_and_splitter`):
 
 - Buttons and text fields: focus paints `widgets.active` — #282828 fill, **1 px
   white frame**, white text. Clearly visible; one frame after the key press.
@@ -351,8 +351,8 @@ stays static.
 ### Resolved for the dashboard — the `/` shortcut honours text-field focus (A-10)
 
 `/` focuses the filter, but only when no text field holds focus: the
-dashboard guard is explicit now (`App::filter_focused`, recorded last
-frame at the filter field — the only text field on that screen), on top
+dashboard guard is explicit now (decided on this frame's focus at
+the filter field — the only text field on that screen), on top
 of the existing settings-open and screen-replacement guards for the
 Settings and onboarding fields. Typing `/` into the focused filter
 inserts it as a character (`a11y_slash_typed_into_the_filter_stays_text`);

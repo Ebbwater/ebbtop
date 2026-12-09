@@ -492,10 +492,6 @@ pub struct App {
     /// drag updates the fraction every frame (in memory) but the config write
     /// happens once, on release — not a JSON serialize + rename per frame.
     splitter_dirty: bool,
-    /// The proc filter field held focus last frame (the `/` shortcut guard:
-    /// while typing there, `/` is a character, not a shortcut). One frame
-    /// of lag is fine: focus state is stable while typing.
-    filter_focused: bool,
 }
 
 fn local_time(ms: u64) -> String {
@@ -717,7 +713,6 @@ impl App {
             font_notice_open: false,
             fonts_locale: None,
             splitter_dirty: false,
-            filter_focused: false,
         }
     }
 
@@ -2720,9 +2715,8 @@ impl App {
                 }
                 pinned_first(&p.rows, v, self.pinned)
             };
-            let want_focus = !self.settings_open
-                && !self.filter_focused
-                && ui.input(|i| i.key_pressed(egui::Key::Slash));
+            let slash_pressed =
+                !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Slash));
             let mut clear_workload = false;
             // True while the filter holds the keyboard. The only text field on
             // this screen, and the one place a user types characters.
@@ -2736,8 +2730,17 @@ impl App {
                     )
                     .accessible_name(l10n::text(loc, Key::AccessFilterProcesses));
                 filter_has_focus = r.has_focus();
-                self.filter_focused = filter_has_focus;
-                if want_focus {
+                // `/` focuses the filter only when no text field holds
+                // the keyboard. Decided here, after the filter is
+                // drawn, on this frame's focus (the same pattern as
+                // the `p` pin guard below) rather than last frame's:
+                // a field focused by click or Tab in this very frame
+                // must keep the character. The other text fields sit
+                // outside this screen: Settings fields behind
+                // settings_open, onboarding fields behind the wizard,
+                // which shows only while no state has arrived (the
+                // st.procs early return above).
+                if slash_pressed && !filter_has_focus {
                     r.request_focus();
                 }
                 if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
