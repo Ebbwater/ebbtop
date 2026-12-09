@@ -172,6 +172,21 @@ def gh_main(root: Path, argv: list[str]) -> int:
     repo = state["repo"]
     body = Path(input_file).read_bytes() if input_file else b""
 
+    # `gh api` accepts a full URL. Real GitHub serves asset *uploads*
+    # only from uploads.github.com; the same path on api.github.com
+    # answers 404 (this is how the v0.5.0 tag run failed). Route on
+    # the path but remember the host, so the upload branch below can
+    # refuse the wrong one the way the real API does.
+    host = "api.github.com"
+    for prefix, name in (
+        ("https://uploads.github.com/", "uploads.github.com"),
+        ("https://api.github.com/", "api.github.com"),
+    ):
+        if path.startswith(prefix):
+            host = name
+            path = path[len(prefix):]
+            break
+
     # -- runs ------------------------------------------------------------
     if path.startswith(f"repos/{repo}/actions/runs?"):
         sha = ""
@@ -344,6 +359,10 @@ def gh_main(root: Path, argv: list[str]) -> int:
 
     if bare.startswith(f"repos/{repo}/releases/") and bare.endswith("/assets") \
             and method == "POST":
+        if host != "uploads.github.com":
+            # The api host has no asset-upload route: real GitHub
+            # answers this path there with 404.
+            return _fail("gh: Not Found (HTTP 404)", 404)
         release = state.get("release") or {}
         # repos/<owner>/<name>/releases/<id>/assets
         release_id = bare.split("/")[4]
