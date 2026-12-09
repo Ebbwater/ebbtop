@@ -956,8 +956,10 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
 /// (`widgets.active`, white 1px frame, white text), a focused panel
 /// title turns pure white and thickens its rule, a focused table row
 /// paints an accent frame inside its first cell, and the focused
-/// splitter repaints its handle line accent. Each assertion below pins
-/// the shape of that indication, not just that something changed.
+/// splitter repaints its handle line accent. Each assertion pins the
+/// painted indication (paint_in captures fill/stroke, so the title's
+/// rule thickening, visible on screen, is outside what is pinned
+/// here; only its white text is).
 #[test]
 fn a11y_focus_visuals_on_buttons_titles_rows_and_splitter() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
@@ -1875,10 +1877,10 @@ fn a11y_slash_in_a_settings_field_stays_text() {
         .expect("the Agent URL field must be Tab-reachable");
     let before = app.url_edit.clone();
     let f = w.frame(&mut app, SCREEN, vec![key(egui::Key::Slash), text("/")]);
-    assert!(
-        app.url_edit.contains('/'),
-        "typing / into a Settings field must insert it (before: {before:?}, after: {:?})",
-        app.url_edit
+    assert_eq!(
+        app.url_edit,
+        format!("{before}/"),
+        "typing / into a Settings field must insert it at the cursor"
     );
     assert_ne!(
         f.focus().and_then(|n| n.name()),

@@ -2735,9 +2735,11 @@ impl App {
                 // drawn, on this frame's focus (the same pattern as
                 // the `p` pin guard below) rather than last frame's:
                 // a field focused by click or Tab in this very frame
-                // must keep the character. Non-filter text fields all
-                // live in Settings, which the settings_open term and
-                // the dashboard's own gating already cover.
+                // must keep the character. The other text fields sit
+                // outside this screen: Settings fields behind
+                // settings_open, onboarding fields behind the wizard,
+                // which shows only while no state has arrived (the
+                // st.procs early return above).
                 if slash_pressed && !filter_has_focus {
                     r.request_focus();
                 }
