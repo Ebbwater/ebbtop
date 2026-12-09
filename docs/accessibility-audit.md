@@ -53,33 +53,31 @@ a new painted-only string fails by name. Everything drawn through egui
 widgets was already exposed, so the gap was confined to these two painted
 widgets.
 
-### Blocker — table rows are anonymous, unlocated, and dominate the tab order (A-2)
+### Resolved — table rows are named, located, and named stops in the tab order (A-2)
 
-`egui_extras::TableRow` reports nothing: the row `Ui` senses clicks (so it is
-focusable and clickable) but the node has role `GenericContainer`, no name and
-**no bounds** (`Rect::NOTHING`). A screen reader announces "group" with nothing
-else; UIA has no rectangle to hit-test or highlight. The workload roll-up rows
-and the process rows fail the same way.
+`egui_extras::TableRow` still reports nothing itself, so each row's node is
+set from app code. The first cell is the focusable row target
+(`Sense::focusable_noninteractive`, activated with Enter/Space into the same
+path as a click; mouse clicks anywhere on the row still work through the
+table's `Sense::CLICK`, which keeps the anonymous row `Ui` out of the tab
+order). A `Row`-role node carrying the row's name (identity first, then the
+numbers the row paints), the union rect as bounds, and selection state is
+attached to that first cell's response. The splitter carries the `Splitter`
+role and the existing `Top height` label.
 
-```
-cargo test -p ebbtop-gui --locked a11y_table_rows_and_splitter_have_no_role_or_name
-```
-
-The same node class is what Tab walks through, so the tab order is the table: over
-400 Tab presses, **319 land on unnamed nodes, 314 of them table rows** (80 %).
-The census is pinned in the retained test, which prints it with `--nocapture`:
-
-```
-$ cargo test -p ebbtop-gui --locked a11y_tab_order_starts_in_the_status_bar_and_wraps -- --nocapture
-tab census: 319/400 unnamed stops, 314 of them table rows (wrap at press 143)
-```
+Measured after the fix: every Row node named with finite non-empty bounds,
+0 focusable anonymous row stops, and the 400-press census moved from 319
+unnamed stops (314 of them table rows, wrap at press 143) to 9 unnamed
+stops, all of them the egui Window node itself at wrap points (wrap at
+press 43). Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
+the census assertions in `a11y_tab_order_starts_in_the_status_bar_and_wraps`.
 
 Documented tab order (dashboard, no selection), 13 named stops before the table:
 
 1. `Settings` 2. `Dense` 3. `5m` 4. `60s` 5. pane title `v cpu · <model>`
 6. `v gpu · <model>` 7. `v mem` 8. `v disk` 9. `v net` 10. network-interface
 picker `ComboBox` (shows the fixture NIC) 11. `log scale` check box 12. the
-splitter (anonymous, see A-8) 13. `v workloads` (its hover text and AccessKit
+splitter (named `Top height` since A-2; keyboard operation is A-8) 13. `v workloads` (its hover text and AccessKit
 description explain the RSS-sum accounting), then the
 workload rows, that pane's five sort headers (the two memory headers carry the
 same explanation), the filter field, the
@@ -90,11 +88,6 @@ it.
 
 With a selection the detail pane appears before the table, so `v proc-detail` is
 stop 13 and `Kill` is stop 14 (`Tab` index 13).
-
-Fix (structural, not in this slice): give rows `Role::Row`/`Cell`, a name from
-the row's text, selection state, bounds, and a row focus model
-(`set_active_descendant` on a `Grid`/`Table` container is the UIA-friendly
-shape).
 
 ### Resolved — dialogs take focus when they open (A-3)
 
@@ -149,7 +142,7 @@ traded for legibility on that row only. The ordinary `DIM` and `ACCENT` pairs
 (1.53:1 and 2.46:1 on the new fill) stay pinned as failures so the test cannot
 silently regress to using them.
 
-### Major — at 150 %/200 % zoom the memory/disk panes start clipped, and the keyboard cannot recover them (A-5)
+### Resolved — clipped zoom panes are keyboard-reachable (A-5)
 
 The top panes are laid out in a height-capped scroll area; at increased zoom the
 content is taller than the cap and the first paint loses it:
@@ -159,37 +152,29 @@ cargo test -p ebbtop-gui --locked a11y_zoom_paints_no_overlapping_text_and_keeps
 ```
 
 ```
-zoom census (visible, clipped): [(1.0, (175, 1)), (1.5, (88, 9)), (2.0, (66, 17))]
+zoom census (visible, clipped): [(1.0, (169, 3)), (1.5, (78, 12)), (2.0, (62, 18))]
 ```
 
 | Zoom | Visible text runs | Fully clipped | Overlapping |
 |---|---|---|---|
-| 100 % | 175 | 1 | 0 |
-| 150 % | 88 | 9 (`Used`, `Swap`, `nvme0n1`, their values) | 0 |
-| 200 % | 66 | 17 (`Load`, `VRAM`, mem/swap/disk totals) | 0 |
+| 100 % | 169 | 3 | 0 |
+| 150 % | 78 | 12 | 0 |
+| 200 % | 62 | 18 | 0 |
 
 The census is pinned exactly in that test (`Frame::text_census`), so a layout
 change that moves these numbers must update the table.
 
 No text overlaps at any zoom, and the **mouse wheel** reveals the clipped values
-(asserted in the same test). Keyboard-only recovery does not work, so this audit
-makes no 1.4.4 claim for keyboard users: with `v mem`, `v disk` or `log scale`
-focused, `ArrowDown`/`PageDown`/`End`/`Space`/`ArrowUp`/`PageUp` never reveal
-`Used`, nor do the global `PageDown`/`End`/`ArrowDown` keys, and the splitter that
-sizes the panes is drag-only (A-8). Pinned by the retained test below:
-
-```
-$ cargo test -p ebbtop-gui --locked a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent -- --nocapture
-keyboard-scroll probe: Tab stop 7 = v mem; 6 keys never reveal Used
-keyboard-scroll probe: Tab stop 8 = v disk; 6 keys never reveal Used
-keyboard-scroll probe: Tab stop 11 = log scale; 6 keys never reveal Used
-```
-
-So at 150–200 % zoom a keyboard-only user cannot read the memory/disk/network
-values at all, and the first paint of the most important numbers is empty at
-150 %. Fix (structural, follow-up): per-pane keyboard scrolling or reflow at
-scale, plus arrow-key handling on the splitter, so the numbers are reachable
-without discovering the inner scroll area or owning a pointer.
+(asserted in the same test). Keyboard recovery is by pane title: tabbing to
+`v mem` or `v disk` scrolls that pane into view in the enclosing scroll area
+(`panel_full` gained-focus scroll), so the clipped meter values become
+readable without a pointer. Pinned by
+`a11y_keyboard_reveals_the_values_clipped_at_200_percent`, which also pins
+that global scroll keys alone still reveal nothing (recovery is pane-title
+focus, by design). The census above was re-measured after A-12 raised the
+target floors: taller targets take the vertical room, so fewer runs show
+at first paint, and recovering them is a tab away instead of a wheel-only
+gesture.
 
 ### Resolved — secondary text clears AA on both surfaces (A-6)
 
@@ -291,84 +276,90 @@ because their direction is unchanged. Pinned per theme by
 polyline stops (the fixed-colour line at 45%, the per-point `heat()` line at
 35%) against the page and a panel in every shipped theme.
 
-### Blocker for a 2.2 claim — every pointer target is under 24x24 (A-12)
+### Resolved — pointer targets meet the 24x24 minimum (A-12)
 
 WCAG 2.2 AA **2.5.8 Target Size (Minimum)** asks for a 24x24 CSS px pointer
 target, or enough spacing that a 24 px circle on its centre clears its
-neighbours. The app's interactive minimum is the monospace text height plus
-padding, so nothing reaches it:
+neighbours. One constant now carries the floor: `theme::INTERACTIVE_MIN_H`
+(24px) is the egui interact-size minimum for controls and the floor for
+table `row_h` at its three sites, and pane titles and table headers
+allocate at least that height. Measured after the fix:
 
 ```
-cargo test -p ebbtop-gui --locked wcag_258_pointer -- --nocapture
+cargo test -p ebbtop-gui --locked wcag_258_pointer_targets_meet_the_minimum -- --nocapture
 ```
 
 ```
-2.5.8 click-target heights: Button 4x h=20.0, CheckBox 1x h=20.0,
-  ComboBox 1x h=20.0, Label 42x h=17.0, TextInput 1x h=20.0
-2.5.8 process-table row pitch: 22.1 px
+2.5.8 click-target heights: Button 4x h=24.0, CheckBox 1x h=24.0,
+  ComboBox 1x h=24.0, Label 42x h=24.0, TextInput 1x h=24.0
+2.5.8 process-table row pitch: 27.0 px
 ```
 
-| Target class | Measured | Floor |
-|---|---|---|
-| Buttons, check boxes, drop-downs, text inputs | 20.0 px high | 24 |
-| Clickable sort headers (`Label`, `Sense::click`) | 17.0 px high | 24 |
-| Process / workload table rows (`row_h` = 15.1 + 4.0) | 22.1 px pitch | 24 |
+(The pitch is the 24px `row_h` floor plus strip item spacing. The
+taller targets cost density: the A-5 zoom census at 100% moves from
+175 to 169 visible runs with the IO columns included, and the disk rate row sits below the top
+scroll fold at 1000px window height. Plain readout labels stay
+text-height and are not pointer targets: the app
+handles no click on them, although egui marks labels focusable with a
+Click action when a screen reader is on. Their exact count (22 in the
+dashboard fixture) is pinned in the same test so a new sub-24
+interactive label cannot sneak in unmeasured.
 
-This is one constant, not 200 call sites: `row_h` is
-`ui.text_style_height(&egui::TextStyle::Monospace) + 4.0` at three sites, and the
-widget height comes from the same style. The audit previously exempted 2.5.x as
-"no touch targets", which does not apply: 2.5.8 is about the pointer, and every
-control here is a pointer target. Pinned by
-`wcag_258_pointer_targets_are_under_the_minimum`, which prints the census and
-asserts both the 20 px widget height and the 22.1 px pitch, so raising the
-minimum flips it rather than leaving a stale claim.
+2.5.7 (Dragging Movements) *is* satisfied: the pane splitter is operated
+by keyboard as well as by pointer (A-8 below: arrow and Page keys move the
+same ratio with the same clamp), and `Top height` in Settings → Display
+changes the same ratio without a drag either.
 
-2.5.7 (Dragging Movements) *is* satisfied: the pane splitter is drag-only
-(A-8), but `Top height` in Settings → Display changes the same ratio without a
-drag, which is the alternative the criterion asks for.
-
-### Minor — focus indication is missing on rows and the splitter, colour-only on titles (A-7)
+### Resolved — focus has a visible, non-colour cue everywhere (A-7)
 
 Measured by diffing painted primitives inside the widget's rect, focused vs
 unfocused (`a11y_focus_visual_on_buttons_but_not_on_titles_or_rows`):
 
 - Buttons and text fields: focus paints `widgets.active` — #282828 fill, **1 px
   white frame**, white text. Clearly visible; one frame after the key press.
-- Pane titles and sort headers: the only change is the text turning pure white.
-  Visible, but a colour-only cue on a header that already reads as a link
-  (WCAG 1.4.1 is satisfied only because the cue is not the *sole* affordance —
-  the same control is named and activatable — but it is weak).
-- Table rows: **nothing changes**. Tab lands on a row and the pixels are
-  identical.
-- The splitter (A-7b): focusable, and it paints the same hairline focused or not.
+- Pane titles and sort headers: the text turns pure white **and** the accent
+  rule under the title takes its full 2px height when focused — thickness,
+  not colour alone.
+- Table rows: the focused row's first cell (the focus target since A-2)
+  paints a 2px `ACCENT` inner frame.
+- The splitter: focused, its hairline becomes the 2px accent line it
+  already paints on hover.
 
-Fix: a focus visual for rows and the splitter (2 px `ACCENT` inner frame on the
-focused row is the cheapest; the splitter needs arrow-key handling as well).
+### Resolved — the splitter is operable from the keyboard (A-8)
 
-### Minor — the splitter cannot be operated from the keyboard (A-8)
+The drag handle between the panes and the tables is focusable and named
+(`Top height`, A-2). Arrow keys move the top/bottom ratio in 0.02 steps
+and Page keys in 0.10 steps, with the same 0.25–0.75 clamp and config
+write as the drag; a focus-lock filter (the egui slider pattern) keeps
+arrow-key focus navigation from stranding the adjustment mid-press.
+Pinned by `a11y_keyboard_reveals_the_values_clipped_at_200_percent`
+(the splitter section asserts the exact ratio after ArrowDown, ArrowUp
+and PageDown). The handle keeps its 8px full-width allocation: it is a
+separator strip, not a discrete target, and the A-12 census excludes it
+by role for that reason.
 
-The 8 px drag handle between the panes and the tables senses drag only. It is
-focusable (`Role::Unknown`, unnamed) but has no arrow-key handling, so the
-top/bottom ratio can only be changed with a pointer. `Top height` in Settings →
-Display is the keyboard-reachable equivalent and is now named; that is the
-workaround to document until arrow handling lands.
+### Resolved — state changes are announced (A-9)
 
-### Minor — state changes are drawn, not announced (A-9)
+The status bar's hairline separator node doubles as the `Alert` live
+region, its label the current kill note or connection word. Screen
+readers announce the change when the text flips — connection going STALE,
+a kill result landing — with no focus move (WCAG 4.1.3). Pinned by
+`a11y_status_changes_are_announced`, which asserts the node carries LIVE
+and then STALE as the sample ages past `STALE_MS`; the badge text itself
+stays static.
 
-The connection badge, the kill result and the update prompt are plain static
-text: the tree carries no `Alert`/live node and focus never moves to them, so a
-screen-reader user is not told that a connection went STALE or that a kill was
-refused (WCAG 4.1.3). Pinned by `a11y_status_changes_are_not_announced`; the
-fix is a live/alert node (or a focus move) when the state changes.
+### Resolved for the dashboard — the `/` shortcut honours text-field focus (A-10)
 
-### Minor — one global single-key shortcut, and no way to remap it (A-10)
-
-`/` focuses the filter from anywhere in the window (WCAG 2.1.4 wants such a
-shortcut to be remappable or limited to the focused component). Measured safe,
-which is why this is minor rather than a failure: typing `/` into a focused
-field does **not** steal the character or the focus — the wizard walkthrough
-types `t0/ken` into the token field and asserts both. Fix: honour the shortcut
-only when no text field has focus, or add a Settings toggle.
+`/` focuses the filter, but only when no text field holds focus: the
+dashboard guard is explicit now (`App::filter_focused`, recorded last
+frame at the filter field — the only text field on that screen), on top
+of the existing settings-open and screen-replacement guards for the
+Settings and onboarding fields. Typing `/` into the focused filter
+inserts it as a character (`a11y_slash_typed_into_the_filter_stays_text`);
+the wizard walkthrough's token-field typing (`t0/ken`) still passes
+unchanged. No Settings remap toggle was added: scoping beats
+configurability here, and the rejected alternative is recorded in
+issue #91.
 
 ### Passing — the Settings chord is a modifier shortcut, and 2.1.4 excludes it
 
@@ -388,15 +379,18 @@ cannot discard the window's unsaved edits. Measured and pinned by
 `a11y_key_command_comma_opens_settings` (unfocused, filter-focused, already-open
 and bare-comma cases in one walk).
 
-### Minor — no language hint reaches the screen reader (A-11)
+### Partially resolved — app-created nodes carry the UI language (A-11)
 
-The client ships three UI languages, but egui 0.37's AccessKit adapter never
-sets a node's `language` property (no `set_language` call exists anywhere in the
-adapter source), so the tree carries no BCP-47 hint in any locale. A screen
-reader therefore reads Chinese text with whatever voice the user has active,
-which is the exact case WCAG 3.1.2 covers. This is wiring egui does not offer
-today; the fix is an egui-side change or a post-pass over the update before it
-reaches the platform adapter. No 3.1.1/3.1.2 claim is made in the listing.
+The client ships three UI languages. egui 0.37's AccessKit adapter never
+sets a node's `language` property (no `set_language` call exists anywhere
+in the adapter source), so egui's own widgets still carry no BCP-47 hint.
+Every node this app creates itself now sets it from the active locale
+(`Locale::active`, recorded at the top of `App::draw`): table rows, the
+splitter, painted meter/bar labels, pane titles, table headers and the
+Alert live region. A screen reader switches voice for those subtrees;
+built-in widget text (buttons, fields, menus) remains untagged until
+egui grows the property, and no full 3.1.1/3.1.2 claim is made. Pinned by
+`a11y_custom_nodes_carry_the_ui_language`.
 
 ### Passing inventory
 
@@ -440,11 +434,11 @@ app, and no claim is made about them:
 |---|---|
 | 1.1.1, 1.2.x (audio/video), 1.4.2, 1.4.5, 1.4.6, 1.4.7, 1.4.8, 1.4.9, 1.4.12 | no non-text content requiring alternatives, no media, no audio, no images. Graphs are decorative for this audit (their *values* are the accessible content — see A-1); their value polylines are still measured at 3:1 per theme, so the decorative exemption is not doing hidden work |
 | 1.4.13 (content on hover or focus) | not web-only: the app has 27 `on_hover_text` call sites, and egui tooltips are not hoverable, dismissible or persistent. egui 0.37 does mirror a tooltip's text into the node's accessible description (`describe_for_accessibility`), so the text is not lost to a screen reader — but only for widgets that already have a node: the 7 that do carry their tooltip text, and one on a node-less widget ("tighter spacing" on Dense) does not. No 1.4.13 compliance claim is made |
-| 1.3.4, 1.4.10 (reflow/orientation), 1.4.4 browser text resize | desktop window, no document flow, no orientation lock. App zoom is measured instead (A-5); at 150–200 % the clipped values are reachable only with the mouse, so no 1.4.4 claim is made there |
-| 2.5.1–2.5.4 (pointer gestures), 3.3.x autocomplete | no multi-point or path-based gestures and no form autocomplete. **2.5.7 is in scope and satisfied**: the one pointer drag is the splitter, with `Top height` in Settings → Display as the no-drag alternative (A-8). **2.5.8 is in scope and NOT satisfied**: every pointer target is under 24x24, see A-12. (2.1.4 is **in scope**: see A-10) |
+| 1.3.4, 1.4.10 (reflow/orientation), 1.4.4 browser text resize | desktop window, no document flow, no orientation lock. App zoom is measured instead (A-5); at 150–200 % clipped values are reachable by tabbing to the pane title (focus scrolls it into view), so no 1.4.4 claim is made there |
+| 2.5.1–2.5.4 (pointer gestures), 3.3.x autocomplete | no multi-point or path-based gestures and no form autocomplete. **2.5.7 is in scope and satisfied**: the one pointer drag is the splitter, with `Top height` in Settings → Display as the no-drag alternative (A-8). **2.5.8 is in scope and satisfied for pointer targets**: controls, pane titles, table headers and rows measure at least 24px, see A-12. (2.1.4 is **in scope**: see A-10) |
 | 2.2.x (timing), 2.3.x (seizures), 3.2.x on load, 3.2.5, 3.3.4 | no time limits, no flashing, no re-authentication |
 | 2.4.1, 2.4.5, 3.2.3, 3.2.4 | single-window app: no blocks to bypass, no site navigation, consistent identification is trivial. (4.1.3 is **in scope**: see A-9) |
-| 3.1.x (language of page and parts) | **not out of scope any more, and not satisfied.** The client ships three UI languages (English, `zh-Hans-CN`, `zh-Hant-TW`) chosen in Settings → Display, but egui 0.37's AccessKit adapter never sets the `language` property on any node (`grep -rln set_language $CARGO_HOME/registry/src/*/egui-0.37.0/src/` returns nothing), so a screen reader is given no language hint in any locale and reads Chinese text with whatever voice is active. Recorded as gap A-11 for a later slice; no 3.1.1/3.1.2 claim is made. |
+| 3.1.x (language of page and parts) | **partially satisfied.** The client ships three UI languages (English, `zh-Hans-CN`, `zh-Hant-TW`) chosen in Settings → Display. Nodes this app creates itself (rows, meters, headers, titles, alerts) carry the active BCP-47 tag (A-11); egui's own widgets do not set the property yet in egui 0.37, so some Chinese text may still be read with the wrong voice. No full 3.1.1/3.1.2 claim is made. |
 | 1.4.3 (contrast) for disabled controls | exempt by the criterion; measured for the record |
 | 2.4.7 (focus visible), 2.4.3 (focus order), 1.4.11 | **in scope** — these are the ones A-3/A-4/A-7 report on |
 
@@ -553,37 +547,36 @@ text, headings, buttons, warnings, the connection badges and the selected row
 meet WCAG 2.2 AA contrast on all three. On the default dark theme the selection
 fill (#2a6d8f) is 3.09:1 against a panel, above the 3:1 non-text minimum, and
 its cell text is white at 5.70:1 (light: 6.69:1 and 6.69:1; high contrast:
-3.48:1 and 5.57:1). Also on the default dark theme, two pairs of secondary grey
-text sit just under the bar (4.3-4.4:1); the light and high-contrast themes
-clear them. A theme file can be edited by hand for anything else, and it is not
+3.48:1 and 5.57:1). Secondary grey text clears AA on the default dark theme
+too (4.56:1 and 4.67:1 on its two tightest surfaces); the light and
+high-contrast themes clear it by wider margins. A theme file can be edited by hand for anything else, and it is not
 contrast-checked — the app says so where the theme is chosen.
 
 Language: the interface is available in English, Simplified Chinese and
 Traditional Chinese, chosen in Settings > Display and remembered between
 launches.
 
-Known limitations, stated rather than glossed over: the process table's rows are
-not yet announced individually by screen readers (the row data is read cell by
-cell), and at 150-200% zoom
-the memory and disk panes keep some values below the visible area, where only a
-mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
-kill being refused) is not announced automatically, and no language hint is
-passed to the screen reader, so a reader may use the wrong voice for Chinese
-text. Controls are drawn compact: buttons, drop-downs and table rows are about
-20 to 22 pixels high, under the 24-pixel pointer target WCAG 2.2 asks for, so
-this app does not claim that criterion. Each limitation above is a recorded gap
+Known limitations, stated rather than glossed over: at 150-200% zoom
+some values start below the visible area until the pane is tabbed to or
+scrolled. Screen-reader language hints are partial: the app's own nodes
+(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
+do not set it yet, so some Chinese text may be read with the wrong
+voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+buttons, drop-downs, text fields, pane titles, table headers and table
+rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant", or "screen-reader
-friendly" until A-2 is fixed: with the table rows invisible to a
-reader, a blanket compliance claim would be false.
+friendly" until the remaining known limitation is fixed: with only partial
+language hints to screen readers, a blanket compliance claim would be
+false.
 
 ## Follow-up slices this audit asks for
 
-1. **Rows** (A-2, issue #72): role, name, selection state, bounds and a focus
-   model for process and workload rows; delete
-   `a11y_table_rows_and_splitter_have_no_role_or_name`.
+1. **Rows** (A-2, issue #72): **done.** Row nodes carry role, name, bounds
+   and selection state; the splitter is a named Splitter; the tab census is
+   9 unnamed (Window) stops in 400 presses, 0 of them rows.
 2. **Painted gauges** (A-1, issue #71): **done.** Each meter/bar attaches a
    named Label node (`paint_accesskit_label`);
    `a11y_painted_metrics_are_in_the_tree` asserts every painted string is
@@ -596,15 +589,23 @@ reader, a blanket compliance claim would be false.
    surfaces (4.56:1 and 4.67:1). The dim/accent palette colours against the
    selection fill stay pinned gaps by design (selected cells paint
    `selection_text`).
-5. **Zoom layout** (A-5, in issue #74): per-pane keyboard scrolling or reflow at scale, and
-   arrow-key operation of the splitter (A-8), so the values clipped at 150–200 %
-   are reachable without a pointer.
-6. **Focus visuals** (A-7) and **splitter keys** (A-8), in issue #74.
-7. **Live region** (A-9, in issue #74) on connection-state and kill-result changes; and scope
-   the `/` shortcut to "no text field focused" or make it configurable (A-10).
-8. **Language property** (A-11, in issue #74): get the active BCP-47 tag onto the tree so a
-   screen reader switches voice with the UI language. Needs an egui-side change
-   or a post-pass over the AccessKit update.
-9. **Pointer target size** (A-12, issue #73): raise the interactive minimum to 24 px (one
-   constant: the widget height and `row_h`), or record 2.5.8 as a named gap and
-   stop implying WCAG 2.2 AA for pointer use.
+5. **Zoom layout** (A-5, in issue #74): **done.** Tabbing to a pane title
+   scrolls it into view (gained-focus scroll in `panel_full`), and the
+   splitter takes arrow/Page keys (A-8 below), so clipped values are
+   reachable without a pointer.
+6. **Focus visuals** (A-7, in issue #74): **done.** Rows paint an accent
+   frame on the focused first cell, the splitter paints its accent line
+   thick when focused, and titles take the full-height accent rule.
+7. **Live region** (A-9, in issue #74): **done** (Alert node in the status
+   bar, kill notes included); scope
+   the `/` shortcut to "no text field focused" or make it configurable (A-10):
+   **done by scoping** on the dashboard (explicit last-frame guard; the
+   Settings toggle alternative was rejected, see #91).
+8. **Language property** (A-11, in issue #74): **partially done.** App-created
+   nodes (rows, meters, headers, titles, alerts) carry the active BCP-47
+   tag; egui's own widgets cannot until egui sets the property upstream.
+9. **Pointer target size** (A-12, issue #73): **done.** One constant
+   (`INTERACTIVE_MIN_H`, 24px) floors the widget height and `row_h`;
+   controls, titles, headers and rows measure at least 24px (pitch 27px
+   with strip spacing). Readout labels are not pointer targets and stay
+   text-height, pinned by count.

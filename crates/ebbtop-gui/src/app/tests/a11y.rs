@@ -26,6 +26,7 @@ pub(super) struct NodeInfo {
     pub(super) id: NodeId,
     pub(super) role: egui::Role,
     pub(super) label: Option<String>,
+    pub(super) language: Option<String>,
     pub(super) value: Option<String>,
     pub(super) description: Option<String>,
     pub(super) placeholder: Option<String>,
@@ -71,9 +72,10 @@ impl NodeInfo {
     }
 
     /// The drag handle between the top panes and the tables: `Sense::drag()`,
-    /// no role, no name, no keyboard operation (finding A-8).
+    /// named Splitter role since A-2 (still no keyboard operation, finding
+    /// A-8).
     pub(super) fn is_splitter(&self) -> bool {
-        self.role == egui::Role::Unknown
+        self.role == egui::Role::Splitter
     }
 }
 
@@ -296,6 +298,7 @@ fn nodes_of(update: &TreeUpdate) -> Vec<NodeInfo> {
             id: *id,
             role: node.role(),
             label: node.label().map(str::to_string),
+            language: node.language().map(|s| s.to_string()),
             value: node.value().map(str::to_string),
             description: node.description().map(str::to_string),
             placeholder: node.placeholder().map(str::to_string),
@@ -542,49 +545,115 @@ fn a11y_theme_pane_lists_every_theme_and_fits_the_minimum_window() {
     }
 }
 
-/// Finding A-2 / A-8 (pinned gap): `egui_extras` table rows and the drag
-/// handle are focusable but carry no role or name, so Tab lands on anonymous
-/// nodes and a screen reader announces nothing. The fixing slice names them
-/// (role `Cell`/`Row` plus the row text) and deletes this test.
+/// Finding A-2 (resolved): `egui_extras` table rows and the drag handle
+/// carry role, name and bounds. Every Row node in the tree is named and
+/// located, no anonymous GenericContainer row remains, the splitter is a
+/// named Splitter, and the tab walk no longer strands unnamed row stops.
 #[test]
-fn a11y_table_rows_and_splitter_have_no_role_or_name() {
+fn a11y_table_rows_and_splitter_have_role_and_name() {
     let mut w = Walk::new();
     let mut app = dashboard();
     let f = w.settle(&mut app, (960.0, 1000.0));
-    let rows = f.nodes.iter().filter(|n| n.is_table_row()).count();
-    let splitters = f.nodes.iter().filter(|n| n.is_splitter()).count();
-    assert!(rows > 0, "expected focusable unnamed table rows");
-    assert_eq!(splitters, 1, "expected exactly one unnamed drag handle");
-    // They also carry no bounds: a screen reader cannot say where the focused
-    // row is, and UIA hit-testing has nothing to point at.
-    let unlocated = f
+    let rows: Vec<_> = f
         .nodes
         .iter()
-        .filter(|n| n.is_table_row())
-        .filter(|n| {
-            n.rect
-                .is_none_or(|r| !r[0].is_finite() || r[2] <= r[0] || r[3] <= r[1])
-        })
+        .filter(|n| n.role == egui::Role::Row)
+        .collect();
+    assert!(
+        rows.len() > 1,
+        "expected rows from both tables, got {}",
+        rows.len()
+    );
+    for n in &rows {
+        assert!(
+            n.name().is_some_and(|s| !s.trim().is_empty()),
+            "table row without a name: {n:?}"
+        );
+        let r = n.rect.expect("table row without bounds");
+        assert!(
+            r[0].is_finite() && r[1].is_finite() && r[2] > r[0] && r[3] > r[1],
+            "table row bounds are empty: {r:?}"
+        );
+    }
+    // Row Uis themselves stay in the tree as unnamed GenericContainers
+    // (layout grouping), but with CLICK sense they are not focusable:
+    // Tab lands on the named first cell, whose node carries the Row role.
+    let focusable_unnamed = f
+        .nodes
+        .iter()
+        .filter(|n| n.is_table_row() && n.focus)
         .count();
     assert_eq!(
-        unlocated, rows,
-        "table rows must stay unlocated until A-2 is fixed"
+        focusable_unnamed, 0,
+        "focusable anonymous table rows remain"
+    );
+    let splitters: Vec<_> = f
+        .nodes
+        .iter()
+        .filter(|n| n.role == egui::Role::Splitter)
+        .collect();
+    assert_eq!(splitters.len(), 1, "expected exactly one named splitter");
+    assert!(
+        splitters[0].name().is_some_and(|s| !s.trim().is_empty()),
+        "splitter without a name"
+    );
+    let r = splitters[0].rect.expect("splitter without bounds");
+    assert!(
+        r[2] > r[0] && r[3] > r[1],
+        "splitter bounds are empty: {r:?}"
     );
 
-    // The rows are what Tab walks through: most stops in a cycle are anonymous.
+    // The rows are what Tab walks through: no stop may be an unnamed row.
     let mut w = Walk::new();
     let mut app = dashboard();
     w.settle(&mut app, (960.0, 1000.0));
     let mut unnamed_stops = 0;
-    for _ in 0..60 {
+    for _ in 0..400 {
         let f = w.tab(&mut app, (960.0, 1000.0));
-        if f.focus().is_some_and(|n| n.name().is_none()) {
+        // The Window node itself is unnamed at wrap points; it is the
+        // viewport, not a control (same exemption as scrollbars above).
+        if f.focus()
+            .is_some_and(|n| n.name().is_none() && n.role != egui::Role::Window)
+        {
             unnamed_stops += 1;
         }
     }
-    assert!(
-        unnamed_stops > 30,
-        "expected the table to dominate the tab order, got {unnamed_stops} unnamed stops"
+    assert_eq!(
+        unnamed_stops, 0,
+        "tab walk still strands {unnamed_stops} unnamed stops in 400 tabs"
+    );
+}
+
+/// The named first cell is the keyboard target (A-2): tabbing to a
+/// process row and pressing Space selects it, exactly as a click does.
+#[test]
+fn a11y_space_on_a_focused_process_row_selects_it() {
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    let (_, f) = w
+        .focus_matching(&mut app, (960.0, 1000.0), 400, |n| {
+            n.role == egui::Role::Row && n.name().is_some_and(|s| s.contains("(PID "))
+        })
+        .expect("a process row must be Tab-reachable");
+    let name = f
+        .focus()
+        .and_then(|n| n.name())
+        .expect("focused row without a name")
+        .to_string();
+    let pid = name
+        .split("(PID ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .expect("row name without a PID")
+        .trim()
+        .parse()
+        .expect("row PID does not parse");
+    w.frame(&mut app, (960.0, 1000.0), vec![key(egui::Key::Space)]);
+    w.frame(&mut app, (960.0, 1000.0), vec![]);
+    assert_eq!(
+        app.selected,
+        Some(pid),
+        "Space on a focused process row must select it (row {name:?})"
     );
 }
 
@@ -820,10 +889,11 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
 /// Invariant (passes): the tab order starts at the status bar, visits every
 /// pane title once, and wraps — no keyboard trap.
 ///
-/// This test also owns the tab census behind finding A-2: of 400 presses, 319
-/// land on anonymous nodes and 314 of those are `egui_extras` table rows. The
-/// counts are pinned exactly; a change in the row/tab model must update the
-/// finding, not widen it.
+/// This test also owns the tab census behind finding A-2: of 400 presses,
+/// 9 land on anonymous nodes, all of them the egui Window node itself at
+/// wrap points, and none are table rows (resolved: rows are named stops
+/// on their first cells). The counts are pinned exactly; a change in the
+/// row/tab model must update the finding, not widen it.
 #[test]
 fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
@@ -870,11 +940,11 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     // unchanged, and six fewer stops land on anonymous nodes because the cycle
     // wraps 6 presses earlier).
     assert_eq!(
-        unnamed_stops, 319,
+        unnamed_stops, 9,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
     );
     assert_eq!(
-        row_stops, 314,
+        row_stops, 0,
         "the table-row stop census moved; update A-2's numbers instead of widening the finding"
     );
 }
@@ -949,6 +1019,48 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
         "an unfocused title must not paint white text"
     );
 
+    // Table row: focus paints an accent frame inside the first cell (A-7).
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    let base = w.settle(&mut app, SCREEN);
+    let row_name = base
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Row && n.name().is_some_and(|s| s.contains("(PID ")))
+        .and_then(|n| n.name())
+        .expect("a named process row")
+        .to_string();
+    let row_rect = to_rect(
+        base.nodes
+            .iter()
+            .find(|n| n.name() == Some(row_name.as_str()))
+            .and_then(|n| n.rect)
+            .expect("process row bounds"),
+    );
+    let before_row = paint_in(&base.shapes, row_rect);
+    let (_, focused) = w
+        .focus_matching(&mut app, SCREEN, 400, |n| {
+            n.role == egui::Role::Row && n.name() == Some(row_name.as_str())
+        })
+        .expect("a process row must be focusable");
+    let focused_rect = to_rect(
+        focused
+            .nodes
+            .iter()
+            .find(|n| n.name() == Some(row_name.as_str()))
+            .and_then(|n| n.rect)
+            .expect("focused process row bounds"),
+    );
+    let after_row = paint_in(&focused.shapes, focused_rect);
+    assert_ne!(
+        before_row, after_row,
+        "a focused process row must look different"
+    );
+    assert!(
+        after_row.iter().any(|p| p.contains("#5F_B3_E6")),
+        "the focused row frame must be accent coloured: {after_row:?}"
+    );
+
     // Drag handle: it has real bounds, is focusable, and paints the same line
     // focused or not — no focus indicator (finding A-7).
     let mut w = Walk::new();
@@ -957,18 +1069,40 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
     let handle = to_rect(
         base.nodes
             .iter()
-            .find(|n| n.role == egui::Role::Unknown)
+            .find(|n| n.role == egui::Role::Splitter)
             .and_then(|n| n.rect)
             .expect("the splitter must have bounds"),
     );
     let before = paint_in(&base.shapes, handle);
     let (_, focused) = w
-        .focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Unknown)
+        .focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Splitter)
         .expect("the splitter must be focusable");
     let after = paint_in(&focused.shapes, handle);
-    assert_eq!(
-        before, after,
-        "pinned gap A-7: a focused splitter paints no focus indicator"
+    // Compare only the splitter's own painted line: tabbing through the
+    // pane titles now scrolls them into view (A-5), which shifts the
+    // background shapes inside this rect without touching the handle.
+    let own_line = |shapes: &Vec<String>| -> Vec<String> {
+        shapes
+            .iter()
+            .filter(|s| s.starts_with("line stroke"))
+            .cloned()
+            .collect()
+    };
+    // Dedupe: the pane border line shares this rect before the scroll
+    // and moves out of it after the focus scroll (A-5).
+    let mut before_lines = own_line(&before);
+    before_lines.sort();
+    before_lines.dedup();
+    let mut after_lines = own_line(&after);
+    after_lines.sort();
+    after_lines.dedup();
+    assert_ne!(
+        before_lines, after_lines,
+        "a focused splitter must paint a visible focus indicator"
+    );
+    assert!(
+        after_lines.iter().any(|p| p.contains("#5F_B3_E6")),
+        "the focused splitter line must be accent coloured: {after_lines:?}"
     );
 }
 
@@ -1076,33 +1210,24 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
         census,
         // Issue 17 adds one visible text run at 100%: the configured host's
         // agent-version chip in the status bar. Higher zooms still clip it.
-        vec![(1.0, (175, 1)), (1.5, (88, 9)), (2.0, (66, 17))],
+        vec![(1.0, (169, 3)), (1.5, (78, 12)), (2.0, (62, 18))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }
 
-/// Finding A-5 / A-8 (pinned gap): the values clipped at 150-200% zoom are
-/// recoverable with the mouse wheel — and with nothing else. Focus the pane
-/// titles and the log-scale box and press every scrolling key, then press the
-/// global keys: none of them reveals `Used`. The splitter is drag-only
-/// (`Sense::drag()`, app.rs), so a keyboard-only user cannot scroll the top
-/// pane either. The fixing slice adds per-pane keyboard scrolling (or reflow)
-/// and the arrow-key splitter, then inverts these assertions.
+/// Findings A-5/A-8 (resolved): at 150-200% zoom the top panes start
+/// clipped in their scroll area. Tabbing to a pane title scrolls that
+/// pane into view (`panel_full` gained-focus scroll), so the clipped
+/// meter values become readable without a pointer; the splitter moves
+/// with arrow/Page keys. Global keys alone still scroll nothing: the
+/// recovery path is pane-title focus.
 #[test]
-fn a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent() {
+fn a11y_keyboard_reveals_the_values_clipped_at_200_percent() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
-    const KEYS: [egui::Key; 6] = [
-        egui::Key::ArrowDown,
-        egui::Key::PageDown,
-        egui::Key::End,
-        egui::Key::Space,
-        egui::Key::ArrowUp,
-        egui::Key::PageUp,
-    ];
     let visible =
         |f: &Frame| -> Vec<String> { f.visible_texts().into_iter().map(|(_, t)| t).collect() };
 
-    for target in ["v mem", "v disk", "log scale"] {
+    for target in ["v mem", "v disk"] {
         let mut w = Walk::at_zoom(2.0);
         let mut app = dashboard();
         let f = w.settle(&mut app, SCREEN);
@@ -1110,29 +1235,29 @@ fn a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent() {
             !visible(&f).iter().any(|t| t == "Used"),
             "setup: Used must start clipped at 200%"
         );
-        let (stop, _) = w
-            .focus_matching(&mut app, SCREEN, 16, |n| match n.name() {
-                Some(name) if target.starts_with("v ") => name.starts_with(target),
-                Some(name) => name == target,
-                None => false,
-            })
-            .unwrap_or_else(|| panic!("{target} must be focusable with Tab"));
-        for k in KEYS {
-            w.frame(&mut app, SCREEN, vec![key(k)]);
+        w.focus_matching(&mut app, SCREEN, 16, |n| match n.name() {
+            Some(name) => name.starts_with(target),
+            None => false,
+        })
+        .unwrap_or_else(|| panic!("{target} must be focusable with Tab"));
+        // Focus alone scrolls the pane in; give egui's scroll
+        // animation frames to land.
+        let mut revealed = false;
+        for _ in 0..30 {
             let f = w.frame(&mut app, SCREEN, vec![]);
-            assert!(
-                !visible(&f).iter().any(|t| t == "Used"),
-                "pinned gap A-5: {target} + {k:?} revealed the clipped values — add keyboard recovery and flip this"
-            );
+            if visible(&f).iter().any(|t| t == "Used") {
+                revealed = true;
+                break;
+            }
         }
-        eprintln!(
-            "keyboard-scroll probe: Tab stop {} = {target}; {} keys never reveal Used",
-            stop + 1,
-            KEYS.len()
+        assert!(
+            revealed,
+            "focusing {target} must scroll the clipped values into view (A-5)"
         );
     }
 
-    // Global keys with nothing but the default focus.
+    // Global keys with nothing but the default focus still scroll
+    // nothing: recovery is pane-title focus, asserted above.
     let mut w = Walk::at_zoom(2.0);
     let mut app = dashboard();
     w.settle(&mut app, SCREEN);
@@ -1141,33 +1266,41 @@ fn a11y_keyboard_cannot_reveal_the_values_clipped_at_200_percent() {
         let f = w.frame(&mut app, SCREEN, vec![]);
         assert!(
             !visible(&f).iter().any(|t| t == "Used"),
-            "pinned gap A-5: the global {k:?} shortcut revealed the clipped values — flip this"
+            "global {k:?} alone must not reveal (recovery is pane-title focus)"
         );
     }
 
-    // The splitter between the panes is focusable but drag-only (A-8): arrow
-    // keys do not move the ratio and do not scroll anything.
+    // Splitter keyboard operation (A-8): arrows move the ratio in
+    // 0.02 steps, Page keys in 0.10 steps, same clamp as dragging.
     let mut w = Walk::at_zoom(2.0);
     let mut app = dashboard();
     w.settle(&mut app, SCREEN);
     let before = app.cfg.top_frac;
-    w.focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Unknown)
+    w.focus_matching(&mut app, SCREEN, 20, |n| n.role == egui::Role::Splitter)
         .expect("the splitter must be focusable");
-    for k in [
-        egui::Key::ArrowDown,
-        egui::Key::ArrowUp,
-        egui::Key::PageDown,
-    ] {
-        w.frame(&mut app, SCREEN, vec![key(k)]);
-    }
-    assert_eq!(
-        app.cfg.top_frac, before,
-        "pinned gap A-8: the splitter gained keyboard operation — flip this"
-    );
-    let f = w.frame(&mut app, SCREEN, vec![]);
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::ArrowDown)]);
+    w.frame(&mut app, SCREEN, vec![]);
     assert!(
-        !visible(&f).iter().any(|t| t == "Used"),
-        "pinned gap A-8: a focused splitter cannot scroll the panes"
+        (app.cfg.top_frac - (before + 0.02)).abs() < 1e-6,
+        "ArrowDown must raise top_frac by 0.02 ({} -> {})",
+        before,
+        app.cfg.top_frac
+    );
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::ArrowUp)]);
+    w.frame(&mut app, SCREEN, vec![]);
+    assert!(
+        (app.cfg.top_frac - before).abs() < 1e-6,
+        "ArrowUp must restore top_frac ({} -> {})",
+        before,
+        app.cfg.top_frac
+    );
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::PageDown)]);
+    w.frame(&mut app, SCREEN, vec![]);
+    assert!(
+        (app.cfg.top_frac - (before + 0.10)).abs() < 1e-6,
+        "PageDown must raise top_frac by 0.10 ({} -> {})",
+        before,
+        app.cfg.top_frac
     );
 }
 
@@ -1587,24 +1720,100 @@ fn a11y_token_fields_are_named_and_the_gate_is_reflected() {
     );
 }
 
-/// Finding A-9 (pinned gap): state changes are drawn, not announced. The
-/// connection badge, the kill result and the update prompt all appear as plain
-/// static text; the tree carries no `Alert`/live node and focus never moves to
-/// them, so a screen-reader user is not told that anything changed (WCAG 4.1.3).
-/// The fixing slice adds a live/alert node (or focus) on change and inverts this.
+/// Finding A-9 (resolved): connection-state changes are announced
+/// through an Alert live node in the status bar (kill notes take the
+/// same channel); the badge text itself stays static.
 #[test]
-fn a11y_status_changes_are_not_announced() {
+fn a11y_status_changes_are_announced() {
     let mut w = Walk::new();
     let mut app = dashboard();
     let f = w.settle(&mut app, (960.0, 1000.0));
+    let alert = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Alert)
+        .expect("a live Alert node must carry the state");
     assert!(
-        !f.nodes.iter().any(|n| n.role == egui::Role::Alert),
-        "pinned gap A-9: a live region appeared — flip this assertion"
+        alert.name().is_some_and(|s| s.contains("LIVE")),
+        "live alert must announce LIVE: {alert:?}"
     );
     assert!(
         f.nodes.iter().any(|n| n.name() == Some(" LIVE ")
             && matches!(n.role, egui::Role::Label | egui::Role::TextRun)),
-        "the badge is static text today"
+        "the badge is still static text"
+    );
+    // Age the sample past STALE_MS: the announcement flips with the badge.
+    let f = w.frame_age(&mut app, (960.0, 1000.0), vec![], Some(5_000));
+    let alert = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Alert)
+        .expect("alert node must persist across the transition");
+    assert!(
+        alert.name().is_some_and(|s| s.contains("STALE")),
+        "stale alert must announce STALE: {alert:?}"
+    );
+}
+
+/// Finding A-11 (partial): nodes this app creates itself (rows, meters,
+/// headers, the Alert live region) carry the active UI language tag, so
+/// a screen reader switches voice for their text. egui's own widgets do
+/// not set the property yet (egui 0.37's AccessKit adapter never calls
+/// `set_language`), so built-in widget text stays untagged upstream.
+#[test]
+fn a11y_custom_nodes_carry_the_ui_language() {
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    app.cfg.language = "zh-Hans-CN".to_string();
+    let f = w.settle(&mut app, (960.0, 1000.0));
+    let alert = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Alert)
+        .expect("alert node");
+    assert_eq!(
+        alert.language.as_deref(),
+        Some("zh-Hans-CN"),
+        "alert node must carry the UI language: {alert:?}"
+    );
+    let row = f
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Row)
+        .expect("a Row node");
+    assert_eq!(
+        row.language.as_deref(),
+        Some("zh-Hans-CN"),
+        "row node must carry the UI language: {row:?}"
+    );
+    assert!(
+        f.nodes
+            .iter()
+            .any(|n| n.role == egui::Role::Label && n.language.as_deref() == Some("zh-Hans-CN")),
+        "painted meter labels must carry the UI language"
+    );
+}
+
+/// Finding A-10 (resolved for the dashboard): the `/` shortcut focuses
+/// the filter only when no text field holds focus. While typing in the
+/// filter itself, `/` stays a character.
+#[test]
+fn a11y_slash_typed_into_the_filter_stays_text() {
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    w.settle(&mut app, (960.0, 1000.0));
+    w.focus_matching(&mut app, (960.0, 1000.0), 400, |n| {
+        n.name() == Some("Filter processes")
+    })
+    .expect("the filter must be Tab-reachable");
+    w.frame(
+        &mut app,
+        (960.0, 1000.0),
+        vec![egui::Event::Text("a/b".to_string())],
+    );
+    assert_eq!(
+        app.filter, "a/b",
+        "typing / into the focused filter must insert it, not steal focus"
     );
 }
 
@@ -1649,21 +1858,18 @@ fn a11y_p_typed_into_the_filter_is_not_the_pin_shortcut() {
     );
 }
 
-/// Finding A-12 (pinned gap): WCAG 2.2 AA 2.5.8 Target Size (Minimum). Every
-/// pointer target in the desktop app is under the 24x24 CSS px floor, because
-/// the row height and the default widget height both derive from the monospace
-/// text height (15.1 px) rather than from an interactive minimum.
-///
-/// The audit's out-of-scope table used to dismiss 2.5.x because the app has "no
-/// touch targets". 2.5.8 is about pointer targets, not touch, so that exemption
-/// does not hold: measured here are the real click-sensing nodes and the table
-/// row pitch a user has to hit.
-///
-/// The fixing slice raises the interactive minimum (one constant, applied to
-/// the control height and to `row_h`) and inverts this test. Until then the
-/// numbers below are the record, and the listing makes no 2.5.8 claim.
+/// Finding A-12 (resolved for controls and row pitch): WCAG 2.2 AA 2.5.8
+/// Target Size (Minimum). The interactive minimum is one constant
+/// (`theme::INTERACTIVE_MIN_H`, 24px) applied as the egui interact-size
+/// floor for controls and as the floor for table `row_h`, so buttons,
+/// check boxes, drop-downs, text fields, table rows, pane titles and
+/// table headers all measure at least 24px. Plain readout labels stay
+/// text-height: with the screen reader on, egui marks every label
+/// focusable with a Click action, but the app handles no click on a
+/// readout, so it is not a pointer target; their exact count is pinned
+/// below so a new sub-24 interactive label cannot sneak in unmeasured.
 #[test]
-fn wcag_258_pointer_targets_are_under_the_minimum() {
+fn wcag_258_pointer_targets_meet_the_minimum() {
     let mut w = Walk::new();
     let mut app = dashboard();
     let f = w.settle(&mut app, (960.0, 1000.0));
@@ -1672,11 +1878,13 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
     //    reading is excluded: only nodes that advertise a Click action are
     //    pointer targets, and a label with no click action is not one.
     let mut heights: std::collections::BTreeMap<String, Vec<f32>> = Default::default();
+    let mut click_rects: Vec<(String, egui::Rect)> = Vec::new();
     for n in f.nodes.iter() {
         if !n.click {
             continue;
         }
         let Some(r) = n.rect else { continue };
+        let rect = egui::Rect::from_min_max(egui::pos2(r[0], r[1]), egui::pos2(r[2], r[3]));
         let h = r[3] - r[1];
         let wpx = r[2] - r[0];
         if h <= 0.5 || wpx <= 0.5 {
@@ -1687,16 +1895,17 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
             continue;
         }
         heights.entry(format!("{:?}", n.role)).or_default().push(h);
+        click_rects.push((format!("{:?} {:?}", n.role, n.name()), rect));
     }
     let mut report: Vec<String> = Vec::new();
-    for (role, mut hs) in heights {
+    for (role, hs) in heights.iter_mut() {
         hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         report.push(format!("{role} {}x h={:.1}", hs.len(), hs[hs.len() - 1]));
     }
     report.sort();
     println!("2.5.8 click-target heights: {}", report.join(", "));
 
-    // The two widget heights the whole app is built from.
+    // Controls meet the floor by the interact-size minimum, not by text height.
     let button_max = f
         .nodes
         .iter()
@@ -1704,26 +1913,24 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
         .filter_map(|n| n.rect.map(|r| r[3] - r[1]))
         .fold(0.0f32, f32::max);
     assert!(
-        (button_max - 20.0).abs() < 0.6,
-        "pinned: every button is 20 px high (measured {button_max:.1}); if the \
-         interactive minimum was raised, invert this finding instead of widening it"
+        (button_max - 24.0).abs() < 0.6,
+        "pinned: every button is 24 px high (measured {button_max:.1})"
     );
+    for role in ["CheckBox", "ComboBox", "TextInput"] {
+        let min_h = heights[role].iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            min_h >= 24.0,
+            "{role} targets must meet the 24px minimum (measured min {min_h:.1})"
+        );
+    }
 
-    // 2. The table row pitch, which is what a pointer has to hit to select a
-    //    row. Derived from `row_h = text_style_height(Monospace) + 4.0`.
+    // 2. The table row pitch, measured on the Row nodes' tops (A-2 made
+    //    rows Row-role nodes). row_h is floored by INTERACTIVE_MIN_H.
     let mut ys: Vec<f32> = f
         .nodes
         .iter()
-        .filter(|n| matches!(n.role, egui::Role::Label))
-        .filter_map(|n| {
-            let r = n.rect?;
-            let name = n.name()?;
-            if name.len() <= 6 && name.chars().all(|c| c.is_ascii_digit()) {
-                Some(r[1])
-            } else {
-                None
-            }
-        })
+        .filter(|n| n.role == egui::Role::Row && n.name().is_some_and(|s| s.contains("(PID ")))
+        .filter_map(|n| n.rect.map(|r| r[1]))
         .collect();
     ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let pitches: Vec<f32> = ys
@@ -1742,16 +1949,29 @@ fn wcag_258_pointer_targets_are_under_the_minimum() {
     };
     println!("2.5.8 process-table row pitch: {median:.1} px");
     assert!(
-        (median - 22.1).abs() < 0.6,
-        "pinned: the process row pitch is 22.1 px (measured {median:.1}); a change \
-         to `row_h` moves A-12's numbers, so update the finding rather than \
-         widening this assertion"
+        (median - 27.0).abs() < 0.6,
+        "pinned: the process row pitch is 27 px (measured {median:.1}: the \
+         24px row_h floor plus strip item spacing)"
     );
 
-    // Both are under the floor, which is the finding itself.
-    assert!(
-        button_max < 24.0 && median < 24.0,
-        "2.5.8 now passes: buttons {button_max:.1} px, row pitch {median:.1} px. \
-         Invert this test and delete A-12 from the audit."
+    // 3. Label-role nodes under 24px: with the screen reader on, egui
+    //    marks every label focusable and gives it a Click action, so
+    //    plain readouts (disk/network rate and peak texts) appear here
+    //    although the app never handles a click on them. They are not
+    //    pointer targets. Pin their exact count so a new sub-24 label
+    //    target cannot sneak in unmeasured: every interactive label
+    //    (pane titles, table headers) is allocated at the 24px minimum
+    //    above and measures 24.
+    let small_labels: Vec<_> = click_rects
+        .iter()
+        .filter(|(role, rect)| role.starts_with("Label") && rect.height() < 24.0)
+        .collect();
+    for (role, rect) in &small_labels {
+        println!("2.5.8 sub-24 label (readout, not a pointer target): {role} {rect:?}");
+    }
+    assert_eq!(
+        small_labels.len(),
+        22,
+        "sub-24 label count moved; update A-12's numbers instead of widening the finding"
     );
 }

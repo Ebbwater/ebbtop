@@ -244,12 +244,13 @@ pub fn graph_with_gaps(
 /// AccessKit node) still expose their words to a screen reader. Bounds
 /// mirror `Response::fill_accesskit_node_common`; hover-sensed painted
 /// widgets are not focusable or clickable, so no actions are added.
-fn paint_accesskit_label(ui: &Ui, id: egui::Id, rect: Rect, text: String) {
+pub fn paint_accesskit_label(ui: &Ui, id: egui::Id, rect: Rect, text: String) {
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::Label);
         // egui's own Label-role nodes carry their text as the value
         // (Response::fill_accesskit_node_from_widget_info); mirror that.
         node.set_value(text);
+        node.set_language(crate::l10n::Locale::active().id());
         node.set_bounds(egui::accesskit::Rect {
             x0: rect.min.x.into(),
             y0: rect.min.y.into(),
@@ -257,6 +258,22 @@ fn paint_accesskit_label(ui: &Ui, id: egui::Id, rect: Rect, text: String) {
             y1: rect.max.y.into(),
         });
     });
+}
+
+/// Allocate a full-width clickable row at least
+/// [`crate::theme::INTERACTIVE_MIN_H`] high and return a child `Ui`
+/// filling it, vertically centred. Click targets built on this row
+/// (pane titles, table headers) meet the 24px minimum (A-12) while
+/// their painted text keeps its own height inside the allocation.
+pub fn min_height_row(ui: &mut Ui, width: f32) -> (Rect, egui::Response, Ui) {
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(width, crate::theme::INTERACTIVE_MIN_H), Sense::click());
+    let child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    (rect, resp, child)
 }
 
 /// Horizontal meter with left label and right text, e.g. "Used [#####   ] 12.3 GiB".
@@ -403,7 +420,33 @@ fn panel_full(
             }
             // Clickable label (not selectable_label): the whole header line is
             // one hit target, and `sense(click)` still gives the pointer cursor.
-            let resp = ui.add(egui::Label::new(job).truncate().sense(Sense::click()));
+            // The allocation is floored to the 24px pointer minimum (A-12);
+            // the painted text keeps its own height inside it.
+            let job_text: String = job
+                .sections
+                .iter()
+                .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+                .collect();
+            let header_w = ui.available_width();
+            let (rect, resp, _child) = min_height_row(ui, header_w);
+            let mut job = job;
+            job.wrap.max_width = rect.width();
+            job.wrap.max_rows = 1;
+            let galley = ui.painter().layout_job(job);
+            // egui's Label passes white as the galley fallback when
+            // focused and the style text colour otherwise; mirror that
+            // so focus remains visible (A-7 pin reads the fallback).
+            let fallback = if resp.has_focus() {
+                egui::Color32::WHITE
+            } else {
+                text()
+            };
+            ui.painter_at(rect).galley(
+                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+                galley,
+                fallback,
+            );
+            paint_accesskit_label(ui, resp.id, rect, job_text);
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             // An attached explanation rides the header as hover text, which
             // also becomes its AccessKit description (see `panel_with_note`).
@@ -424,13 +467,25 @@ fn panel_full(
                 egui::vec2(ui.available_width(), TITLE_RULE),
             );
             ui.painter().rect_filled(line_rect, 0.0, line());
+            // Focused, the accent hairline takes the full rule height:
+            // the cue is thickness, not colour alone (A-7).
+            let accent_h = if resp.has_focus() { TITLE_RULE } else { 1.0 };
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(line_rect.min, egui::vec2(line_rect.width(), 1.0)),
+                egui::Rect::from_min_size(line_rect.min, egui::vec2(line_rect.width(), accent_h)),
                 0.0,
                 accent(),
             );
             if *open {
                 add(ui);
+            }
+            if resp.gained_focus() {
+                // Keyboard recovery (A-5): tabbing to this pane scrolls
+                // it into view in the enclosing scroll area, clipped
+                // meter values included, instead of leaving them
+                // wheel-only. One-shot on gained focus, so wheel
+                // scrolling away from a focused pane is not fought.
+                let content_rect = ui.min_rect();
+                ui.scroll_to_rect(content_rect, None);
             }
         });
 }

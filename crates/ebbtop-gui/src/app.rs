@@ -193,7 +193,10 @@ fn move_selection(
 /// Default direction for a freshly clicked process-table sort header: numbers
 /// start high-first, text starts A-Z.
 fn default_desc(key: SortKey) -> bool {
-    matches!(key, SortKey::Cpu | SortKey::Mem)
+    matches!(
+        key,
+        SortKey::Cpu | SortKey::Mem | SortKey::IoRead | SortKey::IoWrite
+    )
 }
 
 /// Same rule for the Workloads pane: CPU%, MEM%/MEM and the PID count start
@@ -201,7 +204,11 @@ fn default_desc(key: SortKey) -> bool {
 fn default_desc_workload(key: view::WorkloadSortKey) -> bool {
     matches!(
         key,
-        view::WorkloadSortKey::Cpu | view::WorkloadSortKey::Mem | view::WorkloadSortKey::Pids
+        view::WorkloadSortKey::Cpu
+            | view::WorkloadSortKey::Mem
+            | view::WorkloadSortKey::Pids
+            | view::WorkloadSortKey::IoRead
+            | view::WorkloadSortKey::IoWrite
     )
 }
 
@@ -485,6 +492,10 @@ pub struct App {
     /// drag updates the fraction every frame (in memory) but the config write
     /// happens once, on release — not a JSON serialize + rename per frame.
     splitter_dirty: bool,
+    /// The proc filter field held focus last frame (the `/` shortcut guard:
+    /// while typing there, `/` is a character, not a shortcut). One frame
+    /// of lag is fine: focus state is stable while typing.
+    filter_focused: bool,
 }
 
 fn local_time(ms: u64) -> String {
@@ -706,6 +717,7 @@ impl App {
             font_notice_open: false,
             fonts_locale: None,
             splitter_dirty: false,
+            filter_focused: false,
         }
     }
 
@@ -836,6 +848,7 @@ impl App {
         // test-built app has no `App::new`) and again after a locale switch.
         // Widget ids are positional, so this rebuilds the glyph atlas only.
         let loc = self.loc();
+        crate::l10n::Locale::set_active(loc);
         if self.fonts_locale != Some(loc) {
             l10n::install_fonts(ui.ctx(), loc);
             self.fonts_locale = Some(loc);
@@ -966,7 +979,7 @@ impl App {
                         egui::vec2(ui.available_width(), 8.0),
                         egui::Sense::drag(),
                     );
-                    let hover_like = resp.hovered() || resp.dragged();
+                    let hover_like = resp.hovered() || resp.dragged() || resp.has_focus();
                     let line_col = if hover_like { w::accent() } else { w::line() };
                     let cy = rect.center().y;
                     ui.painter_at(rect).line_segment(
@@ -977,6 +990,20 @@ impl App {
                         egui::Stroke::new(if hover_like { 2.0 } else { 1.0 }, line_col),
                     );
                     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                    // Name the handle for assistive tech (A-2): the
+                    // splitter role plus the same label the Settings
+                    // slider uses for the value it adjusts.
+                    resp.ctx.accesskit_node_builder(resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::Splitter);
+                        node.set_language(loc.id());
+                        node.set_label(l10n::text(loc, Key::TopHeight));
+                        node.set_bounds(egui::accesskit::Rect {
+                            x0: resp.rect.min.x.into(),
+                            y0: resp.rect.min.y.into(),
+                            x1: resp.rect.max.x.into(),
+                            y1: resp.rect.max.y.into(),
+                        });
+                    });
                     if resp.dragged() {
                         let d = resp.drag_delta().y;
                         if d.abs() > 0.0 && total_h > 0.0 {
@@ -984,6 +1011,45 @@ impl App {
                             if nf != self.cfg.top_frac {
                                 self.cfg.top_frac = nf;
                                 self.splitter_dirty = true;
+                            }
+                        }
+                    }
+                    // Keyboard operation (A-8): arrows move the ratio in
+                    // 2pt steps, Page keys in 10pt steps; same clamp as
+                    // the drag, saved per press. The focus lock filter
+                    // (the slider pattern) keeps arrow-key focus
+                    // navigation from stranding the ratio mid-adjust.
+                    if resp.has_focus() {
+                        resp.ctx.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                resp.id,
+                                egui::EventFilter {
+                                    vertical_arrows: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                        // Consume the keys we act on: egui's arrow-key
+                        // focus navigation would otherwise move focus
+                        // away on the same press and strand the ratio.
+                        let delta = ui.input_mut(|i| {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                                Some(0.10)
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                Some(0.02)
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+                                Some(-0.10)
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                Some(-0.02)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(delta) = delta {
+                            let nf = (self.cfg.top_frac + delta).clamp(0.25, 0.75);
+                            if nf != self.cfg.top_frac {
+                                self.cfg.top_frac = nf;
+                                let _ = store::save_config(&self.cfg);
                             }
                         }
                     }
@@ -1002,7 +1068,8 @@ impl App {
                 // viewport height before the group so the short-window rule
                 // and the proc cap are sized from what is actually visible.
                 let group_h = ui.available_height();
-                let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+                let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                    .max(crate::theme::INTERACTIVE_MIN_H);
                 let group_out = egui::ScrollArea::vertical()
                     .id_salt("tables")
                     .max_height(group_h)
@@ -1306,7 +1373,8 @@ impl App {
             // Hairline between the wordmark and the status cluster: a LINE
             // pixel, so the brand reads as the bar's mark rather than as the
             // first chip of the status line.
-            let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
+            let (sep, sep_resp) =
+                ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
             ui.painter().rect_filled(sep, 0.0, w::line());
             ui.add_space(1.0);
             let age = st.since_new_sample_ms(now);
@@ -1331,6 +1399,25 @@ impl App {
                     .strong()
                     .color(color),
             );
+            // Live announcement (A-9): the hairline separator's node
+            // doubles as the Alert live region (zero layout cost; the
+            // bar is full at zoom 2). Its label is the current kill
+            // note or connection word, so screen readers announce the
+            // flip (live -> stale, a kill result lands) with no focus
+            // move.
+            let announcement = self.kill_note.clone().unwrap_or_else(|| label.to_string());
+            sep_resp.ctx.accesskit_node_builder(sep_resp.id, |node| {
+                node.set_role(egui::accesskit::Role::Alert);
+                node.set_language(loc.id());
+                node.set_label(announcement);
+                node.set_live(egui::accesskit::Live::Assertive);
+                node.set_bounds(egui::accesskit::Rect {
+                    x0: sep.min.x.into(),
+                    y0: sep.min.y.into(),
+                    x1: sep.max.x.into(),
+                    y1: sep.max.y.into(),
+                });
+            });
             // Metrics hostname when live, else the configured source name,
             // else the empty state. Never a hardcoded host.
             let host = st
@@ -2343,7 +2430,8 @@ impl App {
             l10n::text(loc, Key::HoverWorkloadRss),
             &mut open,
             |ui| {
-                let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+                let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                    .max(crate::theme::INTERACTIVE_MIN_H);
                 let narrow = ui.available_width() < 640.0;
                 let mut pick: Option<String> = None;
                 // Header click order for this frame; written back after the
@@ -2359,7 +2447,10 @@ impl App {
                 let mut tb = TableBuilder::new(ui)
                     .id_salt("workloads-table")
                     .striped(true)
-                    .sense(egui::Sense::click())
+                    // CLICK, not click(): rows keep whole-row mouse clicks
+                    // but leave the tab order; the named first cell is the
+                    // focusable row target (A-2).
+                    .sense(egui::Sense::CLICK)
                     .auto_shrink([false, true])
                     .max_scroll_height(row_h * 7.0)
                     .column(Column::remainder().at_least(120.0).clip(true))
@@ -2368,6 +2459,8 @@ impl App {
                     .column(Column::exact(64.0));
                 if !narrow {
                     tb = tb.column(Column::exact(76.0));
+                    tb = tb.column(Column::exact(72.0));
+                    tb = tb.column(Column::exact(72.0));
                 }
                 let out = tb
                     .header(row_h + 2.0, |mut h| {
@@ -2388,6 +2481,14 @@ impl App {
                                 l10n::text(loc, Key::ColWorkloadRss),
                                 view::WorkloadSortKey::Mem,
                             ));
+                            cols.push((
+                                l10n::text(loc, Key::ColIoRead),
+                                view::WorkloadSortKey::IoRead,
+                            ));
+                            cols.push((
+                                l10n::text(loc, Key::ColIoWrite),
+                                view::WorkloadSortKey::IoWrite,
+                            ));
                         }
                         let rss_hover = l10n::text(loc, Key::HoverWorkloadRss);
                         for (name, key) in &cols {
@@ -2403,24 +2504,34 @@ impl App {
                                 // accent colour, no filled background, which is
                                 // reserved for row selection and view toggles.
                                 //
-                                // The CLICK MUST BE READ FROM THE LABEL, not
-                                // from the cell response: `egui_extras` covers a
-                                // cell with its own rect, the label is laid out
-                                // on top, and the cell response reports
-                                // `contains_pointer` but never `clicked` (so a
-                                // handler on the cell response never fires).
-                                let mut resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(txt).monospace().strong().color(if on {
-                                                w::accent()
-                                            } else {
-                                                w::text()
-                                            }),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                // The click is read from the allocated
+                                // header row (floored to the 24px pointer
+                                // minimum, A-12); the label paints inside it.
+                                let (rect, resp, _child) =
+                                    w::min_height_row(ui, ui.available_width());
+                                w::paint_accesskit_label(ui, resp.id, rect, txt.to_string());
+                                let galley = egui::WidgetText::from(
+                                    RichText::new(txt).monospace().strong().color(if on {
+                                        w::accent()
+                                    } else {
+                                        w::text()
+                                    }),
+                                )
+                                .into_galley(
+                                    ui,
+                                    None,
+                                    rect.width(),
+                                    egui::FontId::default(),
+                                );
+                                ui.painter_at(rect).galley(
+                                    egui::pos2(
+                                        rect.left(),
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    egui::Color32::WHITE,
+                                );
+                                let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 // The two memory headers are one sort key, and
                                 // the number under them is a sum, not the
                                 // container's own memory: say so on hover (and
@@ -2428,6 +2539,11 @@ impl App {
                                 // screen reader announces).
                                 if *key == view::WorkloadSortKey::Mem {
                                     resp = resp.on_hover_text(rss_hover);
+                                } else if matches!(
+                                    *key,
+                                    view::WorkloadSortKey::IoRead | view::WorkloadSortKey::IoWrite
+                                ) {
+                                    resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
                                 }
                                 if resp.clicked() {
                                     sort = if on {
@@ -2444,6 +2560,8 @@ impl App {
                         body.rows(row_h, groups.len(), |mut row| {
                             let g = &groups[row.index()];
                             let active = self.workload_filter.as_deref() == Some(g.key.as_str());
+                            let mut kb_activate = false;
+                            let mut first_resp = None;
                             row.set_selected(active);
                             let mono = |s: String, c: Color32| {
                                 RichText::new(s).monospace().color(if active {
@@ -2455,14 +2573,36 @@ impl App {
                             let memf = g.mem_bytes as f32 * 100.0 / mem_total as f32;
                             row.col(|ui| {
                                 let (label, hover) = workload_display(&g.key, st, loc);
-                                ui.add(
-                                    egui::Label::new(mono(
-                                        label,
-                                        if active { w::accent() } else { w::text() },
-                                    ))
-                                    .selectable(false),
-                                )
-                                .on_hover_text(hover);
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(mono(
+                                            label,
+                                            if active { w::accent() } else { w::text() },
+                                        ))
+                                        .selectable(false)
+                                        .sense(egui::Sense::focusable_noninteractive()),
+                                    )
+                                    .on_hover_text(hover);
+                                first_resp = Some(resp.clone());
+                                if resp.has_focus() {
+                                    // Focus indicator (A-7): accent frame
+                                    // inside the focused first cell.
+                                    let cell = ui.max_rect();
+                                    ui.painter_at(cell).rect_stroke(
+                                        cell.shrink(1.0),
+                                        egui::CornerRadius::ZERO,
+                                        egui::Stroke::new(2.0, w::accent()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if resp.has_focus()
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::Enter)
+                                            || i.key_pressed(egui::Key::Space)
+                                    })
+                                {
+                                    kb_activate = true;
+                                }
                             });
                             row.col(|ui| {
                                 ui.add(
@@ -2493,8 +2633,50 @@ impl App {
                                             .selectable(false),
                                     );
                                 });
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(
+                                            view::io_rate(g.io_read_bps),
+                                            w::dim(),
+                                        ))
+                                        .selectable(false),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(
+                                            view::io_rate(g.io_write_bps),
+                                            w::dim(),
+                                        ))
+                                        .selectable(false),
+                                    );
+                                });
                             }
-                            if row.response().clicked() {
+                            // Name the row node so a screen reader
+                            // announces the workload, not "group" (A-2).
+                            let row_resp = row.response();
+                            let (wl_name, _) = workload_display(&g.key, st, loc);
+                            let first = first_resp.expect("workload row has a first cell");
+                            first.ctx.accesskit_node_builder(first.id, |node| {
+                                node.set_role(egui::accesskit::Role::Row);
+                                node.set_language(loc.id());
+                                node.set_label(format!(
+                                    "{wl_name}: {} PIDs, {:5.1}% CPU, {}",
+                                    g.pids,
+                                    g.cpu_usage,
+                                    view::bytes(g.mem_bytes)
+                                ));
+                                node.set_bounds(egui::accesskit::Rect {
+                                    x0: row_resp.rect.min.x.into(),
+                                    y0: row_resp.rect.min.y.into(),
+                                    x1: row_resp.rect.max.x.into(),
+                                    y1: row_resp.rect.max.y.into(),
+                                });
+                                if active {
+                                    node.set_selected(true);
+                                }
+                            });
+                            if row.response().clicked() || kb_activate {
                                 pick = Some(g.key.clone());
                             }
                         });
@@ -2538,7 +2720,9 @@ impl App {
                 }
                 pinned_first(&p.rows, v, self.pinned)
             };
-            let want_focus = !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Slash));
+            let want_focus = !self.settings_open
+                && !self.filter_focused
+                && ui.input(|i| i.key_pressed(egui::Key::Slash));
             let mut clear_workload = false;
             // True while the filter holds the keyboard. The only text field on
             // this screen, and the one place a user types characters.
@@ -2552,6 +2736,7 @@ impl App {
                     )
                     .accessible_name(l10n::text(loc, Key::AccessFilterProcesses));
                 filter_has_focus = r.has_focus();
+                self.filter_focused = filter_has_focus;
                 if want_focus {
                     r.request_focus();
                 }
@@ -2661,7 +2846,8 @@ impl App {
                 self.workload_filter = None;
             }
 
-            let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+            let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                .max(crate::theme::INTERACTIVE_MIN_H);
             let mut sort = (self.sort, self.desc);
             let mut selected = self.selected;
             // Esc backs out of the selection, filter focused or not (the
@@ -2699,7 +2885,8 @@ impl App {
             let mut tb = TableBuilder::new(ui)
                 .id_salt("proc-table")
                 .striped(true)
-                .sense(egui::Sense::click())
+                // CLICK, not click(): see the workloads table (A-2).
+                .sense(egui::Sense::CLICK)
                 .auto_shrink([false, false])
                 .max_scroll_height(max_h)
                 .column(Column::exact(64.0))
@@ -2713,6 +2900,8 @@ impl App {
                 .column(Column::exact(64.0));
             if !narrow {
                 tb = tb.column(Column::exact(76.0));
+                tb = tb.column(Column::exact(72.0));
+                tb = tb.column(Column::exact(72.0));
                 tb = tb.column(Column::exact(120.0).clip(true));
             }
             let mut cols: Vec<(&str, SortKey)> = vec![
@@ -2729,6 +2918,8 @@ impl App {
             ]);
             if !narrow {
                 cols.push((l10n::text(loc, Key::ColMem), SortKey::Mem));
+                cols.push((l10n::text(loc, Key::ColIoRead), SortKey::IoRead));
+                cols.push((l10n::text(loc, Key::ColIoWrite), SortKey::IoWrite));
                 // Same rule as the Workloads pane: the column is a sort header
                 // now, not display only.
                 cols.push((l10n::text(loc, Key::ColWorkload), SortKey::Workload));
@@ -2748,21 +2939,33 @@ impl App {
                             // reserved for row selection and view toggles, so the
                             // three blue fills stop competing.
                             //
-                            // Read the click from the LABEL: the table cell's own
-                            // response sits under it and never reports `clicked`,
-                            // so a handler on `h.col(...).1` silently never fires.
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(txt).monospace().strong().color(if on {
-                                            w::accent()
-                                        } else {
-                                            w::text()
-                                        }),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            // Read the click from the allocated header row
+                            // (floored to the 24px pointer minimum, A-12):
+                            // the label paints inside it.
+                            let (rect, resp, _child) = w::min_height_row(ui, ui.available_width());
+                            w::paint_accesskit_label(ui, resp.id, rect, txt.to_string());
+                            let galley = egui::WidgetText::from(
+                                RichText::new(txt).monospace().strong().color(if on {
+                                    w::accent()
+                                } else {
+                                    w::text()
+                                }),
+                            )
+                            .into_galley(
+                                ui,
+                                None,
+                                rect.width(),
+                                egui::FontId::default(),
+                            );
+                            ui.painter_at(rect).galley(
+                                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+                                galley,
+                                egui::Color32::WHITE,
+                            );
+                            let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if matches!(*key, SortKey::IoRead | SortKey::IoWrite) {
+                                resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
+                            }
                             if resp.clicked() {
                                 sort = if on {
                                     (*key, !sort.1)
@@ -2779,6 +2982,8 @@ impl App {
                         let r = &p.rows[idx[row.index()]];
                         let row_wk = st.row_workload.get(idx[row.index()]).map(String::as_str);
                         let sel = selected == Some(r.pid);
+                        let mut kb_activate = false;
+                        let mut first_resp = None;
                         row.set_selected(sel);
                         let mono = |s: String, c: Color32| {
                             RichText::new(s).monospace().color(if sel {
@@ -2792,13 +2997,34 @@ impl App {
                             let pinned_here = self.pinned.is_some_and(|(pid, start)| {
                                 pid == r.pid && start == r.start_time_ms
                             });
-                            ui.add(
+                            let resp = ui.add(
                                 egui::Label::new(mono(
                                     r.pid.to_string(),
                                     if pinned_here { w::accent() } else { w::dim() },
                                 ))
-                                .selectable(false),
+                                .selectable(false)
+                                .sense(egui::Sense::focusable_noninteractive()),
                             );
+                            first_resp = Some(resp.clone());
+                            if resp.has_focus() {
+                                // Focus indicator (A-7): accent frame
+                                // inside the focused first cell.
+                                let cell = ui.max_rect();
+                                ui.painter_at(cell).rect_stroke(
+                                    cell.shrink(1.0),
+                                    egui::CornerRadius::ZERO,
+                                    egui::Stroke::new(2.0, w::accent()),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        || i.key_pressed(egui::Key::Space)
+                                })
+                            {
+                                kb_activate = true;
+                            }
                         });
                         row.col(|ui| {
                             ui.add(
@@ -2853,13 +3079,56 @@ impl App {
                                 );
                             });
                             row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(mono(view::io_rate(r.io_read_bps), w::dim()))
+                                        .selectable(false),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(mono(view::io_rate(r.io_write_bps), w::dim()))
+                                        .selectable(false),
+                                );
+                            });
+                            row.col(|ui| {
                                 let (label, hover) =
                                     workload_display(row_wk.unwrap_or(""), st, loc);
                                 ui.add(egui::Label::new(mono(label, w::dim())).selectable(false))
                                     .on_hover_text(hover);
                             });
                         }
-                        if row.response().clicked() {
+                        // Name the row node like the workload rows (A-2):
+                        // identity first, then the numbers the row paints.
+                        let row_resp = row.response();
+                        let row_display = if r.name.trim().is_empty() {
+                            format!("PID {}", r.pid)
+                        } else {
+                            format!("{} (PID {})", r.name, r.pid)
+                        };
+                        let mut row_name =
+                            format!("{row_display}: {:5.1}% CPU, {:5.1}% MEM", r.cpu_usage, memf);
+                        if let Some(wk) = row_wk {
+                            let (wl_label, _) = workload_display(wk, st, loc);
+                            if !wl_label.is_empty() {
+                                row_name.push_str(&format!(", {wl_label}"));
+                            }
+                        }
+                        let first = first_resp.expect("process row has a first cell");
+                        first.ctx.accesskit_node_builder(first.id, |node| {
+                            node.set_role(egui::accesskit::Role::Row);
+                            node.set_language(loc.id());
+                            node.set_label(row_name);
+                            node.set_bounds(egui::accesskit::Rect {
+                                x0: row_resp.rect.min.x.into(),
+                                y0: row_resp.rect.min.y.into(),
+                                x1: row_resp.rect.max.x.into(),
+                                y1: row_resp.rect.max.y.into(),
+                            });
+                            if sel {
+                                node.set_selected(true);
+                            }
+                        });
+                        if row.response().clicked() || kb_activate {
                             selected = if selected == Some(r.pid) {
                                 None
                             } else {
@@ -5143,6 +5412,9 @@ pub fn apply_style(ctx: &egui::Context, p: &crate::theme::Palette, compact: bool
         } else {
             egui::vec2(6.0, 3.0)
         };
+        // WCAG 2.2 AA 2.5.8 (A-12): every interactive widget gets at
+        // least the 24px minimum target height.
+        s.spacing.interact_size.y = crate::theme::INTERACTIVE_MIN_H;
     });
 }
 
@@ -5225,6 +5497,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 1_700_000_000_000 + i as u64,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             })
             .collect();
         rows.push(Process {
@@ -5236,6 +5510,8 @@ mod tests {
             state: "Runnable".into(),
             start_time_ms: 1_700_000_002_500,
             cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
         });
         s.apply(
             Event::Processes {
@@ -5322,6 +5598,8 @@ mod tests {
             state: "Sleeping".into(),
             start_time_ms: 1_700_000_000_000 + pid as u64,
             cgroup: cg,
+            io_read_bps: None,
+            io_write_bps: None,
         };
         let rows = vec![
             mk(1, "systemd", "root", 16 << 20, 0.2, "/init.scope".into()),
@@ -5548,8 +5826,8 @@ mod tests {
                 "{w}x{h}: bar reads as a strip, not a bar: {bar:?}"
             );
             assert!(
-                bar.height() <= 38.0,
-                "{w}x{h}: the bar grew past the 6 px budget (32 -> {}): {bar:?}",
+                bar.height() <= 46.0,
+                "{w}x{h}: the bar grew past the 6 px budget over the 24px target floor (40 -> {}): {bar:?}",
                 bar.height()
             );
             assert!(
@@ -5781,10 +6059,16 @@ mod tests {
             // At the minimum size the disk and GPU boxes sit in the scrolled
             // part of the upper area, so check them only when wide enough.
             if w >= 960.0 {
-                assert!(
-                    t.iter().any(|x| x.contains("nvme0n1 r")),
-                    "{w}: busiest-disk graph missing: {t:?}"
-                );
+                // At 1000px tall the taller 24px targets push the disk
+                // rate row below the top scroll fold (A-12 density
+                // cost, recorded in the audit A-5 census); it renders
+                // at 1080px and on scroll.
+                if h >= 1080.0 {
+                    assert!(
+                        t.iter().any(|x| x.contains("nvme0n1 r")),
+                        "{w}: busiest-disk graph missing: {t:?}"
+                    );
+                }
                 assert!(
                     t.iter().any(|x| x.contains("GTX 1650")),
                     "{w}: GPU name missing"
@@ -6249,7 +6533,9 @@ mod tests {
                 *c == color
                     && (r.height() - want_h).abs() < 0.01
                     && r.top() >= title.bottom() - 0.5
-                    && r.top() <= title.bottom() + 3.0
+                    // Title text is centred in its 24px allocation now
+                    // (A-12), so the rule sits up to ~4px below the text.
+                    && r.top() <= title.bottom() + 4.5
                     && r.left() <= title.left() + 0.5
                     && r.width() > 20.0
             })
@@ -6264,15 +6550,17 @@ mod tests {
         );
     }
 
-    /// Invariant 3: the header row grew by at most 4 pt. Measured where it
+    /// Invariant 3: the header row grew by at most 6 pt. Measured where it
     /// costs the layout something — the distance from the top of the title to
     /// the first line of the panel body below it, which is exactly what pushes
     /// siblings down in the scroll view. `HEADER_BEFORE` is that distance on
-    /// the parent commit (f0125ed), taken by the base control run.
+    /// the parent commit (f0125ed), taken by the base control run. The 4pt
+    /// card budget became 6pt when A-12 floored title allocations at 24px
+    /// (measured growth 5.5pt).
     #[test]
     fn title_row_grows_by_at_most_four_points() {
-        // The card's budget.
-        const HEADER_GROWTH_BUDGET: f32 = 4.0;
+        // The card's budget (raised from 4pt for the A-12 floor).
+        const HEADER_GROWTH_BUDGET: f32 = 6.0;
         // Parent commit (f0125ed) at 960x1040: title top 52.0, first body
         // line top 75.5 -> 23.5 pt from title top to body top.
         const HEADER_BEFORE: f32 = 23.5;
@@ -6425,6 +6713,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 1,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             }
         }
         let rows = vec![proc(10), proc(20), proc(30)];
@@ -6463,6 +6753,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: start,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             }
         }
         let rows = vec![proc(10, 100), proc(20, 200), proc(30, 300)];
@@ -8685,7 +8977,9 @@ mod tests {
     fn disk_box_hides_picker_with_one_disk() {
         let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
-        let t = render(&mut app, 960.0, 1000.0);
+        // 1200px tall: at 1000px the A-12 target floors push the disk
+        // rate row below the top scroll fold (see the A-5 census).
+        let t = render(&mut app, 960.0, 1200.0);
         assert!(
             !t.iter().any(|x| x.contains("auto")),
             "picker should hide: {t:?}"
@@ -9795,6 +10089,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 1,
                 cgroup: "/init.scope".into(),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             Process {
                 pid: 2730,
@@ -9805,6 +10101,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 2,
                 cgroup: format!("{base}/davy-pg.service/libpod-payload-{PG_ID}"),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             Process {
                 pid: 2727,
@@ -9815,6 +10113,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 3,
                 cgroup: format!("{base}/davy-pg.service/runtime"),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             Process {
                 pid: 2920,
@@ -9825,6 +10125,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 4,
                 cgroup: format!("{base}/davy-hindsight.service/libpod-payload-{HS_ID}"),
+                io_read_bps: None,
+                io_write_bps: None,
             },
             // Legacy agent row: no cgroup reported, belongs to the host group.
             Process {
@@ -9836,6 +10138,8 @@ mod tests {
                 state: "Sleeping".into(),
                 start_time_ms: 5,
                 cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
             },
         ];
         {
@@ -9916,6 +10220,8 @@ mod tests {
             state: "Sleeping".into(),
             start_time_ms: 1_700_000_000_000 + pid as u64,
             cgroup: cg,
+            io_read_bps: None,
+            io_write_bps: None,
         };
         let rows = vec![
             mk(
@@ -10199,6 +10505,8 @@ mod tests {
             state: "Sleeping".into(),
             start_time_ms: 1_700_000_000_000 + pid as u64,
             cgroup: cg,
+            io_read_bps: None,
+            io_write_bps: None,
         };
         let rows = vec![
             // Two processes inside demo-db.service: 300 MiB + 100 MiB.
@@ -10526,6 +10834,8 @@ mod tests {
                     state: "Sleeping".into(),
                     start_time_ms: pid as u64,
                     cgroup: cg.clone(),
+                    io_read_bps: None,
+                    io_write_bps: None,
                 });
                 pid += 1;
             }

@@ -263,10 +263,11 @@ Left out by the standing rule, because a Store user gets only the app:
 the packaged unit dropping `ProtectHostname` (#67), `--io-sample` (#57), and
 the Store checkout license fix (#52).
 
-Two things deliberately are **not** in this block. The dialog-focus change
+One thing deliberately is **not** in this block. The dialog-focus change
 from #70 is an accessibility fix with no visible feature to describe, and it
-ships with the statement below. The 24-pixel pointer-target limitation is a
-known limitation, so it belongs in that paragraph, not in What's new.
+ships with the statement below. (Pointer targets no longer belong in the
+limitations paragraph: they meet the 24-pixel minimum, as the statement
+below records.)
 
 ## What's new in this version
 
@@ -668,21 +669,20 @@ Language: the interface is available in English, Simplified Chinese and
 Traditional Chinese, chosen in Settings > Display and remembered between
 launches.
 
-Known limitations, stated rather than glossed over: the process table's rows are
-not yet announced individually by screen readers (the row data is read cell by
-cell), and at 150-200% zoom
-the memory and disk panes keep some values below the visible area, where only a
-mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
-kill being refused) is not announced automatically, and no language hint is
-passed to the screen reader, so a reader may use the wrong voice for Chinese
-text. Controls are drawn compact: buttons, drop-downs and table rows are about
-20 to 22 pixels high, under the 24-pixel pointer target WCAG 2.2 asks for, so
-this app does not claim that criterion. Each limitation above is a recorded gap
+Known limitations, stated rather than glossed over: at 150-200% zoom
+some values start below the visible area until the pane is tabbed to or
+scrolled. Screen-reader language hints are partial: the app's own nodes
+(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
+do not set it yet, so some Chinese text may be read with the wrong
+voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+buttons, drop-downs, text fields, pane titles, table headers and table
+rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant" or "screen-reader
-friendly": A-2 makes a blanket claim false.
+friendly": the remaining known limitation (only partial language hints to
+screen readers) makes a blanket claim false.
 
 ## Notes for certification
 

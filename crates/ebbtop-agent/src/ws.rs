@@ -232,6 +232,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                         state: p.state,
                         start_time_ms: p.start_time_ms,
                         cgroup: p.cgroup,
+                        io_read_bps: p.io_read_bps,
+                        io_write_bps: p.io_write_bps,
                     }));
 
                 // Move the populated Vec into the proto, encode, then move it
@@ -394,6 +396,8 @@ mod tests {
                 state: p.state,
                 start_time_ms: p.start_time_ms,
                 cgroup: p.cgroup,
+                io_read_bps: p.io_read_bps,
+                io_write_bps: p.io_write_bps,
             }));
 
         // Create the protobuf message

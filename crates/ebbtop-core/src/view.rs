@@ -10,6 +10,8 @@ pub enum SortKey {
     State,
     Cpu,
     Mem,
+    IoRead,
+    IoWrite,
     /// The row's workload boundary, by its compact label (`workload_label`).
     Workload,
 }
@@ -25,6 +27,8 @@ pub enum WorkloadSortKey {
     Pids,
     Cpu,
     Mem,
+    IoRead,
+    IoWrite,
 }
 
 /// Whether a process row is root-owned. Phase 2 kill is disabled for these
@@ -105,6 +109,13 @@ pub fn select_rows_by(
             SortKey::State => x.state.cmp(&y.state),
             SortKey::Cpu => x.cpu_usage.total_cmp(&y.cpu_usage),
             SortKey::Mem => x.mem_bytes.cmp(&y.mem_bytes),
+            // Unavailable rates sort as zero: the cell shows an em dash,
+            // the order stays deterministic.
+            SortKey::IoRead => x.io_read_bps.unwrap_or(0).cmp(&y.io_read_bps.unwrap_or(0)),
+            SortKey::IoWrite => x
+                .io_write_bps
+                .unwrap_or(0)
+                .cmp(&y.io_write_bps.unwrap_or(0)),
             SortKey::Workload => labels[a].cmp(&labels[b]),
         };
         let o = if desc { o.reverse() } else { o };
@@ -128,6 +139,15 @@ pub fn bytes(n: u64) -> String {
         format!("{v:.0} {}", U[i])
     } else {
         format!("{v:.1} {}", U[i])
+    }
+}
+
+/// A block-layer I/O rate for a table cell: `Some` formats via `bytes`
+/// plus "/s"; `None` (unavailable) is an em dash, never a false zero.
+pub fn io_rate(bps: Option<u64>) -> String {
+    match bps {
+        Some(v) => format!("{}/s", bytes(v)),
+        None => "\u{2014}".to_string(),
     }
 }
 
@@ -283,6 +303,10 @@ pub struct WorkloadGroup {
     pub pids: usize,
     pub cpu_usage: f32,
     pub mem_bytes: u64,
+    /// Summed block-layer rates over rows that reported them; `None`
+    /// when no row in the group has a rate (never shown as zero).
+    pub io_read_bps: Option<u64>,
+    pub io_write_bps: Option<u64>,
 }
 
 /// Aggregate the process list by `workload_key`, biggest memory first, then
@@ -305,6 +329,12 @@ pub fn group_by_workload(rows: &[Process]) -> Vec<WorkloadGroup> {
                 // Wire values are untrusted: near-u64::MAX counters must not
                 // panic a debug build or wrap a release one.
                 g.mem_bytes = g.mem_bytes.saturating_add(r.mem_bytes);
+                if let Some(v) = r.io_read_bps {
+                    g.io_read_bps = Some(g.io_read_bps.unwrap_or(0).saturating_add(v));
+                }
+                if let Some(v) = r.io_write_bps {
+                    g.io_write_bps = Some(g.io_write_bps.unwrap_or(0).saturating_add(v));
+                }
             }
             None => {
                 index.insert(key.clone(), out.len());
@@ -313,6 +343,8 @@ pub fn group_by_workload(rows: &[Process]) -> Vec<WorkloadGroup> {
                     pids: 1,
                     cpu_usage: r.cpu_usage,
                     mem_bytes: r.mem_bytes,
+                    io_read_bps: r.io_read_bps,
+                    io_write_bps: r.io_write_bps,
                 });
             }
         }
@@ -363,6 +395,11 @@ pub fn sort_workloads_by(
             WorkloadSortKey::Pids => a.pids.cmp(&b.pids),
             WorkloadSortKey::Cpu => a.cpu_usage.total_cmp(&b.cpu_usage),
             WorkloadSortKey::Mem => a.mem_bytes.cmp(&b.mem_bytes),
+            WorkloadSortKey::IoRead => a.io_read_bps.unwrap_or(0).cmp(&b.io_read_bps.unwrap_or(0)),
+            WorkloadSortKey::IoWrite => a
+                .io_write_bps
+                .unwrap_or(0)
+                .cmp(&b.io_write_bps.unwrap_or(0)),
         };
         let o = if desc { o.reverse() } else { o };
         o.then_with(|| a.key.cmp(&b.key))
@@ -386,6 +423,8 @@ mod tests {
             state: "Sleeping".into(),
             start_time_ms: 0,
             cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
         }
     }
 
@@ -594,24 +633,32 @@ mod tests {
                 pids: 3,
                 cpu_usage: 4.5,
                 mem_bytes: 900 << 20,
+                io_read_bps: Some(10 << 20),
+                io_write_bps: Some(5 << 20),
             },
             WorkloadGroup {
                 key: "hindsight.service".into(),
                 pids: 2,
                 cpu_usage: 6.0,
                 mem_bytes: 700 << 20,
+                io_read_bps: Some(30 << 20),
+                io_write_bps: Some(50 << 20),
             },
             WorkloadGroup {
                 key: "wan-ci.service".into(),
                 pids: 5,
                 cpu_usage: 1.0,
                 mem_bytes: 900 << 20,
+                io_read_bps: Some(20 << 20),
+                io_write_bps: Some(15 << 20),
             },
             WorkloadGroup {
                 key: String::new(),
                 pids: 7,
                 cpu_usage: 4.5,
                 mem_bytes: 100 << 20,
+                io_read_bps: None,
+                io_write_bps: None,
             },
         ]
     }
@@ -661,6 +708,56 @@ mod tests {
             keys_after(WorkloadSortKey::Mem, false),
             ["", "hindsight.service", "davy-pg.service", "wan-ci.service"]
         );
+        // IO rates sort like other numbers; the host group has no rate
+        // (None sorts as zero, below every reported rate).
+        assert_eq!(
+            keys_after(WorkloadSortKey::IoRead, true),
+            ["hindsight.service", "wan-ci.service", "davy-pg.service", ""]
+        );
+        assert_eq!(
+            keys_after(WorkloadSortKey::IoRead, false),
+            ["", "davy-pg.service", "wan-ci.service", "hindsight.service"]
+        );
+        assert_eq!(
+            keys_after(WorkloadSortKey::IoWrite, true),
+            ["hindsight.service", "wan-ci.service", "davy-pg.service", ""]
+        );
+    }
+
+    #[test]
+    fn sort_processes_by_io_rate_treats_unavailable_as_zero() {
+        let mut rows = vec![
+            p(1, "a", "kyler", 0.0, 0),
+            p(2, "b", "kyler", 0.0, 0),
+            p(3, "c", "kyler", 0.0, 0),
+        ];
+        rows[0].io_read_bps = None;
+        rows[1].io_read_bps = Some(5);
+        rows[2].io_read_bps = Some(9);
+        let pids: Vec<u32> = select_rows(&rows, "", SortKey::IoRead, true)
+            .iter()
+            .map(|&i| rows[i].pid)
+            .collect();
+        assert_eq!(pids, [3, 2, 1]);
+    }
+
+    #[test]
+    fn group_by_workload_sums_io_rates_when_present() {
+        let mut a = p(1, "a", "kyler", 0.0, 0);
+        a.cgroup = "/system.slice/svc.service".into();
+        a.io_read_bps = Some(3);
+        a.io_write_bps = Some(4);
+        let mut b = p(2, "b", "kyler", 0.0, 0);
+        b.cgroup = "/system.slice/svc.service".into();
+        b.io_read_bps = Some(4);
+        let c = p(3, "c", "kyler", 0.0, 0);
+        let groups = group_by_workload(&[a, b, c]);
+        let svc = groups.iter().find(|g| g.key == "svc.service").unwrap();
+        assert_eq!(svc.io_read_bps, Some(7));
+        assert_eq!(svc.io_write_bps, Some(4));
+        let host = groups.iter().find(|g| g.key.is_empty()).unwrap();
+        assert_eq!(host.io_read_bps, None);
+        assert_eq!(io_rate(host.io_read_bps), "\u{2014}");
     }
 
     /// Name ordering is case-insensitive, like the process table's Name
@@ -673,18 +770,24 @@ mod tests {
                 pids: 1,
                 cpu_usage: 0.0,
                 mem_bytes: 0,
+                io_read_bps: None,
+                io_write_bps: None,
             },
             WorkloadGroup {
                 key: "".into(),
                 pids: 1,
                 cpu_usage: 0.0,
                 mem_bytes: 0,
+                io_read_bps: None,
+                io_write_bps: None,
             },
             WorkloadGroup {
                 key: "Alpha.service".into(),
                 pids: 1,
                 cpu_usage: 0.0,
                 mem_bytes: 0,
+                io_read_bps: None,
+                io_write_bps: None,
             },
         ];
         sort_workloads(&mut g, WorkloadSortKey::Name, false);
@@ -776,12 +879,16 @@ mod tests {
                 pids: 1,
                 cpu_usage: 0.0,
                 mem_bytes: 0,
+                io_read_bps: None,
+                io_write_bps: None,
             },
             WorkloadGroup {
                 key: format!("libpod-{za}"),
                 pids: 1,
                 cpu_usage: 0.0,
                 mem_bytes: 0,
+                io_read_bps: None,
+                io_write_bps: None,
             },
         ];
         sort_workloads_by(&mut groups, WorkloadSortKey::Name, false, &display);

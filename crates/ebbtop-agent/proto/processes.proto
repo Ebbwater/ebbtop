@@ -17,4 +17,6 @@ message Process {
   string state = 6;                   // ebbtop: sysinfo status, e.g. "Sleeping"
   uint64 start_time_ms = 7;           // ebbtop: agent epoch ms when the process started (0 = unknown)
   string cgroup = 8;                  // ebbtop: cgroup path, e.g. "/user.slice/.../davy-pg.service/libpod-payload-<id>" ("" = legacy agent)
+  optional uint64 io_read_bps = 9;    // ebbtop: block-layer read B/s over the last IO window (absent = unavailable)
+  optional uint64 io_write_bps = 10;  // ebbtop: block-layer write B/s, same window
 }

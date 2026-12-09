@@ -35,6 +35,11 @@ pub struct ProcessInfo {
     /// ebbtop: cgroup path (unified v2 "0::" path, or the v1 systemd path).
     /// Empty when unreadable or on a platform without cgroups.
     pub cgroup: String,
+    /// ebbtop: block-layer read bytes/sec over the agent's last IO
+    /// window (5s cadence, Linux only). None = unavailable.
+    pub io_read_bps: Option<u64>,
+    /// ebbtop: block-layer write bytes/sec, same window as above.
+    pub io_write_bps: Option<u64>,
 }
 
 /// ebbtop: cumulative bytes since boot for one whole disk.
