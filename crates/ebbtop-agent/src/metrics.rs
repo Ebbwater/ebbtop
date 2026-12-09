@@ -1018,8 +1018,11 @@ async fn merge_io_rates(
             let mut tracker = state.io_tracker.lock().await;
             crate::io_sample::one_pass(&mut tracker, true).rates
         };
-        *state.io_last.lock().await = std::time::Instant::now();
         *state.io_rates.lock().await = rates;
+        // Stamp the pass time only after the rates are stored: a
+        // cancel between the two writes must not mark the previous
+        // pass fresh for one extra interval.
+        *state.io_last.lock().await = std::time::Instant::now();
     }
     let retained = state.io_rates.lock().await;
     apply_io_rates(procs, &retained, btime);
@@ -2061,5 +2064,52 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
             assert_eq!(rows[0].io_write_bps, Some(222));
             assert_eq!(rows[1].io_read_bps, None, "reused pid must not inherit");
         }
+    }
+
+    /// The retention plumbing itself, not just `apply_io_rates`: a
+    /// non-due collect must re-stamp the rates held in
+    /// `AppState.io_rates`, a reused pid must not inherit them, and
+    /// the `btime = None` path must leave rows untouched.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn merge_io_rates_restamps_retained_rates_between_passes() {
+        let btime = 1_700_000_000u64;
+        let ticks = 2000u64;
+        let start_ms = crate::proc_util::start_time_ms(btime, ticks);
+        let mk = |pid: u32, start_time_ms: u64| crate::types::ProcessInfo {
+            pid,
+            name: format!("p{pid}"),
+            cpu_usage: 0.0,
+            mem_bytes: 0,
+            user: String::new(),
+            state: String::new(),
+            start_time_ms,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+        };
+        let state = AppState::with_pairing_dir(std::env::temp_dir());
+        *state.io_rates.lock().await = vec![crate::io_sample::Row {
+            pid: 7,
+            name: "p7".into(),
+            start_time: ticks,
+            read_bps: 111,
+            write_bps: 222,
+            rchar_bps: 0,
+            wchar_bps: 0,
+            elapsed_ms: 1000,
+        }];
+        // io_last is "now" from construction, so this collect is not
+        // due: the retained rates must be re-stamped, not dropped.
+        let mut rows = vec![mk(7, start_ms), mk(7, start_ms + 5)];
+        merge_io_rates(&state, &mut rows, Some(btime)).await;
+        assert_eq!(rows[0].io_read_bps, Some(111));
+        assert_eq!(rows[0].io_write_bps, Some(222));
+        assert_eq!(rows[1].io_read_bps, None, "reused pid must not inherit");
+
+        // No btime (unreadable boot time): rows stay unstamped.
+        let mut rows = vec![mk(7, start_ms)];
+        merge_io_rates(&state, &mut rows, None).await;
+        assert_eq!(rows[0].io_read_bps, None);
     }
 }
