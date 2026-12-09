@@ -99,7 +99,7 @@ class Gh:
         method: str,
         path: str,
         *,
-        fields: dict[str, str] | None = None,
+        fields: dict[str, str | bool] | None = None,
         input_file: Path | None = None,
         accept: str | None = None,
         allow: tuple[int, ...] = (),
@@ -114,7 +114,12 @@ class Gh:
         if accept:
             argv.extend(["-H", f"Accept: {accept}"])
         for key, value in (fields or {}).items():
-            argv.extend(["-f", f"{key}={value}"])
+            if isinstance(value, bool):
+                # GitHub rejects the strings "true"/"false" for boolean
+                # properties (HTTP 422). -F sends a typed JSON boolean.
+                argv.extend(["-F", f"{key}={'true' if value else 'false'}"])
+            else:
+                argv.extend(["-f", f"{key}={value}"])
         if input_file is not None:
             argv.extend(["--input", str(input_file)])
         proc = subprocess.run(argv, check=False, capture_output=True, env=self.env)
@@ -306,8 +311,8 @@ class Publisher:
             fields={
                 "tag_name": self.tag,
                 "name": f"EbbTop {self.tag[1:]}",
-                "draft": "true",
-                "prerelease": "false",
+                "draft": True,
+                "prerelease": False,
                 "body": marker(self.tag, self.commit),
             },
         )
@@ -334,7 +339,7 @@ class Publisher:
         self.gh.call(
             "PATCH",
             f"repos/{self.repo}/releases/{release_id}",
-            fields={"draft": "false"},
+            fields={"draft": False},
         )
 
     # -- public verification ---------------------------------------------
