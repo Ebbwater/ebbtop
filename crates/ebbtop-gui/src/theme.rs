@@ -173,15 +173,23 @@ impl Palette {
     }
 }
 
+/// Minimum height for every pointer target (WCAG 2.2 AA 2.5.8, audit
+/// A-12). Applied as the interact-size floor for controls and as the
+/// floor for table row pitch, so the two heights the app is built from
+/// cannot drift under the criterion.
+pub const INTERACTIVE_MIN_H: f32 = 24.0;
+
 /// The shipped dark scheme. Every value is the literal this app shipped as a
-/// `const` before themes existed; `default_palette_is_the_shipped_dark_literals`
-/// pins that, and the pinned contrast table in `widgets.rs` keeps the audited
-/// numbers unchanged.
+/// `const` before themes existed, with one deliberate exception: `dim` was
+/// lightened for A-6 (see the audit) so secondary text clears AA on the
+/// status bar and striped rows. `default_palette_is_the_shipped_dark_literals`
+/// pins the set, and the pinned contrast table in `widgets.rs` records the
+/// re-measured ratios.
 pub const DARK: Palette = Palette {
     bg: Color32::from_rgb(0x10, 0x12, 0x16),
     box_fill: Color32::from_rgb(0x16, 0x19, 0x1f),
     line: Color32::from_rgb(0x2c, 0x31, 0x3a),
-    dim: Color32::from_rgb(0x7d, 0x85, 0x90),
+    dim: Color32::from_rgb(0x81, 0x89, 0x94),
     text: Color32::from_rgb(0xd8, 0xdc, 0xe2),
     accent: Color32::from_rgb(0x5f, 0xb3, 0xe6),
     ok: Color32::from_rgb(0x5c, 0xc8, 0x6e),
@@ -588,7 +596,8 @@ mod tests {
 
     /// The default theme is the palette this app shipped as `const`s: every
     /// value is compared to the literal that used to stand in `widgets.rs`, so
-    /// existing installs cannot change colour on upgrade.
+    /// existing installs cannot change colour on upgrade. `dim` is the one
+    /// deliberate exception (lightened for A-6; see the audit).
     #[test]
     fn default_palette_is_the_shipped_dark_literals() {
         let p = DARK;
@@ -596,7 +605,7 @@ mod tests {
             (p.bg, hex("#101216")),
             (p.box_fill, hex("#16191f")),
             (p.line, hex("#2c313a")),
-            (p.dim, hex("#7d8590")),
+            (p.dim, hex("#818994")),
             (p.text, hex("#d8dce2")),
             (p.accent, hex("#5fb3e6")),
             (p.ok, hex("#5cc86e")),

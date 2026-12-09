@@ -279,7 +279,7 @@ mod tests {
     /// The exact bytes the agent emits, pinned here AND in
     /// `ebbtop_core::pairing::tests::discovery_fixture_is_the_agents_bytes`.
     /// A field rename on either side fails one of the two tests.
-    const FIXTURE: &str = r#"{"ebbtop_discovery":1,"name":"k-server","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","port":45976}"#;
+    const FIXTURE: &str = r#"{"ebbtop_discovery":1,"name":"host-lab","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","port":45976}"#;
 
     fn state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().unwrap();
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn reply_bytes_are_pinned_and_carry_no_token() {
         let (_d, mut st) = state();
-        st.hostname = "k-server".into();
+        st.hostname = "host-lab".into();
         st.agent_version = "0.2.8".into();
         st.boot_nonce = "00112233445566778899aabbccddeeff".into();
         st.auth_token = Some("SENTINEL-TOKEN-MUST-NOT-LEAK".into());
@@ -336,7 +336,7 @@ mod tests {
             "172.16.0.9",
             "192.168.1.10",
             "169.254.4.4",
-            "100.99.193.22",
+            "100.64.0.10",
         ] {
             assert!(is_private_source(ip(s)), "{s}");
         }

@@ -23,7 +23,7 @@ before any host is touched — if not, stop, nothing below is filled.
 | Enrolled scope observed | `POST /pair` reply `scope` = ______ |
 | Usual tool | btop-ssh / monitoring-hub / other: ____ |
 | Viewer window width (px) | ____ (the card shape is ≥ 960; below 640 the Workload column is dropped) |
-| Build on the source row | `v0.4.1` / other: ____ |
+| Build on the source row | `v____` (guide §1 pin for this round) |
 | Fixture file | path __________________ **sha256** (of the committed blob) ________________________________ |
 | Fixture bytes verified against the commit? | yes / no — step 1 and step 2 of guide §2 agree (required) |
 | Fixture options used per card (A hold s, B spike/settle s, C io-dir) | ______________________ |

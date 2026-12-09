@@ -10,15 +10,23 @@ rehearsal has run. §11 says exactly what was executed and what was not.
 
 ## 1. Pin
 
+Set the pin at the start of each round, from the latest release tag, and
+record it on every scoring sheet. The current pin is:
+
 | Artifact | Pin |
 |---|---|
-| Desktop client and agent the cards describe | released **v0.4.1**, tag commit `f4ee27e` |
-| Base branch | cut from `28a87fc` (public `main`) |
+| Desktop client and agent the cards describe | released **v0.4.4**, tag commit `b911b73` |
+| Fixture bytes | §11 (unchanged since the packet was written) |
 
-`main` is `v0.4.1` plus #58, which renames the workload roll-up's two memory
-headers to `RSS` / `RSS%`. No code on these cards reads a memory header, so a
-session scored on `v0.4.1` and one scored on `28a87fc` are comparable. Say which
-build a session ran on; do not claim a build newer than `v0.4.1`.
+The packet was written against v0.4.1. Since then the constants the cards
+are scored against have not moved: sample history is still 300 one-second
+samples (`HISTORY_LEN`, crates/ebbtop-core/src/history.rs), the process
+list cache is still 500 ms (`EBBTOP_AGENT_PROCESSES_TTL_MS` default,
+crates/ebbtop-agent/src/envfile.rs), and disk meters still arrive every
+5 ticks (`disks_every`, crates/ebbtop-core/src/client.rs). The install
+flow gained the tested-values Save gate in 0.4.2; the steps in §3 are
+unchanged. Say which build a session ran on; do not claim a build newer
+than the pin.
 
 ## 2. Run the rehearsal fixture
 
@@ -173,7 +181,9 @@ and no transcript unless separately agreed); that the session is coded, not
 anonymous at collection, and who holds the mapping outside any repository; that
 the mapping is destroyed after the session and before any record is pooled; the
 retention date, on which the sheet is destroyed whether or not analysis is
-finished; and that they may stop at any point, including mid-card.
+finished; and that they may stop at any point, including mid-card. Use the
+signable form in `consent-form.md` (same folder); the list above is what
+it must contain.
 
 Withdrawal is a complete outcome, not missing data: stop, write `withdrew
 consent`, destroy the mapping that day, file the sheet as `withdrawn`. It enters

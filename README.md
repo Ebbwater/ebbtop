@@ -1,49 +1,57 @@
 # EbbTop
 
-Tell your agent to install EbbTop from here.
+Find the process that is using the CPU, on your Linux hosts and Apple Silicon
+Macs, from one desktop window.
 
-Native btop-style window showing remote hosts live: CPU, memory, network, disk
-and a sortable, filterable process table, with a per-process detail inspector.
-1 s tick over a plain WebSocket, no SSH. Run on a tailnet, VPN, or LAN; the
-token is the gate. The client is multi-host, token per host in the OS credential
-store. The client updates itself; the agent updates only when an operator runs
-`--update`.
+EbbTop is one small agent on each host you want to watch, plus one desktop app
+that connects to all of them: CPU, memory, network, disk, a sortable and
+filterable process table, and a per-process detail view. It samples once a
+second over a plain WebSocket on a private network, with no SSH and no cloud
+relay. The token authenticates the client and is the only gate; the connection
+has no TLS, so the network it rides on is what protects it. One window holds
+many hosts, with one token per host in the OS credential store.
+
+## Pick your route
+
+Install the agent on each host you want to watch, then the desktop app on the
+machine you watch them from. Linux is an agent host only: there is no Linux
+build of the desktop app.
+
+| What you install | Where it comes from | Signing | Check it worked |
+|---|---|---|---|
+| Desktop app, Windows, Store route | Microsoft Store, product ID [`9PJJXH1SBQ23`](https://apps.microsoft.com/detail/9PJJXH1SBQ23) | Microsoft re-signs the MSIX, so a Store install carries a Microsoft signature | `Get-AppxPackage -Name Ebbwater.EbbTop` lists the package and its `SignatureKind` reads `Store` |
+| Desktop app, Windows, ZIP route (no Store, offline) | `EbbTop-Windows-x64.zip` and the individual files on the [Releases page](https://github.com/Ebbwater/ebbtop/releases) | unsigned, so the hash is the check: `Get-FileHash -Algorithm SHA256 <file>` must equal the release `SHA256SUMS` before you run it | the hash matches, then launch `EbbTop` |
+| Desktop app, Apple Silicon Mac | `EbbTop.app.zip` on the [Releases page](https://github.com/Ebbwater/ebbtop/releases) | ad-hoc signed only: not Developer ID signed and not notarized, so the first launch may need **System Settings > Privacy & Security > Open Anyway** | the app launches and reads `LIVE` once a host connects |
+| Agent, Linux x86-64 | `ebbtop-install.sh`, the one-liner below | the archive is checked against the sha256 the release reports, then against its own `SHA256SUMS` | `systemctl --user status ebbtop-agent` shows the service running and an authenticated probe prints `probe: ok` |
+| Agent, Apple Silicon Mac | the same `ebbtop-install.sh` | the same checks; the macOS agent fails closed, so a token is always required and the bind must be loopback or private | `launchctl print gui/$(id -u)/com.ebbwater.ebbtop-agent` shows the job and an authenticated probe prints `probe: ok` |
+
+The product page is **https://www.ebbwater.net/ebbtop/**. EbbTop is published by
+Ebbwater LLC.
+
+There is no account and no sign-in, and nothing about you is sent to Ebbwater:
+no analytics, no crash reports, no usage counters. Two network reads happen on
+their own. The desktop app asks the public GitHub releases API once a day
+whether a newer release exists, and it asks before it downloads anything; the
+Store build has no updater at all, because the Store delivers updates. An
+upgrade of the Linux agent (`--update`) also adds a weekly systemd user timer
+that reads the same public API and writes one journal line if the agent is
+behind; a fresh install does not add it. Both are plain reads of a public
+release list, with no identifier and no usage data.
 
 **Ask your agent.** Paste:
 ```text
-Install EbbTop agent on this host from https://github.com/Ebbwater/ebbtop.
-Read README.md and agents.md. Use the published ebbtop-install.sh release
-installer with --yes; on an existing host use --update. Do not print or store
-the token; preserve agent.env. Verify systemctl --user is-active
-ebbtop-agent.service, NRestarts=0, and an authenticated ebbtop-agent --probe.
+Install the EbbTop agent on this host from https://github.com/Ebbwater/ebbtop.
+Read README.md and agents.md first. Use the published ebbtop-install.sh with
+EBBTOP_ADDR=<this host's tailnet or LAN IP> and --yes; on a host that already
+runs the agent use --update instead. Do not print, copy or store the token, and
+do not rewrite agent.env. Verify with the check for this platform:
+  Linux: systemctl --user status ebbtop-agent, then
+    ~/services/ebbtop-agent/bin/ebbtop-agent --probe <bind-ip>:45976 --token-file ~/services/ebbtop-agent/ebbtop.token
+  macOS: launchctl print gui/$(id -u)/com.ebbwater.ebbtop-agent, then
+    "$HOME/Library/Application Support/ebbtop-agent/bin/ebbtop-agent" --probe <bind-ip>:45976 --token-file "$HOME/Library/Application Support/ebbtop-agent/ebbtop.token"
+A working install answers "probe: ok". Report that line and the service state.
 ```
 For agent-readable steps see [agents.md](agents.md).
-
-## Install EbbTop
-
-EbbTop is published by Ebbwater LLC. The product page is
-**https://www.ebbwater.net/ebbtop/**, and it carries the same platform table as
-this section.
-
-The desktop app runs on Windows and macOS. The agent runs on the Linux and macOS
-hosts you want to watch. Install the agent on each host first, then the app.
-
-| Surface | Platform and architecture | Install route | Check it worked |
-|---|---|---|---|
-| Desktop app | Windows 10 (1809 or later) and Windows 11, x64 | Microsoft Store, product ID [`9PJJXH1SBQ23`](https://apps.microsoft.com/detail/9PJJXH1SBQ23), or the `EbbTop-Windows-x64.zip` release asset for an offline install | `Get-AppxPackage -Name Ebbwater.EbbTop` lists the package, and its `SignatureKind` reads `Store` |
-| Desktop app | macOS, Apple Silicon (arm64) | `EbbTop.app.zip` release asset: unzip it, then move `EbbTop.app` to Applications | the app launches and reads `LIVE` once a host connects |
-| Agent | Linux, x86-64, glibc 2.31 or newer (Debian 11+, Ubuntu 20.04+, Raspberry Pi OS bookworm), systemd user session | the `ebbtop-install.sh` command below | `systemctl --user is-active ebbtop-agent.service` reads `active`, and `ss -tlnp` shows port 45976 |
-| Agent | macOS, Apple Silicon (arm64) | the same `ebbtop-install.sh` command | `ebbtop-agent --version` prints a version |
-
-The agent install, and the whole of it:
-
-```sh
-curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --yes
-```
-
-Drop `--yes` to be prompted. On an existing host add `--update`, pin a release
-with `--version v0.3.3`, or install with no network at all with
-`--archive ebbtop-agent-linux-x86_64.tar.gz`.
 
 **Not supported:** there is no Linux build of the EbbTop desktop app, no Intel
 Mac build, no native Windows on ARM64 build, no Linux agent for ARM hosts, and
@@ -52,15 +60,38 @@ open the desktop app on Windows or macOS to watch it.
 
 ## Start Here
 
-1. **Install the agent** on each Linux host (x86-64, glibc 2.31 or newer, systemd user session):
+1. **Install the agent** on each host to watch: Linux x86-64 with a systemd user
+   session (glibc 2.31 or newer), or an Apple Silicon Mac.
    ```sh
-   curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --yes
+   curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | env EBBTOP_ADDR=192.168.1.20 bash -s -- --yes
    ```
-   Existing host: `... | bash -s -- --update`. Prints `ws://<host>:45976/ws`
-   and the token file path. Flags, no-network install, uninstall, and upgrade
-   details: [Agent host](#agent-host-linux-or-macos), [Upgrading the agent](#upgrading-the-agent).
-2. **Install the desktop app.** Windows x64: `EbbTop-Windows-x64.zip`;
-   macOS: `EbbTop.app.zip`. [Releases](https://github.com/Ebbwater/ebbtop/releases),
+   `EBBTOP_ADDR` is this host's tailnet or LAN address; substitute the address
+   of the host you are on. A fresh install with `--yes` and no address it can
+   detect stops and tells you to set `EBBTOP_ADDR` rather than guessing. On a
+   host that already runs the agent use `... | bash -s -- --update`, which keeps
+   `agent.env` byte for byte. Flags, no-network install, uninstall and upgrade
+   details: [Agent host](#agent-host-linux-or-macos),
+   [Upgrading the agent](#upgrading-the-agent).
+
+   Check it, using the platform you installed on. Linux:
+   ```sh
+   systemctl --user status ebbtop-agent
+   ~/services/ebbtop-agent/bin/ebbtop-agent --probe 192.168.1.20:45976 \
+     --token-file ~/services/ebbtop-agent/ebbtop.token
+   ```
+   macOS:
+   ```sh
+   launchctl print gui/$(id -u)/com.ebbwater.ebbtop-agent
+   "$HOME/Library/Application Support/ebbtop-agent/bin/ebbtop-agent" \
+     --probe 192.168.1.20:45976 \
+     --token-file "$HOME/Library/Application Support/ebbtop-agent/ebbtop.token"
+   ```
+   `probe: ok` means the agent answered and accepted the token; `probe: denied`
+   means the token did not match. Neither check prints the token. The installer
+   prints `ws://<host>:45976/ws` and the token file path for the client.
+2. **Install the desktop app** on Windows or an Apple Silicon Mac: Store, ZIP,
+   or `EbbTop.app.zip` as in [Pick your route](#pick-your-route).
+   [Releases](https://github.com/Ebbwater/ebbtop/releases),
    [Windows](#windows-client), [macOS](#macos-client).
 3. **Connect.** Click **Find agents on this network**, pick a host, type the
    6-digit `ebbtop-agent --pair` code, **Test**, **Save and connect**, wait for
@@ -105,7 +136,9 @@ open the desktop app on Windows or macOS to watch it.
 10. Metrics JSON gains `agent_version` and `boot_nonce` (the same nonce the discovery responder reports). Both are optional: a frame from an older agent decodes with `None`, so a client shows "version unknown" rather than guessing.
 11. **`get_container_labels` (JSON control-plane, read-only).** Turns a `libpod-<id>` workload key into a container name, its image and its creation time, so a rootless container that runs with no unit of its own is named rather than shown as an id. Two read-only sources, in order: `podman ps -a --format json` in a background task, then — because a unit that sets `ProtectHostname=yes` makes rootless `podman ps` fail with `cannot re-exec process to join the existing user namespace` on a nested-namespace host, and the packaged unit no longer sets that directive — podman's own `containers/storage/db.sql` opened read-only (`mode=ro` plus `PRAGMA query_only`, one `SELECT` over `ContainerConfig`). Neither opens an engine socket nor runs a lifecycle verb; the result is cached 30 s, the exec is bounded at 2 s, and neither is on the sampling path. Only `{"labels":{<full-id>:{"name","image","created"}},"cached_at":<unix s>,"source":"podman"|"db"}` leaves the agent — command lines, environment and container labels are dropped at parse time. A host with no rootless storage tree answers an empty map and does no work at all. Read-only paired tokens may call it, like `get_disks`. Every label field is optional and defaults, so an older client decodes the reply. An agent older than 0.4.1 does not know the call and sends no reply at all, so a 0.4.1 client does not ask an agent that reports an older `agent_version`, and treats silence from an agent with no readable version as "not supported": after one unanswered try it reconnects once (so a late reply can never be read as the next request's answer) and does not ask that agent again while the client runs; the workload keeps today's `libpod-<id>` label. The database reader is the `podman-db` cargo feature (bundled SQLite, default on); `--no-default-features` builds without it and the agent then uses `podman ps` alone.
 
-P3a consumes **no protobuf tags**: both new channels are JSON control-plane traffic (discovery datagram, `/pair` request/response), which is where this repo puts host-level facts. `Process` field 9 and `Processes` field 4 remain free for the next additive change.
+12. **`Process.io_read_bps` / `io_write_bps` (proto fields 9 and 10, optional).** Per-process block-layer read/write bytes per second over the last IO window, served by the Linux agent at a 5s cadence and held between passes. Absent means unavailable (first sample, counter reset, unreadable counter, or an older agent), never zero; the client renders an em dash and sums only reported rows into workload roll-ups. These are block-layer bytes, not device throughput and not syscall bytes (the `io_rate` module doc states the difference).
+
+P3a consumes **no protobuf tags**: both new channels are JSON control-plane traffic (discovery datagram, `/pair` request/response), which is where this repo puts host-level facts. `Processes` field 4 remains free for the next additive change.
 
 New proto fields are additive. The client decodes a legacy agent too, with empty user/state/cgroup and no process timestamp.
 
@@ -244,6 +277,14 @@ release is staged and proved before anything is swapped:
 curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --update
 ```
 
+A desktop client upgraded from a build that wrote a single `url` into
+`config.json` keeps that host as a source, but its saved token is no longer found, because
+the credential was stored under the old default host's name and this build looks
+under a different one (the old entry is left in place, not deleted). Select the
+migrated connection and enter its existing token once in Settings > Connection;
+do not pair again, which can add a duplicate source. See
+`docs/release-notes-0.5.0.md`.
+
 `--update` is idempotent: when the installed binary is already the verified
 candidate it reports `already at version` and changes nothing. Add
 `--version v0.3.3` to pin the release to upgrade to; `--archive <path>` works
@@ -270,10 +311,16 @@ restores the previous binary and unit and prints the journal line to read:
 journalctl --user -u ebbtop-agent.service -n 40 --no-pager
 ```
 
-A weekly, read-only systemd user timer logs a journal reminder when the
-installed agent is behind the latest release. It never installs or restarts
-anything. On macOS the same one-liner re-runs the packaged LaunchAgent install;
-the Store build of the client has no updater because the Store delivers it.
+A weekly, read-only systemd user timer (Linux only) asks the public GitHub
+releases API which release is newest and logs one journal reminder when the
+installed agent is behind it. It never downloads, installs or restarts anything.
+It is installed by an upgrade, not by a fresh install: only the `--update` path
+(`install-agent.sh`, `install_prebuilt_update`) writes and enables the
+`ebbtop-agent-update-reminder.timer` unit, so a host that has only ever been
+fresh-installed has no timer until it is upgraded once. The macOS installer does
+not add a timer. On macOS the same one-liner re-runs the packaged LaunchAgent
+install; the Store build of the client has no updater because the Store
+delivers it.
 
 `CapabilityBoundingSet=` and `ProtectClock=` are deliberately absent from the
 packaged unit: a systemd user manager inside a nested namespace has only
@@ -352,7 +399,7 @@ Config: `%APPDATA%\ebbtop\config.json` (sources, graph window, interface, disk p
 
 ### macOS client
 
-Easiest: download `EbbTop.app.zip` from the [Releases page](https://github.com/Ebbwater/ebbtop/releases), then, from the repo, `bash deploy/mac/setup.sh install --from ~/Downloads/EbbTop.app.zip`. That unpacks it, installs to `/Applications` (or `~/Applications` when that is not writable), clears the quarantine flag and verifies the signature; without `--from` it uses `dist/`, and it offers a local build when neither exists. `bash deploy/mac/setup.sh uninstall` reverses it. Manual route: unzip and `open EbbTop.app` — first launch may need **System Settings > Privacy & Security > Open Anyway** (the bundle is ad-hoc signed; macOS Sequoia removed the right-click > Open bypass). Then onboard with the host URL and token as below.
+Easiest: download `EbbTop.app.zip` from the [Releases page](https://github.com/Ebbwater/ebbtop/releases), then, from the repo, `bash deploy/mac/setup.sh install --from ~/Downloads/EbbTop.app.zip`. That unpacks it, installs to `/Applications` (or `~/Applications` when that is not writable), clears the quarantine flag and verifies the signature; without `--from` it uses `dist/`, and it offers a local build when neither exists. `bash deploy/mac/setup.sh uninstall` reverses it. Manual route: unzip and `open EbbTop.app`. The bundle is ad-hoc signed and not notarized: it is not Developer ID signed, Gatekeeper has no certificate to check, and the first launch may need **System Settings > Privacy & Security > Open Anyway** (macOS Sequoia removed the right-click > Open bypass). Then onboard with the host URL and token as below. This app is the desktop client; it is not the agent, which is a separate tarball and a separate install (see [macOS agent host](#macos-agent-host-apple-silicon)).
 
 Or build from source. Same workspace, no VM and no exe change: `ebbtop` builds natively on Apple
 Silicon (`aarch64-apple-darwin`). `ebbtop-core` has no
@@ -404,6 +451,7 @@ uninstall, and which checks run natively versus on Linux — is in
 - Pin a process: with a row selected, the **Pin** button in the proc header (or `P`) holds that row at the top of the table while everything else re-sorts underneath. The pin is anchored on PID **and** start time, so a recycled PID does not inherit it, and `P` stays inert while you are typing in the filter so the letter reaches the text field. A `pinned <pid>` chip next to the count names what is held and clears it on click; it reads `pinned <pid> (gone)` in amber when the process exits. The pin lasts for the session, not across a restart, and is not written to `config.json`.
 - Graphs hatch their gaps: a sample interval longer than 2 s (an outage, a sleep, a dropped connection) is drawn as a shaded, hatched band instead of a straight line joining the samples either side, so a flat stretch is not mistaken for an idle host. This applies to CPU, memory, swap, network, disk and GPU graphs and to the detail pane's CPU and RSS graphs, and the state keeps the last 8 such intervals. A graph never invents the points it did not receive.
 - The selected row is readable: the selection fill is `#2a6d8f` (3.09:1 against a panel, above the WCAG 1.4.11 3:1 component minimum) and every cell on it paints white at 5.70:1, because the semantic hues (`DIM`, `ACCENT`, `WARN`, `BAD`) do not reach AA on that fill. Hue is traded for legibility on the selected row only; the fill still marks which row is selected. Ratios and the retained test: `docs/accessibility-audit.md`.
+- Accessibility scope: focus order, dialog focus and contrast are audited, and the gaps are recorded rather than claimed closed. Process-table rows are named so a screen reader announces them as rows, the painted gauges are exposed as labelled values, and the row pitch meets the 24 px WCAG 2.2 target size; see `docs/release-notes-0.5.0.md` for what changed and `docs/accessibility-audit.md` for the remaining gaps and the retained tests.
 - Workloads: a roll-up pane above the process table groups the sample by the cgroup boundary that owns each process (the container's own systemd unit, a `libpod-<id>` scope for rootless containers with no unit, a transient scope, or the host) with PID count, CPU% and RSS summed, biggest memory first. The two memory columns are named `RSS` and `RSS%` (not `MEM`), and both they and the pane heading explain the number on hover: it is the summed resident set of the visible processes in that cgroup boundary, shared pages count once per process, and helper processes outside the boundary are not counted, so it can read higher or lower than the container runtime's own memory. Every column header sorts the pane (click to sort, click again to reverse, numbers high-first, names A-Z, `▲`/`▼` on the active column) and the default order stays memory-descending. A container that has no unit of its own is shown by its **container name** — the image and full id move to the hover text — so a rootless container is named rather than shown as an id; a container the agent could not resolve keeps the `libpod-<id>` label, marked with a hover that says the name is unresolved instead of inventing one. Sorting by name and the process table's Workload column order by the name that is drawn, so a resolved container sorts under its container name rather than under its id. Click a workload to filter the table to it; click it again, or the chip in the proc header, to clear — a header click sorts without touching the filter. The process table also carries a Workload column, sorted the same way, and the detail inspector names the workload its selected process belongs to. An agent without proto field 8 reports no cgroup, so everything lands in `(host)`; the pane is skipped when the window leaves less than 240 px for it so the table keeps its rows. The workloads and process tables scroll together as a group (like the resource boxes) while each keeps its own independent inner scroll, and hovering a row highlights the matching rows in the other table.
 - Selecting a row opens the detail inspector: full command with Copy, CPU time, vmem/shared, start time, cwd, exe, children (click to jump), top threads, and CPU+RSS history graphs.
 - Connection guidance: every screen that takes a credential — the wizard, Settings > Sources and Settings > Connection — names the transport beside the address field. It states that the shipped path is plain `ws://` with the token in the query string, that a VPN or tailnet tunnel protects it, and that on a shared LAN anyone on that segment can read the token and the pairing code; a `wss://` address instead gets a line saying monitoring over `wss://` is unsupported in this build (the WebSocket client carries no TLS feature) and that pairing is the only TLS-capable hop. The app cannot observe which network it is on, so it names both cases rather than guessing, and it never claims the traffic is safe. This covers the pairing-code path and the manual-token path equally, because both send the same token the same way.
@@ -413,6 +461,42 @@ uninstall, and which checks run natively versus on Linux — is in
 - Themes: Settings → Theme switches the palette between the built-in `dark` (the default, unchanged from previous releases), `light` and `contrast` (a high-contrast dark scheme). A pick repaints the window immediately and only the theme id is stored in `config.json`; a missing or unknown id resolves to `dark` and is never rewritten. A user theme is one JSON file per theme in the `themes` folder beside `config.json` (17 `#rrggbb` colour keys); the pane opens that folder, reloads it without a restart, and can write the active theme out as the worked example of the schema. A file named like a built-in theme replaces it. A file that fails to parse is reported by name and problem and the app stays on the default palette — never a half-applied one. The three shipped themes are contrast-gated per theme (`dark` keeps the previously audited numbers); user themes are not, and the pane says so. Schema and folder rules: `docs/themes.md`; numbers: `docs/accessibility-audit.md`.
 - Language: Settings → Display switches the interface between English, Simplified Chinese (Mainland) and Traditional Chinese (Taiwan); the choice is stored in `config.json` and lasts across launches. Host data stays canonical (hostnames, process names, users, paths and every number are painted as the agent reports them), and the bundled Noto Sans SC/TC faces are compiled in so Chinese renders offline. A stored value the build does not know falls back to English. `docs/l10n-scope.md` lists exactly what is and is not translated, and Settings → Display → Fonts and license shows the bundled font's OFL notice.
 - At under 1100 px wide it switches to a stacked layout. The upper boxes scroll so the process table keeps about 45% of the height down to the 480x420 minimum.
+
+## Development
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs its Rust job on a maintainer-operated
+self-hosted runner (`runs-on: [self-hosted, Linux, ebbtop-ci]`), not on a
+GitHub-hosted machine. That job is therefore not offered to forks or to
+outside-contributor pull requests: a PR from outside the project shows no CI
+result, and a change is checked locally before it is merged. Run the same steps
+the workflow runs, in its order:
+
+```sh
+rustc --version && cargo --version
+cargo test --locked -p ebbtop-core -p ebbtop-agent -p ebbtop-gui
+rustup component add clippy && cargo clippy --locked --workspace --all-targets -- -D warnings
+rustup component add rustfmt && cargo fmt --check
+cargo build --release --locked -p ebbtop-agent   # host compile check only
+```
+
+The last one is a compile check, not the shipped artifact: the release agent is
+built inside a pinned older-glibc image by
+`deploy/linux/build-agent-glibc-floor.sh`, and a host build links this host's
+glibc. The installer and bootstrap fixtures are not all wired into CI: only the
+portable and macOS fixtures run, in the GitHub-hosted Apple Silicon job
+(`macos-agent.yml`). The Linux update and install-latest fixtures and the
+negative controls are run locally. All run offline. The portable and macOS
+fixtures need `bash`, `shasum` and `python3`; the Linux ones need `bash` and
+`sha256sum`:
+
+```sh
+bash deploy/bootstrap/test-install-portable.sh
+bash deploy/linux/test-install-latest.sh
+bash deploy/linux/test-agent-update.sh
+bash deploy/macos/test-install-macos.sh
+```
 
 ## Plan and acceptance
 
@@ -436,16 +520,21 @@ publishing, so a Store install carries a trusted signature and no SmartScreen
 reputation problem. The package is built and certified by the `store-package`
 and `wack-gate` jobs. **The listing is live**:
 [EbbTop in the Microsoft Store](https://apps.microsoft.com/detail/9PJJXH1SBQ23),
-free, in en-US, zh-CN and zh-TW. The Store still serves
-`EbbTop-0.3.2-x64.msix` (`0.3.2.0`): the next submission is `v0.4.1`, which is
-not in the Store until its MSIX is submitted in Partner Center. See
-[the Store listing pack](docs/store-listing.md) for the 0.4.1 submission copy
+free, in en-US, zh-CN and zh-TW. The Store currently serves
+`EbbTop-0.4.4-x64.msix` (`0.4.4.0`), published 2026-12-07. The listing can
+trail the GitHub release: the 0.4.4 notes record that the Store still served
+0.4.1 when 0.4.4 was cut, so read the version the Store shows instead of
+assuming it matches the latest GitHub release. See
+[the Store listing pack](docs/store-listing.md) for the submission copy
 and [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
 
-**Automatic Store publishing is built but off.** A `v*` tag can hand the
-unsigned MSIX to Store product `9PJJXH1SBQ23`. Nothing publishes until the
-owner opts in: create the `store-publish` environment with its credential
-secrets **and** set the repository variable `STORE_PUBLISH_ENABLED=true`.
+**Automatic Store publishing is on.** A `v*` tag hands the
+unsigned MSIX to Store product `9PJJXH1SBQ23`. The `store-publish`
+environment carries the credential secrets and `STORE_PUBLISH_ENABLED=true`
+is set; the automatic path published `0.4.4` on 2026-12-07. From the next
+tag, the same workflow also sets the listing What's new text and re-uploads
+the listing images from this repository before committing the submission
+(see [docs/SIGNING.md](docs/SIGNING.md)).
 
 Publishing runs in its own workflow, `.github/workflows/store-publish.yml`,
 triggered when `windows-build` finishes for a release tag, so a Store problem

@@ -187,10 +187,10 @@ mod tests {
         // Unified hierarchy (this host) — the "0::" line is the answer.
         assert_eq!(
             parse_cgroup_path(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service\n"
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service\n"
             ),
             Some(
-                "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service"
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service"
                     .to_string()
             )
         );

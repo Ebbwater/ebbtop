@@ -1,4 +1,4 @@
-//! Hot-updater core logic (spec: `docs/superpowers/specs/2026-11-10-hot-updater-design.md`).
+//! Hot-updater core logic.
 //!
 //! Pure, platform-independent pieces of the update check: semver compare
 //! (leading `v` stripped, unequal lengths tolerated), `SHA256SUMS`

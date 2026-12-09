@@ -37,6 +37,10 @@ const FONT_ZH_HANT_NAME: &str = "noto-sans-tc";
 /// displayed text cannot drift from the checked-in bytes.
 pub const FONT_LICENSE_TEXT: &str = include_str!("../assets/fonts/LICENSE-OFL.txt");
 
+thread_local! {
+    static ACTIVE: std::cell::Cell<Locale> = const { std::cell::Cell::new(Locale::English) };
+}
+
 // ---------------------------------------------------------------- locales ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +64,18 @@ impl Locale {
             Locale::ZhHansCn => "zh-Hans-CN",
             Locale::ZhHantTw => "zh-Hant-TW",
         }
+    }
+
+    /// The active locale for this thread, set at the top of `App::draw`.
+    /// Widgets that paint without a `loc` in hand (the painted meters)
+    /// read it to tag their AccessKit nodes with the UI language (A-11).
+    pub fn active() -> Locale {
+        ACTIVE.with(|a| a.get())
+    }
+
+    /// Record the locale `App::draw` resolved for this frame.
+    pub fn set_active(loc: Locale) {
+        ACTIVE.with(|a| a.set(loc));
     }
 
     /// The name shown in the Settings language picker, in its own language.
@@ -588,6 +604,13 @@ strings! {
     // locale only (`docs/l10n-scope.md`).
     ColWorkloadRss => ("RSS", "RSS", "RSS"),
     ColWorkloadRssPct => ("RSS%", "RSS%", "RSS%"),
+    ColIoRead => ("IO read", "IO 读", "IO 讀"),
+    ColIoWrite => ("IO write", "IO 写", "IO 寫"),
+    IoRateHover => (
+        "Block-layer bytes per second, not device throughput",
+        "块层字节/秒，不是设备吞吐量",
+        "塊層位元組/秒，不是裝置吞吐量"
+    ),
     // The tooltip (and AccessKit description) on the roll-up heading and on
     // both memory column headers: what the number is, and why it disagrees with
     // the container runtime's total. It is a hover/description rather than
@@ -1016,8 +1039,8 @@ mod tests {
         assert_eq!(fmt(Locale::English, Key::CountOf, &["3", "7"]), "3 of 7");
         assert_eq!(fmt(Locale::ZhHansCn, Key::CountOf, &["3", "7"]), "3 / 7 项");
         assert_eq!(
-            fmt(Locale::ZhHantTw, Key::ConnectedTo, &["k-server"]),
-            "已連線：k-server"
+            fmt(Locale::ZhHantTw, Key::ConnectedTo, &["host-lab"]),
+            "已連線：host-lab"
         );
     }
 

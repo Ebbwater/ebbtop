@@ -687,13 +687,13 @@ mod tests {
 
     /// The exact bytes `/pair` returns, pinned here AND in
     /// `ebbtop_core::pairing::tests::PAIR_RESPONSE_FIXTURE`.
-    const PAIR_RESPONSE_FIXTURE: &str = r#"{"token":"placeholder-not-a-credential","host":"k-server","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","scope":"read_only"}"#;
+    const PAIR_RESPONSE_FIXTURE: &str = r#"{"token":"placeholder-not-a-credential","host":"host-lab","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","scope":"read_only"}"#;
 
     #[test]
     fn pair_response_bytes_are_pinned() {
         let r = PairResponse {
             token: "placeholder-not-a-credential".into(),
-            host: "k-server".into(),
+            host: "host-lab".into(),
             agent_version: "0.2.8".into(),
             nonce: Some("00112233445566778899aabbccddeeff".into()),
             scope: SCOPE_READ_ONLY.into(),

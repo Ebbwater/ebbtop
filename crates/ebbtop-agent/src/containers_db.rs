@@ -106,7 +106,7 @@ mod tests {
                 "INSERT INTO ContainerConfig VALUES (?1, ?2, NULL, ?3)",
                 rusqlite::params![
                     "a".repeat(64),
-                    "davy-pg",
+                    "atlas-db",
                     r#"{"rootfsImageName":"docker.io/pgvector/pgvector:pg18","createdTime":"2026-11-21T04:24:50.1-08:00"}"#
                 ],
             )
@@ -115,7 +115,7 @@ mod tests {
         let rows = read(&path).expect("a real podman db must read");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "a".repeat(64));
-        assert_eq!(rows[0].1, "davy-pg");
+        assert_eq!(rows[0].1, "atlas-db");
         assert!(rows[0].2.contains("pgvector"));
     }
 

@@ -239,10 +239,47 @@ pub fn graph_with_gaps(
     rect
 }
 
+/// Attach a Label node carrying `text` to a painted rect's response, so
+/// widgets that paint with `painter.galley` (which never creates an
+/// AccessKit node) still expose their words to a screen reader. Bounds
+/// mirror `Response::fill_accesskit_node_common`; hover-sensed painted
+/// widgets are not focusable or clickable, so no actions are added.
+pub fn paint_accesskit_label(ui: &Ui, id: egui::Id, rect: Rect, text: String) {
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        // egui's own Label-role nodes carry their text as the value
+        // (Response::fill_accesskit_node_from_widget_info); mirror that.
+        node.set_value(text);
+        node.set_language(crate::l10n::Locale::active().id());
+        node.set_bounds(egui::accesskit::Rect {
+            x0: rect.min.x.into(),
+            y0: rect.min.y.into(),
+            x1: rect.max.x.into(),
+            y1: rect.max.y.into(),
+        });
+    });
+}
+
+/// Allocate a full-width clickable row at least
+/// [`crate::theme::INTERACTIVE_MIN_H`] high and return a child `Ui`
+/// filling it, vertically centred. Click targets built on this row
+/// (pane titles, table headers) meet the 24px minimum (A-12) while
+/// their painted text keeps its own height inside the allocation.
+pub fn min_height_row(ui: &mut Ui, width: f32) -> (Rect, egui::Response, Ui) {
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(width, crate::theme::INTERACTIVE_MIN_H), Sense::click());
+    let child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    (rect, resp, child)
+}
+
 /// Horizontal meter with left label and right text, e.g. "Used [#####   ] 12.3 GiB".
 pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Color32>) {
     let h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     // Measure both texts first; the bar takes what is left between them.
@@ -266,6 +303,16 @@ pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Col
     let ly = rect.center().y - lg.size().y / 2.0;
     p.galley(pos2(rect.left(), ly), lg, dim());
     p.galley(pos2(rect.right() - rg.size().x, ly), rg, text());
+    // The painted words are the reading: expose label and value as one
+    // named node ("Used: 12.0 GiB / 32.0 GiB") or the pane is silent (A-1).
+    let name = if label.is_empty() {
+        right.to_string()
+    } else if right.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}: {right}")
+    };
+    paint_accesskit_label(ui, resp.id, rect, name);
 }
 
 /// Short form of a GPU name: the body rows and the panel header both drop
@@ -373,7 +420,33 @@ fn panel_full(
             }
             // Clickable label (not selectable_label): the whole header line is
             // one hit target, and `sense(click)` still gives the pointer cursor.
-            let resp = ui.add(egui::Label::new(job).truncate().sense(Sense::click()));
+            // The allocation is floored to the 24px pointer minimum (A-12);
+            // the painted text keeps its own height inside it.
+            let job_text: String = job
+                .sections
+                .iter()
+                .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+                .collect();
+            let header_w = ui.available_width();
+            let (rect, resp, _child) = min_height_row(ui, header_w);
+            let mut job = job;
+            job.wrap.max_width = rect.width();
+            job.wrap.max_rows = 1;
+            let galley = ui.painter().layout_job(job);
+            // egui's Label passes white as the galley fallback when
+            // focused and the style text colour otherwise; mirror that
+            // so focus remains visible (A-7 pin reads the fallback).
+            let fallback = if resp.has_focus() {
+                egui::Color32::WHITE
+            } else {
+                text()
+            };
+            ui.painter_at(rect).galley(
+                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+                galley,
+                fallback,
+            );
+            paint_accesskit_label(ui, resp.id, rect, job_text);
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             // An attached explanation rides the header as hover text, which
             // also becomes its AccessKit description (see `panel_with_note`).
@@ -394,13 +467,25 @@ fn panel_full(
                 egui::vec2(ui.available_width(), TITLE_RULE),
             );
             ui.painter().rect_filled(line_rect, 0.0, line());
+            // Focused, the accent hairline takes the full rule height:
+            // the cue is thickness, not colour alone (A-7).
+            let accent_h = if resp.has_focus() { TITLE_RULE } else { 1.0 };
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(line_rect.min, egui::vec2(line_rect.width(), 1.0)),
+                egui::Rect::from_min_size(line_rect.min, egui::vec2(line_rect.width(), accent_h)),
                 0.0,
                 accent(),
             );
             if *open {
                 add(ui);
+            }
+            if resp.gained_focus() {
+                // Keyboard recovery (A-5): tabbing to this pane scrolls
+                // it into view in the enclosing scroll area, clipped
+                // meter values included, instead of leaving them
+                // wheel-only. One-shot on gained focus, so wheel
+                // scrolling away from a focused pane is not fought.
+                let content_rect = ui.min_rect();
+                ui.scroll_to_rect(content_rect, None);
             }
         });
 }
@@ -413,7 +498,7 @@ pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, label: &str) {
     if w <= 0.0 {
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 2.0, bg());
     let f = frac.clamp(0.0, 1.0);
@@ -430,6 +515,9 @@ pub fn cpu_bar_cell(ui: &mut Ui, frac: f32, label: &str) {
         rect.center().y - galley.size().y / 2.0,
     );
     p.galley(pos, galley, text());
+    // Expose the painted percentage as a named node or the cell is
+    // silent to a screen reader (A-1).
+    paint_accesskit_label(ui, resp.id, rect, label.to_string());
 }
 
 /// Which second line the guidance draws for `url`: a `wss://` address takes
@@ -880,8 +968,8 @@ mod tests {
                 ("body text in a panel", 12.79),
                 ("body text in the status bar", 11.70),
                 ("body text in a table row", 12.01),
-                ("secondary text on the page", 5.03),
-                ("secondary text in a panel", 4.72),
+                ("secondary text on the page", 5.30),
+                ("secondary text in a panel", 4.98),
                 ("pane titles and the wordmark in panels", 7.61),
                 ("pane titles in the status bar", 6.96),
                 ("LIVE badge", 7.63),
@@ -945,11 +1033,11 @@ mod tests {
     /// The audited gap ratios per theme: pairs pinned *below* AA on purpose.
     fn recorded_gaps(id: &str) -> &'static [(&'static str, f64)] {
         match id {
-            // A-6 stays open on the default scheme, exactly as audited.
+            // A-6 is closed on the default scheme (dim lightened, see the
+            // audit); only the selected-row pairs remain gaps, and selected
+            // cells paint selection_text there by design.
             "dark" => &[
-                ("secondary text in the status bar", 4.32),
-                ("secondary text in a striped row", 4.43),
-                ("dim palette on a selected row", 1.53),
+                ("dim palette on a selected row", 1.61),
                 ("accent palette on a selected row", 2.46),
             ],
             // The light and high-contrast schemes clear A-6 on both surfaces;

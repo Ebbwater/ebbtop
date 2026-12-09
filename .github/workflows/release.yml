@@ -1,0 +1,329 @@
+name: release
+
+# The release, started by the owner's single action: the production tag push.
+#
+# Order, and why each step is a gate rather than a convenience:
+#
+#   bind      the tag must resolve to this run's sha and to the Cargo.toml
+#             version. A mismatch refuses before any write.
+#   wait      the hosted platform builds (windows-build, macos-agent, macos-gui)
+#             that the SAME tag push started must exist, be green, be built from
+#             this commit, and still have their artifacts. run_resolver.py owns
+#             that judgement; nothing here guesses a run id.
+#   assemble  the hosted bytes plus the Linux floor build INSIDE the pinned
+#             bullseye image (this job's container), then required_assets.py
+#             proves the set, the manifest and every hash.
+#   publish   draft-first: upload to a draft, read every asset back through the
+#             authenticated asset endpoint, compare sha256, then publish, then
+#             verify the public downloads. Emits the run-bound receipt.
+#
+# There is no `workflow_dispatch` trigger and no second environment reviewer:
+# the tag is the approval. There is no retry action anywhere, and no Store
+# credential name appears in this file, the Store workflow consumes the
+# receipt artifact and is not part of this run.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  # One release per tag. A second push cannot cancel a release midway; it queues
+  # behind it and then finds the work already done (idempotent) or refuses.
+  group: ebbtop-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  EBBTOP_REPO: ${{ github.repository }}
+  # Pinned by digest, not by tag: the whole point of the floor is a glibc that
+  # cannot move. Debian bullseye ships glibc 2.31.
+  FLOOR_IMAGE: docker.io/library/rust:1-slim-bullseye@sha256:edaba24b1c1f5e231b76d65619b76610bf531f1aced9b31a7552b8f855f193dd
+
+jobs:
+  bind:
+    name: Bind the tag to this commit and version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.bind.outputs.version }}
+      commit: ${{ steps.bind.outputs.commit }}
+      tag: ${{ steps.bind.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tag's commit, and the full history so `rev-parse` resolves.
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Re-derive tag -> commit -> version
+        id: bind
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::'$tag' is not a vX.Y.Z release tag"; exit 1; }
+          # The peeled tag commit, the run's sha and the checkout must all be one
+          # commit. Any of the three disagreeing is a moved or reused tag, which
+          # must refuse before a write.
+          peeled="$(gh api "repos/$EBBTOP_REPO/git/ref/tags/$tag" --jq .object.sha)"
+          kind="$(gh api "repos/$EBBTOP_REPO/git/ref/tags/$tag" --jq .object.type)"
+          if [[ "$kind" == "tag" ]]; then
+            # An annotated tag: dereference once to the commit it names.
+            peeled="$(gh api "repos/$EBBTOP_REPO/git/tags/$peeled" --jq .object.sha)"
+          fi
+          head="$(git rev-parse HEAD)"
+          [[ "$peeled" == "$GITHUB_SHA" ]] || {
+            echo "::error::tag $tag peels to $peeled, but this run is $GITHUB_SHA"; exit 1; }
+          [[ "$head" == "$GITHUB_SHA" ]] || {
+            echo "::error::the checkout is $head, but this run is $GITHUB_SHA"; exit 1; }
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [[ "v$version" == "$tag" ]] || {
+            echo "::error::Cargo.toml says $version, the tag says $tag"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$head" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release: $tag at $head (Cargo $version)"
+
+  assemble:
+    name: Assemble and validate the release assets
+    needs: bind
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    permissions:
+      # Reading the tag's hosted build runs and downloading their artifacts is an
+      # `actions: read` call on a token that otherwise gets no Actions scope.
+      # Scoped to this job; the bind job above reads only refs and stays default.
+      actions: read
+      contents: read
+    container:
+      # The Linux agent must be linked against the advertised floor, and this
+      # job builds it with the image's own toolchain. No podman anywhere: the
+      # job IS the container.
+      image: docker.io/library/rust:1-slim-bullseye@sha256:edaba24b1c1f5e231b76d65619b76610bf531f1aced9b31a7552b8f855f193dd
+      options: --user 0:0
+    outputs:
+      manifest_sha256: ${{ steps.contract.outputs.manifest_sha256 }}
+      floor: ${{ steps.floor.outputs.floor }}
+      gh_version: ${{ steps.tooling.outputs.gh_version }}
+    steps:
+      - name: Install the job's tooling, including a pinned gh
+        id: tooling
+        shell: bash
+        env:
+          # The slim bullseye image ships no gh, and assemble.sh is built on
+          # `gh api` / `gh run download`. Installed here from a released tarball
+          # whose sha256 is pinned: the image digest pins the libc, this pin
+          # pins the client, and neither is a moving tag.
+          GH_VERSION: "2.63.2"
+          GH_SHA256: "912fdb1ca29cb005fb746fc5d2b787a289078923a29d0f9ec19a0b00272ded00"
+        run: |
+          set -euo pipefail
+          # Bullseye security packages moved to Debian's signed archive.
+          work="$(mktemp -d)"
+          sed 's|http://deb.debian.org/debian-security|https://archive.debian.org/debian-security|g' \
+            /etc/apt/sources.list > "$work/apt.list"
+          apt_source=(-o "Dir::Etc::sourcelist=$work/apt.list" -o Dir::Etc::sourceparts=-)
+          apt-get "${apt_source[@]}" -o APT::Update::Error-Mode=any update -qq
+          apt-get "${apt_source[@]}" install -y -qq --no-install-recommends \
+            ca-certificates curl git jq unzip python3 binutils
+          curl -fsSL --retry 3 -o "$work/gh.tgz" \
+            "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
+          echo "${GH_SHA256}  $work/gh.tgz" | sha256sum --strict --quiet -c -
+          tar -xzf "$work/gh.tgz" -C "$work"
+          install -m 755 "$work/gh_${GH_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh
+          rm -rf "$work"
+          # Availability and identity are proven, not assumed: the assembler's
+          # first call is `gh api`, so a missing or wrong client must fail here
+          # rather than midway through an assembly.
+          command -v gh
+          got="$(gh --version | head -n 1 | awk '{print $3}')"
+          [[ "$got" == "$GH_VERSION" ]] || {
+            echo "::error::gh is $got, expected the pinned $GH_VERSION"; exit 1; }
+          echo "gh_version=$got" >> "$GITHUB_OUTPUT"
+          echo "tooling: gh $got from the pinned v$GH_VERSION tarball"
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.bind.outputs.commit }}
+
+      - name: Register the mounted checkout for Git
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "${{ needs.bind.outputs.commit }}"
+
+      - name: Prove this job is the pinned floor image
+        id: floor
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The guard is the property, not a label: Debian release AND glibc.
+          out="$(bash deploy/linux/package-agent.sh --check-floor-image)"
+          echo "$out"
+          floor="$(printf '%s\n' "$out" | sed -n 's/.*glibc \([0-9.]*\).*/\1/p' | head -n 1)"
+          [[ -n "$floor" ]] || { echo "::error::cannot read the measured floor"; exit 1; }
+          echo "floor=$floor" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve the hosted platform builds for this tag
+        id: runs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          resolve() {
+            env -u PYTHONPATH python3 deploy/release/run_resolver.py \
+              --repo "$EBBTOP_REPO" --workflow "$1" \
+              --tag "$3" --commit "$2" --timeout 2400 --interval 20 --json
+          }
+          win="$(resolve .github/workflows/windows-build.yml "${{ needs.bind.outputs.commit }}" "${{ needs.bind.outputs.tag }}")"
+          mac="$(resolve .github/workflows/macos-agent.yml "${{ needs.bind.outputs.commit }}" "${{ needs.bind.outputs.tag }}")"
+          gui="$(resolve .github/workflows/macos-gui.yml "${{ needs.bind.outputs.commit }}" "${{ needs.bind.outputs.tag }}")"
+          for pair in "windows $win" "macos $mac" "gui $gui"; do
+            name="${pair%% *}"
+            echo "$name=$(printf '%s' "${pair#* }" | jq -r .id)" >> "$GITHUB_OUTPUT"
+          done
+          echo "release: windows=$(printf '%s' "$win" | jq -r .id) macos=$(printf '%s' "$mac" | jq -r .id) gui=$(printf '%s' "$gui" | jq -r .id)"
+
+      - name: Assemble the asset set
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Inside this job the floor build runs with the image's own toolchain.
+          EBBTOP_FLOOR_IMAGE: "1"
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set -euo pipefail
+          bash deploy/release/assemble.sh \
+            "${{ steps.runs.outputs.windows }}" \
+            "${{ steps.runs.outputs.macos }}" \
+            "${{ steps.runs.outputs.gui }}"
+
+      - name: Validate the asset contract and write the manifest
+        id: contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -u PYTHONPATH python3 deploy/release/required_assets.py check \
+            --dir dist/release \
+            --version "${{ needs.bind.outputs.version }}" \
+            --commit "${{ needs.bind.outputs.commit }}" \
+            --tag "${{ needs.bind.outputs.tag }}" \
+            --json-out dist/release-manifest.json
+          digest="$(sha256sum dist/release-manifest.json | cut -d' ' -f1)"
+          echo "manifest_sha256=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the assembled set and manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebbtop-release-${{ needs.bind.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist/release/
+            dist/release-manifest.json
+
+  publish:
+    name: Publish draft-first, then verify the public downloads
+    needs: [bind, assemble]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      # The only job in the repo that writes a release. Scoped to this job, not
+      # the workflow, so the assemble job above cannot write even if it tried.
+      contents: write
+    environment: release
+    outputs:
+      release_id: ${{ steps.publish.outputs.release_id }}
+      status: ${{ steps.publish.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.bind.outputs.commit }}
+
+      - name: Fetch the assembled set
+        uses: actions/download-artifact@v4
+        with:
+          name: ebbtop-release-${{ needs.bind.outputs.tag }}
+          path: dist
+
+      - name: Re-validate the delivered bytes
+        shell: bash
+        # The downloaded artifact is a fresh copy of the bytes; the contract is
+        # re-proved here so a corrupted artifact upload cannot reach a release.
+        run: |
+          set -euo pipefail
+          env -u PYTHONPATH python3 deploy/release/required_assets.py check \
+            --dir dist/release \
+            --version "${{ needs.bind.outputs.version }}" \
+            --commit "${{ needs.bind.outputs.commit }}" \
+            --tag "${{ needs.bind.outputs.tag }}" \
+            --json-out dist/release-manifest.json
+          if [[ "$(sha256sum dist/release-manifest.json | cut -d' ' -f1)" != "${{ needs.assemble.outputs.manifest_sha256 }}" ]]; then
+            echo "::error::the delivered manifest differs from the assembled one"; exit 1
+          fi
+
+      - name: Publish draft-first and verify the public downloads
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          env -u PYTHONPATH python3 deploy/release/publish_github_release.py \
+            --repo "$EBBTOP_REPO" \
+            --tag "${{ needs.bind.outputs.tag }}" \
+            --commit "${{ needs.bind.outputs.commit }}" \
+            --asset-dir dist/release \
+            --manifest dist/release-manifest.json \
+            --receipt-out dist/release-receipt.json \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+          status="$(jq -r .status dist/release-receipt.json)"
+          release_id="$(jq -r .release_id dist/release-receipt.json)"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the release from its public URLs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash deploy/release/readback.sh \
+            --tag "${{ needs.bind.outputs.tag }}" \
+            --repo "$EBBTOP_REPO" \
+            --out dist/release-readback.json
+
+      - name: Keep the run-bound receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebbtop-release-receipt-${{ needs.bind.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 90
+          path: |
+            dist/release-receipt.json
+            dist/release-readback.json
+            dist/release-manifest.json
+
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Release ${{ needs.bind.outputs.tag }}"
+            echo ""
+            echo "- commit: \`${{ needs.bind.outputs.commit }}\`"
+            echo "- measured Linux floor: \`glibc ${{ needs.assemble.outputs.floor }}\`"
+            if [[ -f dist/release-receipt.json ]]; then
+              echo "- status: \`$(jq -r .status dist/release-receipt.json)\`"
+              echo "- release id: \`$(jq -r .release_id dist/release-receipt.json)\`"
+              echo "- published assets: \`$(jq -r '.published | length' dist/release-receipt.json)\`"
+              echo "- public downloads verified: \`$(jq -r '.public_verified | length' dist/release-receipt.json)\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

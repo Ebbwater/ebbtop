@@ -1,0 +1,152 @@
+name: release-verify
+
+# A read-only verifier for what the world can actually see.
+#
+# It reads two public sources and nothing else: the GitHub release's own asset
+# URLs, and Microsoft's public display catalog. It holds no Store credential,
+# calls no Partner Center API, writes to no repository and opens no issue
+# (the decision note keeps issue creation out of this change). Its output is its
+# receipts, uploaded as artifacts, plus the four states in the run summary.
+#
+# The states are distinct because collapsing them is how a release gets called
+# live when it is not:
+#
+#   PENDING_CERTIFICATION  accepted, certification not finished (not a pass)
+#   FAILED                 the catalog serves something else, or a package failed
+#   UNVERIFIED_CATALOG     the catalog could not be read (an outage is not a pass)
+#   LIVE                   the catalog serves this exact version
+#
+# It is deliberately dispatch-only plus a daily read: it never runs from a tag
+# push, so a catalog outage can never turn a release into a failure.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify, for example v0.5.0"
+        type: string
+        required: true
+      version:
+        description: "Version to confirm in the Store catalog; defaults to the tag"
+        type: string
+        default: ""
+  schedule:
+    # A daily read at 06:17 UTC: enough to notice a catalog that moved or a
+    # release that lost an asset, without polling.
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ebbtop-release-verify
+  cancel-in-progress: false
+
+env:
+  EBBTOP_REPO: ${{ github.repository }}
+  STORE_PRODUCT_ID: 9PJJXH1SBQ23
+
+jobs:
+  verify:
+    name: Verify the published release and the served catalog
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out which release to verify
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          if [[ -z "$tag" ]]; then
+            # The scheduled run verifies whatever is the current latest release.
+            latest="$(curl -sS -o /dev/null -w '%{redirect_url}' --max-time 30 \
+              "https://github.com/$EBBTOP_REPO/releases/latest")"
+            tag="${latest##*/}"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::no vX.Y.Z tag to verify (got '$tag')"; exit 1; }
+          version="${{ inputs.version }}"
+          [[ -n "$version" ]] || version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "verifying $tag (version $version)"
+
+      - name: Verify the GitHub release from its public URLs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash deploy/release/readback.sh \
+            --tag "${{ steps.target.outputs.tag }}" \
+            --repo "$EBBTOP_REPO" \
+            --out dist/github-readback.json
+
+      - name: Read the public Store catalog
+        id: catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The verifier exits 0 LIVE / 5 PENDING / 6 FAILED / 4 UNVERIFIED.
+          # A nonzero exit is recorded as a STATE, not swallowed: the step keeps
+          # running and the summary states which of the four it is.
+          set +e
+          bash deploy/release/verify-catalog.sh \
+            --product "$STORE_PRODUCT_ID" \
+            --version "${{ steps.target.outputs.version }}" \
+            --out dist/catalog.json
+          code=$?
+          set -e
+          case "$code" in
+            0) state=LIVE ;;
+            4) state=UNVERIFIED_CATALOG ;;
+            5) state=PENDING_CERTIFICATION ;;
+            6) state=FAILED ;;
+            *) state=UNKNOWN ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize the four states
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Release verification: ${{ steps.target.outputs.tag }}"
+            echo ""
+            echo "| What | State |"
+            echo "| --- | --- |"
+            if [[ -f dist/github-readback.json ]]; then
+              echo "| GitHub public assets | \`VERIFIED\` ($(jq -r .published_assets dist/github-readback.json) assets) |"
+            else
+              echo "| GitHub public assets | \`FAILED\` (readback did not complete) |"
+            fi
+            echo "| Store catalog | \`${{ steps.catalog.outputs.state }}\` |"
+            echo ""
+            echo "A Store state of \`PENDING_CERTIFICATION\` is not a pass and not a"
+            echo "failure: certification is Microsoft's to finish. \`UNVERIFIED_CATALOG\`"
+            echo "means the catalog could not be read, which is also not a pass."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the verification receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebbtop-release-verify-${{ steps.target.outputs.tag }}-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 90
+          path: |
+            dist/github-readback.json
+            dist/catalog.json
+
+      - name: Fail only on a real mismatch
+        # A pending certification and an unreadable catalog are states to report,
+        # not release failures; the GitHub readback failing IS a failure.
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${{ steps.catalog.outputs.state }}" == "FAILED" ]] && {
+            echo "::error::the Store catalog does not serve this release"; exit 1; }
+          [[ -f dist/github-readback.json ]] || {
+            echo "::error::the GitHub public readback did not complete"; exit 1; }
+          echo "verification: GitHub VERIFIED, catalog ${{ steps.catalog.outputs.state }}"

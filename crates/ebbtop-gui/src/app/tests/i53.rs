@@ -271,6 +271,8 @@ fn apply_fixture(app: &App, sc: &Scenario, now: u64) {
             // reason (the read-only scope is the only reason here).
             start_time_ms: 1_700_000_000_000 + r.pid as u64,
             cgroup: r.cgroup.clone(),
+            io_read_bps: None,
+            io_write_bps: None,
         })
         .collect();
     s.apply(

@@ -9,7 +9,7 @@ set -uo pipefail
 # controls silently validated whatever bytes happened to sit there instead of
 # the release candidate beside them.
 R="$(cd "$(dirname "$0")/../.." && pwd)"
-B32="${EBBTOP_BASH32:-/home/kyler/.hermes/profiles/builder-hard/cache/scratch/bash32/bash-3.2.57/bash}"
+B32="${EBBTOP_BASH32:-}"
 WORK=$(mktemp -d)
 FAILS=0
 pass() { printf 'PASS %s: %s\n' "$1" "$2"; }

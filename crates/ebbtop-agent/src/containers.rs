@@ -373,10 +373,10 @@ mod tests {
     fn sample() -> &'static str {
         r#"[
           {"Id":"e9e0c9446801b11761114e9580d4b8372e0b31ad4d9b4aa6c48882ee1f7954a2",
-           "Names":["davy-ollama"],"Image":"docker.io/ollama/ollama:latest",
+           "Names":["atlas-llm"],"Image":"docker.io/ollama/ollama:latest",
            "Created":1790535986,"State":"exited","Command":["serve"]},
           {"Id":"6f9137a1d6be0000000000000000000000000000000000000000000000000000ff",
-           "Names":["davy-pg"],"Image":"docker.io/pgvector/pgvector:pg18",
+           "Names":["atlas-db"],"Image":"docker.io/pgvector/pgvector:pg18",
            "Created":1791700000,"State":"running"}
         ]"#
     }
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(labels.labels.len(), 2);
         let pg =
             &labels.labels["6f9137a1d6be0000000000000000000000000000000000000000000000000000ff"];
-        assert_eq!(pg.name, "davy-pg");
+        assert_eq!(pg.name, "atlas-db");
         assert_eq!(pg.image, "docker.io/pgvector/pgvector:pg18");
         assert_eq!(pg.created, 1791700000);
     }

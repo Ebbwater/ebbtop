@@ -89,6 +89,7 @@ else
     -v "$CARGO_HOME_VOLUME":/usr/local/cargo \
     -w /w \
     -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
+    -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/w=/build/ebbtop --remap-path-prefix=/usr/local/rustup=/rust" \
     "$BUILD_IMAGE" "${CARGO_LINE[@]}" --target-dir /w/target/linux-glibc-floor >&2
 fi
 
