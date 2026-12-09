@@ -15,8 +15,8 @@ is easier to read in the default dark theme.
   desktop binary no longer embeds the old default host address. (#101)
 - **Keyboard operation and visible focus.** Process and workload rows are
   named for screen readers and take focus in their first cell. Arrow and
-  Page keys move the pane splitter, keyboard scrolling reveals values
-  clipped at 150-200% zoom, rows, titles and the splitter show a visible
+  Page keys move the pane splitter, tabbing to a pane title scrolls its
+  clipped values into view at 150-200% zoom, rows, titles and the splitter show a visible
   focus frame, and connection-state and kill-result changes are announced.
   See [the accessibility audit](accessibility-audit.md). (#104)
 - **Pointer target size.** Buttons, drop-downs, text fields, pane titles,

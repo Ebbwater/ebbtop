@@ -139,18 +139,18 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 **0.5.0** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 363 个字符。
+适用于 **0.5.0** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 370 个字符。
 
 ```
-自 0.4.4 以来的新功能：屏幕阅读器可以读取仪表盘数值，深色主题的文字更清晰，现在完全可以用键盘操作。
+自 0.4.4 以来的新功能：屏幕阅读器可以读取仪表盘数值，深色主题的文字更清晰。
 
 - 仪表盘数值。屏幕阅读器可以读取资源仪表的数值和进程表中的 CPU 使用率。
 - 深色主题对比度。状态栏和交替底色表格行中的次要文字更易阅读。
 - 旧版连接设置。应用迁移最初的默认连接时会保留已保存的凭据。
-- 键盘操作。方向键和 Page 键可以移动面板分隔条，键盘滚动可以查看在 150%-200% 缩放下被截断的数值。
+- 键盘操作。方向键和 Page 键可以移动面板分隔条，将焦点移到面板标题上时，其被截断的数值会滚动到可见位置（150%-200% 缩放）。
 - 焦点与播报。行、标题和分隔条有可见的焦点框，连接状态和终止结果的变化会向屏幕阅读器播报。
 - 点击目标。按钮、下拉框、文本框、表头和表格行现在至少有 24 像素高。
-- 进程 IO 速率。Linux 代理会报告每个进程的磁盘读取和写入速率；无法读取的计数器显示为不可用，绝不显示为零。
+- 进程 IO 速率。Linux 代理会在宽窗口的列中报告每个进程的磁盘读取和写入速率；无法读取的计数器显示为不可用，绝不显示为零。
 ```
 
 ### zh-CN Previous releases
@@ -225,18 +225,18 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 **0.5.0** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 381 個字元。
+適用於 **0.5.0** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 388 個字元。
 
 ```
-自 0.4.4 以來的新功能：螢幕閱讀器可以讀取儀表板數值，深色佈景主題的文字更清楚，現在完全可以用鍵盤操作。
+自 0.4.4 以來的新功能：螢幕閱讀器可以讀取儀表板數值，深色佈景主題的文字更清楚。
 
 - 儀表板數值。螢幕閱讀器可以讀取資源儀表的數值和處理程序表中的 CPU 使用率。
 - 深色佈景主題對比。狀態列和交替底色表格列中的次要文字更容易閱讀。
 - 舊版連線設定。應用程式移轉最初的預設連線時會保留已儲存的認證。
-- 鍵盤操作。方向鍵和 Page 鍵可以移動面板分隔條，鍵盤捲動可以查看在 150%-200% 縮放下被截斷的數值。
+- 鍵盤操作。方向鍵和 Page 鍵可以移動面板分隔條，將焦點移到面板標題時，其被截斷的數值會捲動到可見位置（150%-200% 縮放）。
 - 焦點與播報。列、標題和分隔條有可見的焦點框，連線狀態和終止結果的變化會向螢幕閱讀器播報。
 - 點擊目標。按鈕、下拉式選單、文字方塊、表頭和表格列現在至少有 24 像素高。
-- 處理程序 IO 速率。Linux 代理程式會回報每個處理程序的磁碟讀取和寫入速率；無法讀取的計數器顯示為無法使用，絕不顯示為零。
+- 處理程序 IO 速率。Linux 代理程式會在寬視窗的欄位中回報每個處理程序的磁碟讀取和寫入速率；無法讀取的計數器顯示為無法使用，絕不顯示為零。
 ```
 
 ### zh-TW Previous releases
@@ -283,7 +283,7 @@ release branch after the `v0.4.4` tag.
 ## What's new in this version
 
 Applies to the **0.5.0** submission. Partner Center's What's new field takes
-1500 characters. The block below is 981 characters.
+1500 characters. The block below is 986 characters.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -293,15 +293,15 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.4.4: dashboard readings for screen readers and clearer text in the dark theme, now fully keyboard-operable.
+New since 0.4.4: dashboard readings for screen readers and clearer text in the dark theme.
 
 - Dashboard readings. Screen readers can read the resource gauges and CPU percentages in the process table.
 - Dark-theme contrast. Secondary text is easier to read on the status bar and in striped table rows.
 - Older connection settings. The app preserves the saved credential when it migrates the original default connection.
-- Keyboard operation. Arrow and Page keys move the pane splitter, and keyboard scrolling reveals values clipped at 150-200% zoom.
+- Keyboard operation. Arrow and Page keys move the pane splitter, and tabbing to a pane title scrolls its values into view at 150-200% zoom.
 - Focus and announcements. Rows, titles and the splitter show a visible focus frame, and connection or kill-result changes are announced to screen readers.
 - Pointer targets. Buttons, drop-downs, text fields, headers and table rows now measure at least 24 pixels high.
-- Process IO rates. Linux agents report per-process disk read and write rates; an unreadable counter shows as unavailable, never zero.
+- Process IO rates. Linux agents report per-process disk read and write rates in wide-window columns; an unreadable counter shows as unavailable, never zero.
 ```
 
 ## How these lengths were measured
@@ -329,7 +329,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 981, zh-CN 363, zh-TW 381 characters against the 1500 limit,
+Measured: en-US 986, zh-CN 370, zh-TW 388 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
@@ -691,21 +691,20 @@ Language: the interface is available in English, Simplified Chinese and
 Traditional Chinese, chosen in Settings > Display and remembered between
 launches.
 
-Known limitations, stated rather than glossed over: the process table's rows are
-not yet announced individually by screen readers (the row data is read cell by
-cell), and at 150-200% zoom
-the memory and disk panes keep some values below the visible area, where only a
-mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
-kill being refused) is not announced automatically, and no language hint is
-passed to the screen reader, so a reader may use the wrong voice for Chinese
-text. Controls are drawn compact: buttons, drop-downs and table rows are about
-20 to 22 pixels high, under the 24-pixel pointer target WCAG 2.2 asks for, so
-this app does not claim that criterion. Each limitation above is a recorded gap
+Known limitations, stated rather than glossed over: at 150-200% zoom
+some values start below the visible area until the pane is tabbed to or
+scrolled. Screen-reader language hints are partial: the app's own nodes
+(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
+do not set it yet, so some Chinese text may be read with the wrong
+voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+buttons, drop-downs, text fields, pane titles, table headers and table
+rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant" or "screen-reader
-friendly": A-2 makes a blanket claim false.
+friendly": the remaining known limitation (only partial language hints to
+screen readers) makes a blanket claim false.
 
 ## Notes for certification
 
