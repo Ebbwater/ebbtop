@@ -669,5 +669,47 @@ class GhBooleanFieldTests(unittest.TestCase):
         self.assertNotRegex(src, r'"(draft|prerelease)":\s*"(true|false)"')
 
 
+class AssetUploadContractTests(unittest.TestCase):
+    """Asset uploads go to uploads.github.com with an explicit Content-Type,
+    and the token never appears in argv."""
+
+    def test_upload_argv(self):
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT))
+        from deploy.release import publish_github_release as pub
+
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, b'{"id": 1}\n201', b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "a.bin"
+            f.write_bytes(b"x")
+            with mock.patch.object(pub.subprocess, "run", fake_run):
+                pub.Curl("curl", env={}).upload(
+                    "https://uploads.github.com/repos/o/r/releases/1/assets?name=a.bin",
+                    f, "SECRET-TOKEN")
+        argv = seen[0]
+        self.assertTrue(argv[argv.index("-X") + 1] == "POST")
+        self.assertIn("Content-Type: application/octet-stream", argv)
+        self.assertTrue(any(a.startswith("https://uploads.github.com/") for a in argv))
+        self.assertFalse(any("SECRET-TOKEN" in a for a in argv))
+
+    def test_publisher_never_uploads_through_the_rest_host(self):
+        src = (ROOT / "deploy" / "release" / "publish_github_release.py").read_text(
+            encoding="utf-8")
+        self.assertNotIn('f"repos/{self.repo}/releases/{release_id}/assets?name=', src)
+
+    def test_draft_lookup_falls_back_to_the_list_endpoint(self):
+        src = (ROOT / "deploy" / "release" / "publish_github_release.py").read_text(
+            encoding="utf-8")
+        self.assertIn("releases?per_page=100", src)
+
+
 if __name__ == "__main__":
     unittest.main()
