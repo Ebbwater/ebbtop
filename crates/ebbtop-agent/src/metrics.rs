@@ -911,6 +911,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
                 state: p.status().to_string(),
                 start_time_ms,
                 cgroup,
+                io_read_bps: None,
+                io_write_bps: None,
             });
         }
         // Stash the just-collected jiffies for next call's delta, then prune
@@ -959,6 +961,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
             state: p.status().to_string(),
             start_time_ms,
             cgroup,
+            io_read_bps: None,
+            io_write_bps: None,
         });
     }
     // Save current jiffies map for next call and prune dead pids from the
@@ -974,6 +978,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
     cgroups.retain(|pid, _| last_per_pid.contains_key(pid));
     drop(tracker);
 
+    merge_io_rates(state, &mut procs, btime).await;
+
     let payload = ProcessesPayload {
         process_count: total_count,
         top_processes: procs,
@@ -984,6 +990,60 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
         cache.set(payload.clone());
     }
     payload
+}
+
+/// Default IO collection cadence on the served path (issue #57
+/// decision: 5s keeps the /proc io walk a small fraction of one core).
+#[cfg(target_os = "linux")]
+const IO_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stamp per-process IO rates onto collected rows. A fresh IO pass
+/// runs at most once per [`IO_INTERVAL`]; on the 1s collects in
+/// between, the rates from the last due pass are re-stamped from
+/// state, so the columns hold steady instead of flickering to
+/// unavailable in 4 of every 5 frames. The first due pass only
+/// primes the tracker, so rates appear from the second pass onward.
+/// Linux only: the io counters live in /proc, and other platforms
+/// leave the fields `None` (unavailable), never zero.
+#[cfg(target_os = "linux")]
+async fn merge_io_rates(
+    state: &AppState,
+    procs: &mut [crate::types::ProcessInfo],
+    btime: Option<u64>,
+) {
+    let Some(btime) = btime else { return };
+    let due = state.io_last.lock().await.elapsed() >= IO_INTERVAL;
+    if due {
+        let rates = {
+            let mut tracker = state.io_tracker.lock().await;
+            crate::io_sample::one_pass(&mut tracker, true).rates
+        };
+        *state.io_rates.lock().await = rates;
+        // Stamp the pass time only after the rates are stored: a
+        // cancel between the two writes must not mark the previous
+        // pass fresh for one extra interval.
+        *state.io_last.lock().await = std::time::Instant::now();
+    }
+    let retained = state.io_rates.lock().await;
+    apply_io_rates(procs, &retained, btime);
+}
+
+/// Match IO rate rows onto collected rows by identity (pid + start
+/// time). Rows with no matching rate keep `None`.
+pub(crate) fn apply_io_rates(
+    rows: &mut [crate::types::ProcessInfo],
+    rates: &[crate::io_sample::Row],
+    btime: u64,
+) {
+    for row in rows.iter_mut() {
+        if let Some(rate) = rates.iter().find(|r| {
+            r.pid == row.pid
+                && crate::proc_util::start_time_ms(btime, r.start_time) == row.start_time_ms
+        }) {
+            row.io_read_bps = Some(rate.read_bps);
+            row.io_write_bps = Some(rate.write_bps);
+        }
+    }
 }
 
 /// Collect all processes (non-Linux): optimized for reduced allocations and selective updates.
@@ -1085,6 +1145,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
                 state: p.status().to_string(),
                 start_time_ms,
                 cgroup: String::new(), // ebbtop: Linux-only
+                io_read_bps: None,
+                io_write_bps: None,
             });
         }
 
@@ -1924,5 +1986,197 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
         // Sub-second precision survives.
         let s = format_journal_timestamp(1_786_752_000_123_456);
         assert!(s.starts_with("2026-08-15T00:00:00.123456"), "{s}");
+    }
+
+    #[test]
+    fn apply_io_rates_matches_by_pid_and_start_only() {
+        let btime = 1_700_000_000u64;
+        let ticks = 2000u64;
+        let start_ms = crate::proc_util::start_time_ms(btime, ticks);
+        let mk = |pid: u32, start_time_ms: u64| crate::types::ProcessInfo {
+            pid,
+            name: format!("p{pid}"),
+            cpu_usage: 0.0,
+            mem_bytes: 0,
+            user: String::new(),
+            state: String::new(),
+            start_time_ms,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+        };
+        let mut rows = vec![mk(7, start_ms), mk(7, start_ms + 1), mk(8, start_ms)];
+        let rates = vec![crate::io_sample::Row {
+            pid: 7,
+            name: "p7".into(),
+            start_time: ticks,
+            read_bps: 111,
+            write_bps: 222,
+            rchar_bps: 0,
+            wchar_bps: 0,
+            elapsed_ms: 1000,
+        }];
+        apply_io_rates(&mut rows, &rates, btime);
+        assert_eq!(rows[0].io_read_bps, Some(111));
+        assert_eq!(rows[0].io_write_bps, Some(222));
+        assert_eq!(
+            rows[1].io_read_bps, None,
+            "reused pid must not inherit rates"
+        );
+        assert_eq!(rows[2].io_read_bps, None, "other pid untouched");
+    }
+
+    #[test]
+    fn retained_io_rates_restamp_between_refreshes_without_inheriting() {
+        // The 1s collects between 5s IO passes re-stamp the retained
+        // rates (`merge_io_rates` holds them in state): two fresh row
+        // sets stamped from the same retained vec must both carry the
+        // rates, and a pid reused with a new start time must not.
+        let btime = 1_700_000_000u64;
+        let ticks = 2000u64;
+        let start_ms = crate::proc_util::start_time_ms(btime, ticks);
+        let mk = |pid: u32, start_time_ms: u64| crate::types::ProcessInfo {
+            pid,
+            name: format!("p{pid}"),
+            cpu_usage: 0.0,
+            mem_bytes: 0,
+            user: String::new(),
+            state: String::new(),
+            start_time_ms,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+        };
+        let rates = vec![crate::io_sample::Row {
+            pid: 7,
+            name: "p7".into(),
+            start_time: ticks,
+            read_bps: 111,
+            write_bps: 222,
+            rchar_bps: 0,
+            wchar_bps: 0,
+            elapsed_ms: 1000,
+        }];
+        for _frame in 0..2 {
+            let mut rows = vec![mk(7, start_ms), mk(7, start_ms + 5)];
+            apply_io_rates(&mut rows, &rates, btime);
+            assert_eq!(rows[0].io_read_bps, Some(111));
+            assert_eq!(rows[0].io_write_bps, Some(222));
+            assert_eq!(rows[1].io_read_bps, None, "reused pid must not inherit");
+        }
+    }
+
+    /// The retention plumbing itself, not just `apply_io_rates`: a
+    /// non-due collect must re-stamp the rates held in
+    /// `AppState.io_rates`, a reused pid must not inherit them, and
+    /// the `btime = None` path must leave rows untouched.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn merge_io_rates_restamps_retained_rates_between_passes() {
+        let btime = 1_700_000_000u64;
+        let ticks = 2000u64;
+        let start_ms = crate::proc_util::start_time_ms(btime, ticks);
+        let mk = |pid: u32, start_time_ms: u64| crate::types::ProcessInfo {
+            pid,
+            name: format!("p{pid}"),
+            cpu_usage: 0.0,
+            mem_bytes: 0,
+            user: String::new(),
+            state: String::new(),
+            start_time_ms,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+        };
+        let state = AppState::with_pairing_dir(std::env::temp_dir());
+        *state.io_rates.lock().await = vec![crate::io_sample::Row {
+            pid: 7,
+            name: "p7".into(),
+            start_time: ticks,
+            read_bps: 111,
+            write_bps: 222,
+            rchar_bps: 0,
+            wchar_bps: 0,
+            elapsed_ms: 1000,
+        }];
+        // Stamp io_last explicitly so the not-due premise below is
+        // asserted by construction, not inherited from when
+        // AppState happened to be built.
+        *state.io_last.lock().await = std::time::Instant::now();
+        // Not due: the retained rates must be re-stamped, not dropped.
+        let mut rows = vec![mk(7, start_ms), mk(7, start_ms + 5)];
+        merge_io_rates(&state, &mut rows, Some(btime)).await;
+        assert_eq!(rows[0].io_read_bps, Some(111));
+        assert_eq!(rows[0].io_write_bps, Some(222));
+        assert_eq!(rows[1].io_read_bps, None, "reused pid must not inherit");
+
+        // No btime (unreadable boot time): rows stay unstamped and
+        // neither retained state nor the pass stamp moves — even
+        // with the stamp backdated past IO_INTERVAL, where a gated
+        // apply (instead of an early return) would run a due pass.
+        *state.io_last.lock().await =
+            std::time::Instant::now() - IO_INTERVAL - std::time::Duration::from_secs(1);
+        let mut rows = vec![mk(7, start_ms)];
+        merge_io_rates(&state, &mut rows, None).await;
+        assert_eq!(rows[0].io_read_bps, None);
+        assert!(
+            state.io_last.lock().await.elapsed() >= IO_INTERVAL,
+            "btime=None must not touch the pass stamp"
+        );
+        let retained = state.io_rates.lock().await;
+        assert_eq!(retained.len(), 1, "btime=None must not drop retained rates");
+        assert_eq!(retained[0].read_bps, 111);
+    }
+
+    /// The due arm of `merge_io_rates`: with `io_last` backdated past
+    /// `IO_INTERVAL`, a collect runs a fresh IO pass and replaces the
+    /// retained rates wholesale, then restamps `io_last`. The first
+    /// pass on a fresh tracker only primes it, so the replacement is
+    /// empty on any host — the sentinel seed makes "replaced, not
+    /// merged" observable without depending on /proc contents.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn merge_io_rates_due_pass_replaces_retained_rates_and_restamps() {
+        let btime = 1_700_000_000u64;
+        let ticks = 2000u64;
+        let start_ms = crate::proc_util::start_time_ms(btime, ticks);
+        let state = AppState::with_pairing_dir(std::env::temp_dir());
+        *state.io_rates.lock().await = vec![crate::io_sample::Row {
+            pid: 999_999,
+            name: "sentinel".into(),
+            start_time: ticks,
+            read_bps: 111,
+            write_bps: 222,
+            rchar_bps: 0,
+            wchar_bps: 0,
+            elapsed_ms: 1000,
+        }];
+        *state.io_last.lock().await =
+            std::time::Instant::now() - IO_INTERVAL - std::time::Duration::from_secs(1);
+        let mut rows = vec![crate::types::ProcessInfo {
+            pid: 7,
+            name: "p7".into(),
+            cpu_usage: 0.0,
+            mem_bytes: 0,
+            user: String::new(),
+            state: String::new(),
+            start_time_ms: start_ms,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+        }];
+        merge_io_rates(&state, &mut rows, Some(btime)).await;
+        assert!(
+            state.io_rates.lock().await.is_empty(),
+            "due pass must replace the retained rates, not merge into them"
+        );
+        assert!(
+            state.io_last.lock().await.elapsed() < IO_INTERVAL,
+            "due pass must restamp io_last"
+        );
+        assert_eq!(
+            rows[0].io_read_bps, None,
+            "a priming pass yields no rates to stamp"
+        );
     }
 }

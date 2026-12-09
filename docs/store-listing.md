@@ -15,13 +15,10 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
-Status: the Store serves `EbbTop-0.4.1` for this product (read from the
-catalog on 2026-12-06: `Ebbwater.EbbTop_0.4.1.0_x64__46f4w9xy8kqdr`). The copy
-below is the pack for the **0.4.4** submission, so it is not what the Store
-serves today: read the live listing before reusing a block, because what
-Partner Center holds is what the Store serves. What's new describes the move
-from the Store's 0.4.1 to 0.4.4. Re-derive the served version before quoting
-it:
+Status: the Store catalog reported `EbbTop-0.4.4` on 2026-12-08
+(`Ebbwater.EbbTop_0.4.4.0_x64__46f4w9xy8kqdr`). This pack prepares
+copy for **0.5.0**. Read the live listing and recheck the served version
+before reusing a block:
 
 ```sh
 curl -s 'https://displaycatalog.mp.microsoft.com/v7.0/products/9PJJXH1SBQ23?market=US&languages=en-us&fieldsTemplate=Details' \
@@ -142,7 +139,23 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 **0.4.3** 提交（Store 目前提供 0.4.1，取自目录）。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 434 个字符，合并了 0.4.2 与 0.4.3（Store 从 0.4.1 直接到 0.4.3）。往期版本的说明保留在下方“往期版本”中。
+适用于 **0.5.0** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 370 个字符。
+
+```
+自 0.4.4 以来的新功能：屏幕阅读器可以读取仪表盘数值，深色主题的文字更清晰。
+
+- 仪表盘数值。屏幕阅读器可以读取资源仪表的数值和进程表中的 CPU 使用率。
+- 深色主题对比度。状态栏和交替底色表格行中的次要文字更易阅读。
+- 旧版连接设置。应用迁移最初的默认连接时会保留已保存的凭据。
+- 键盘操作。方向键和 Page 键可以移动面板分隔条，将焦点移到面板标题上时，其被截断的数值会滚动到可见位置（150%-200% 缩放）。
+- 焦点与播报。行、标题和分隔条有可见的焦点框，连接状态和终止结果的变化会向屏幕阅读器播报。
+- 点击目标。按钮、下拉框、文本框、表头和表格行现在至少有 24 像素高。
+- 进程 IO 速率。Linux 代理会在宽窗口的列中报告每个进程的磁盘读取和写入速率；无法读取的计数器显示为不可用，绝不显示为零。
+```
+
+### zh-CN Previous releases
+
+0.4.4
 
 ```
 自 0.4.1 以来的新功能：对话框自动获得键盘焦点、可依赖的连接设置，以及更清楚的工作负载数字。
@@ -154,8 +167,6 @@ EbbTop 由汐度（Ebbwater）开发。
 - 工作负载的合计说明了它合计的内容。汇总已标注为进程内存之和，不会被误认为容器自身的内存。
 - 点击工作负载名称会打开按该工作负载筛选的进程表，而不是隐藏这些行。
 ```
-
-### zh-CN Previous releases
 
 ```
 首个 Store 版本（0.3.2）。
@@ -214,7 +225,23 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 **0.4.3** 提交（Store 目前提供 0.4.1，取自目錄）。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 452 個字元，合併了 0.4.2 與 0.4.3（Store 從 0.4.1 直接到 0.4.3）。往期版本的說明保留在下方「往期版本」中。
+適用於 **0.5.0** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 388 個字元。
+
+```
+自 0.4.4 以來的新功能：螢幕閱讀器可以讀取儀表板數值，深色佈景主題的文字更清楚。
+
+- 儀表板數值。螢幕閱讀器可以讀取資源儀表的數值和處理程序表中的 CPU 使用率。
+- 深色佈景主題對比。狀態列和交替底色表格列中的次要文字更容易閱讀。
+- 舊版連線設定。應用程式移轉最初的預設連線時會保留已儲存的認證。
+- 鍵盤操作。方向鍵和 Page 鍵可以移動面板分隔條，將焦點移到面板標題時，其被截斷的數值會捲動到可見位置（150%-200% 縮放）。
+- 焦點與播報。列、標題和分隔條有可見的焦點框，連線狀態和終止結果的變化會向螢幕閱讀器播報。
+- 點擊目標。按鈕、下拉式選單、文字方塊、表頭和表格列現在至少有 24 像素高。
+- 處理程序 IO 速率。Linux 代理程式會在寬視窗的欄位中回報每個處理程序的磁碟讀取和寫入速率；無法讀取的計數器顯示為無法使用，絕不顯示為零。
+```
+
+### zh-TW Previous releases
+
+0.4.4
 
 ```
 自 0.4.1 以來的新功能：對話方塊自動取得鍵盤焦點、可依賴的連線設定，以及更清楚的工作負載數字。
@@ -227,8 +254,6 @@ EbbTop 由汐度（Ebbwater）開發。
 - 點選工作負載名稱會開啟依該工作負載篩選的處理程序表，而不是隱藏這些列。
 ```
 
-### zh-TW Previous releases
-
 ```
 首個 Store 版本（0.3.2）。
 
@@ -240,41 +265,25 @@ EbbTop 由汐度（Ebbwater）開發。
 - Store 版本透過 Microsoft Store 更新。
 ```
 
-### What's new for 0.4.4: where it comes from
+### What's new for 0.5.0: where it comes from
 
-Every bullet is a GUI change in `v0.4.1..v0.4.4`, checked against the tree
-rather than the release notes alone. The 0.4.3-only bullet is the dialog
-focus from #70; the rest are the 0.4.2 changes a reader never saw, because
-0.4.2 was never submitted to the Store. 0.4.4 adds no GUI change over 0.4.3:
-the version moves only so the repaired Store publisher (#81, the
-`windows-latest` publisher-suite job and its fixture fix) is inside the tag
-that publishes, since `store-publish.yml` checks out the tag's commit.
+The Store catalog serves 0.4.4. These app changes are in the 0.5.0
+release branch after the `v0.4.4` tag.
 
-| Bullet | Issue | Evidence |
+| Bullet | PR | Evidence |
 |---|---|---|
-| Save accepts only what Test tested | #59 | `crates/ebbtop-gui/src/connection.rs`: the shared transition set, and `a_typed_token_is_full_scope_and_a_blank_one_keeps_the_carried_scope` |
-| Saved token survives an upgrade | #59 | same file; blank Save keeps the carried scope, plus the upgrade-credential test |
-| Transport named beside every credential | #60 | `l10n.rs` `NetNoteTransport` / `NetNotePrivate` / `NetNoteWss`; the wizard and Settings draw the matching line |
-| Workloads total labelled as a process-memory sum | #58 | `l10n.rs` `ColWorkloadRss` + `ColWorkloadRssPct`, and the `Process RSS sum` description |
-| Clicking a workload name filters | #53 | `app.rs` `workload_filter` set on the row-name click, `app/tests/i53.rs` |
-| Dialogs take the keyboard on open | #70 | `app.rs` `kill_focused_for` / `settings_was_open`; `a11y_keyboard_selects_a_row_and_reaches_kill`, `a11y_settings_takes_focus_when_it_opens` |
-
-Left out by the standing rule, because a Store user gets only the app:
-the packaged unit dropping `ProtectHostname` (#67), `--io-sample` (#57), and
-the Store checkout license fix (#52).
-
-Two things deliberately are **not** in this block. The dialog-focus change
-from #70 is an accessibility fix with no visible feature to describe, and it
-ships with the statement below. The 24-pixel pointer-target limitation is a
-known limitation, so it belongs in that paragraph, not in What's new.
+| Dashboard readings | #103 | `a11y_painted_metrics_are_in_the_tree` in `crates/ebbtop-gui/src/app/tests/a11y.rs` |
+| Dark-theme contrast | #102 | A-6 in `docs/accessibility-audit.md` and the `DARK` palette in `crates/ebbtop-gui/src/theme.rs` |
+| Older connection settings | #101 | `legacy_single_url_config_yields_a_usable_source`, `first_generation_default_url_migrates_to_a_sensible_name` in `crates/ebbtop-gui/src/store.rs` |
+| Keyboard operation | #104 | `a11y_keyboard_reveals_the_values_clipped_at_200_percent` in `crates/ebbtop-gui/src/app/tests/a11y.rs` |
+| Focus and announcements | #104 | `a11y_focus_visuals_on_buttons_titles_rows_and_splitter`, `a11y_status_changes_are_announced` in the same file |
+| Pointer targets | #104 | `wcag_258_pointer_targets_meet_the_minimum` in the same file |
+| Process IO rates | #104 | `apply_io_rates_matches_by_pid_and_start_only` in `crates/ebbtop-agent/src/metrics.rs`; `view::io_rate` in `crates/ebbtop-core/src/view.rs` |
 
 ## What's new in this version
 
-Applies to the **0.4.4** submission (the Store currently serves 0.4.1, read
-from the catalog). Partner Center's What's new field takes 1500 characters;
-the block below is 1217. It merges 0.4.2 and 0.4.3, because the Store jumps
-0.4.1 straight to 0.4.4 and a reader needs both. Agent, installer and
-release-tooling changes stay out by the rule below.
+Applies to the **0.5.0** submission. Partner Center's What's new field takes
+1500 characters. The block below is 986 characters.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -284,14 +293,15 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.4.1: dialogs take the keyboard, connections you can rely on, and clearer workload numbers.
+New since 0.4.4: dashboard readings for screen readers and clearer text in the dark theme.
 
-- Dialogs take the keyboard when they open. The kill confirmation focuses its first button, which was 84 Tab presses away behind the process table; Settings focuses its active tab, so Tab reaches its controls instead of walking the dashboard behind it.
-- Save accepts only what Test tested. Change a name, address or token after a green Test and Save stays locked until you test the new values. A Test that finishes after you have moved on is discarded, not announced for a host you are no longer looking at.
-- Your saved token survives an upgrade. It is read back on launch, and a blank Save on the Connection tab no longer puts it at risk.
-- Every place that takes a credential now names the transport beside it. Monitoring is plain unencrypted ws:// in this build, so the app says the agent belongs on a VPN or tailnet and warns what a shared network exposes.
-- The Workloads total says what it sums. The roll-up is labelled as a sum of process memory, so it is not mistaken for a container's own memory.
-- Clicking a workload name opens the process table filtered to that workload, instead of hiding the rows.
+- Dashboard readings. Screen readers can read the resource gauges and CPU percentages in the process table.
+- Dark-theme contrast. Secondary text is easier to read on the status bar and in striped table rows.
+- Older connection settings. The app preserves the saved credential when it migrates the original default connection.
+- Keyboard operation. Arrow and Page keys move the pane splitter, and tabbing to a pane title scrolls its values into view at 150-200% zoom.
+- Focus and announcements. Rows, titles and the splitter show a visible focus frame, and connection or kill-result changes are announced to screen readers.
+- Pointer targets. Buttons, drop-downs, text fields, headers and table rows now measure at least 24 pixels high.
+- Process IO rates. Linux agents report per-process disk read and write rates in wide-window columns; an unreadable counter shows as unavailable, never zero.
 ```
 
 ## How these lengths were measured
@@ -319,11 +329,24 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 1217, zh-CN 434, zh-TW 452 characters against the 1500 limit,
+Measured: en-US 986, zh-CN 370, zh-TW 388 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
 ## Previous releases (kept for the record)
+
+### 0.4.4
+
+```
+New since 0.4.1: dialogs take the keyboard, connections you can rely on, and clearer workload numbers.
+
+- Dialogs take the keyboard when they open. The kill confirmation focuses its first button, which was 84 Tab presses away behind the process table; Settings focuses its active tab, so Tab reaches its controls instead of walking the dashboard behind it.
+- Save accepts only what Test tested. Change a name, address or token after a green Test and Save stays locked until you test the new values. A Test that finishes after you have moved on is discarded, not announced for a host you are no longer looking at.
+- Your saved token survives an upgrade. It is read back on launch, and a blank Save on the Connection tab no longer puts it at risk.
+- Every place that takes a credential now names the transport beside it. Monitoring is plain unencrypted ws:// in this build, so the app says the agent belongs on a VPN or tailnet and warns what a shared network exposes.
+- The Workloads total says what it sums. The roll-up is labelled as a sum of process memory, so it is not mistaken for a container's own memory.
+- Clicking a workload name opens the process table filtered to that workload, instead of hiding the rows.
+```
 
 ### 0.4.2
 
@@ -659,31 +682,29 @@ text, headings, buttons, warnings, the connection badges and the selected row
 meet WCAG 2.2 AA contrast on all three. On the default dark theme the selection
 fill (#2a6d8f) is 3.09:1 against a panel, above the 3:1 non-text minimum, and
 its cell text is white at 5.70:1 (light: 6.69:1 and 6.69:1; high contrast:
-3.48:1 and 5.57:1). Also on the default dark theme, two pairs of secondary grey
-text sit just under the bar (4.3-4.4:1); the light and high-contrast themes
-clear them. A theme file can be edited by hand for anything else, and it is not
+3.48:1 and 5.57:1). Secondary grey text clears AA on the default dark theme
+too (4.56:1 and 4.67:1 on its two tightest surfaces); the light and
+high-contrast themes clear it by wider margins. A theme file can be edited by hand for anything else, and it is not
 contrast-checked — the app says so where the theme is chosen.
 
 Language: the interface is available in English, Simplified Chinese and
 Traditional Chinese, chosen in Settings > Display and remembered between
 launches.
 
-Known limitations, stated rather than glossed over: the process table's rows are
-not yet announced individually by screen readers (the row data is read cell by
-cell), the painted resource gauges (per-core CPU, memory/swap/disk totals, GPU
-and network values) are not yet exposed to screen readers, and at 150-200% zoom
-the memory and disk panes keep some values below the visible area, where only a
-mouse-wheel scroll reaches them. A change of state (a connection going STALE, a
-kill being refused) is not announced automatically, and no language hint is
-passed to the screen reader, so a reader may use the wrong voice for Chinese
-text. Controls are drawn compact: buttons, drop-downs and table rows are about
-20 to 22 pixels high, under the 24-pixel pointer target WCAG 2.2 asks for, so
-this app does not claim that criterion. Each limitation above is a recorded gap
+Known limitations, stated rather than glossed over: at 150-200% zoom
+some values start below the visible area until the pane is tabbed to or
+scrolled. Screen-reader language hints are partial: the app's own nodes
+(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
+do not set it yet, so some Chinese text may be read with the wrong
+voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+buttons, drop-downs, text fields, pane titles, table headers and table
+rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant" or "screen-reader
-friendly": A-1 and A-2 make a blanket claim false.
+friendly": the remaining known limitation (only partial language hints to
+screen readers) makes a blanket claim false.
 
 ## Notes for certification
 
@@ -745,7 +766,7 @@ linux, macos, apple silicon, system monitor, process monitor, btop, homelab
 
 | Field | Value |
 |---|---|
-| Support contact | `kyler@ebbwater.net` (owner inbox; change if it moves) |
+| Support contact | `hello@ebbwater.net` (role address; change if it moves) |
 | Website | `https://ebbwater.net/ebbtop` |
 | Privacy policy | `https://ebbwater.net/ebbtop/privacy.html` |
 | License | MIT (`LICENSE` in the repository) |

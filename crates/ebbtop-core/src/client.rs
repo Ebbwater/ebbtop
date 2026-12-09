@@ -239,7 +239,7 @@ pub const AGENT_TOKEN_HEX_LEN: usize = 64;
 
 /// Normalize what the user typed into a full `ws(s)://host:port/path` URL.
 ///
-/// Accepts a bare hostname/IP (`k-server`), `host:port`, or a full URL.
+/// Accepts a bare hostname/IP (`host-a`), `host:port`, or a full URL.
 /// Missing scheme defaults to `ws://`, missing port to [`AGENT_PORT`],
 /// and an empty/`/` path to `/ws`. An explicit `wss://`, port, or path is
 /// kept. Leading/trailing whitespace is ignored.

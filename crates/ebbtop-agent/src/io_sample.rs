@@ -1,7 +1,8 @@
 //! Sampling loop for the issue-57 prototype.
 //!
-//! Not part of the served wire path: `ebbtop-agent --io-sample <secs>` runs this
-//! loop and prints one JSON object per tick. It exists so the writer-versus-idle
+//! Diagnostic loop behind `ebbtop-agent --io-sample <secs>`; the served
+//! path samples the same counters at 5s cadence (see
+//! `metrics::merge_io_rates`). It exists so the writer-versus-idle
 //! experiment can be run on the real host under the real service restrictions,
 //! and so the collector's own cost can be measured with the same code that would
 //! collect the counters.

@@ -23,7 +23,7 @@ RestrictRealtime=yes
 # ProtectHostname=yes is deliberately NOT set here, and it does NOT cost the
 # agent nothing. It puts a user service in a private user namespace with a
 # 1-uid map, and the kernel's per-PID /proc/<pid>/io check is namespace-wide
-# rather than uid-wide. Measured on k-server, 2026-12-05, opening
+# rather than uid-wide. Measured on the reference host, 2026-12-05, opening
 # /proc/<pid>/io for every pid: 309 of 586 readable from a plain shell, 1 of
 # 587 under this directive set WITH ProtectHostname (the agent's own), 310 of
 # 587 without it. It also blocks rootless podman: `podman ps -a --format json`
@@ -36,7 +36,7 @@ RestrictRealtime=yes
 # A systemd user manager inside a nested namespace has CapEff=0000000800000000
 # (cap_wake_alarm only) and cannot alter the capability bounding set. Both
 # directives ask it to, so exec fails with status=218/CAPABILITIES before the
-# agent starts and the unit restart-loops. Measured on k-server, 2026-11-28.
+# agent starts and the unit restart-loops. Measured on the reference host, 2026-11-28.
 # The installer also probes the unit and keeps the previous one on hosts that
 # refuse any directive below, so an upgrade cannot leave a stopped agent.
 

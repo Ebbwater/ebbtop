@@ -19,8 +19,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -318,6 +320,125 @@ def preflight(
     if result.returncode != 0:
         raise PublishError(f"MSIX verifier failed for {msix.name}")
     return msix, actual
+
+
+def stage(
+    artifact_dir: Path,
+    dest: Path,
+    tag: str,
+    *,
+    verifier: str = VERIFIER,
+    expect_commit: str | None = None,
+    expect_sha256: str | None = None,
+) -> tuple[Path, str]:
+    """Stage the Store package out of an assembled release directory.
+
+    The release directory is not a Store package directory. `assemble.sh` puts
+    the Windows `BUILD` marker and the MSIX's `BUILD.msix` in the same place, so
+    handing that directory to `preflight()` finds two `.msix` files and reads the
+    Windows marker's `commit x86_64` line. This adapter is the one thing between
+    an assembled set and `preflight()`: it copies exactly the package, the
+    package's `.sha256` sidecar, and `BUILD.msix` renamed to `BUILD` into a fresh
+    private directory, checks the marker and the digest before copying anything,
+    then runs the REAL preflight on the staged bytes. The preflight is mandatory,
+    so a caller cannot skip it to claim a durable intent first.
+
+    `expect_sha256` pins the digest the release receipt names: a package that
+    differs from the receipt is refused here, not after an intent exists.
+
+    Returns the staged package path and its sha256. Nothing is written when a
+    check refuses.
+    """
+    source = Path(artifact_dir)
+    dest = Path(dest)
+    version = expected_version(tag)
+    name = f"EbbTop-{tag[1:]}-x64.msix"
+
+    msix_files = [p for p in sorted(source.glob("*.msix")) if p.name != "BUILD.msix"]
+    if len(msix_files) != 1:
+        raise PublishError(
+            f"expected exactly one .msix in {source}, found {len(msix_files)}"
+        )
+    msix = msix_files[0]
+    if msix.name != name:
+        raise PublishError(
+            f"the assembled set carries {msix.name!r}, expected {name!r} for {tag}"
+        )
+
+    marker = source / "BUILD.msix"
+    if not marker.is_file():
+        raise PublishError(f"missing BUILD.msix marker in {source}")
+    # Parse the MSIX marker as bytes, in place: the digest and version checks
+    # below are on the MSIX's own stamp, never the Windows BUILD beside it.
+    marker_fields: dict[str, str] = {}
+    for line in marker.read_text(encoding="utf-8").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            marker_fields[parts[0]] = parts[1].strip()
+    if not marker_fields.get("version"):
+        raise PublishError(f"BUILD.msix in {source} names no version")
+    if marker_fields["version"] != tag[1:]:
+        raise PublishError(
+            f"BUILD.msix names version {marker_fields['version']!r}, "
+            f"expected {tag[1:]!r}"
+        )
+    stamped_msix = marker_fields.get("msix")
+    if stamped_msix is not None and stamped_msix != version:
+        raise PublishError(
+            f"BUILD.msix names MSIX version {stamped_msix!r}, expected {version!r}"
+        )
+    if expect_commit is not None and marker_fields.get("commit") != expect_commit[:7]:
+        raise PublishError(
+            f"BUILD.msix names commit {marker_fields.get('commit')!r}, "
+            f"expected {expect_commit[:7]!r}"
+        )
+
+    sidecar = source / (msix.name + ".sha256")
+    if not sidecar.is_file():
+        raise PublishError(f"missing digest file for {msix.name}")
+    match = DIGEST_RE.fullmatch(sidecar.read_text(encoding="utf-8").strip())
+    if match is None:
+        raise PublishError(f"malformed digest line for {msix.name}")
+    digest, named = match.group(1).lower(), match.group(2)
+    if named != msix.name:
+        raise PublishError(f"digest line names {named!r}, expected {msix.name!r}")
+    actual = hashlib.sha256(msix.read_bytes()).hexdigest()
+    if digest != actual:
+        raise PublishError(f"digest mismatch for {msix.name}")
+    if expect_sha256 is not None and actual != expect_sha256.lower():
+        # Nothing has been claimed yet, so a package that is not the one the
+        # release receipt names cannot authorise a Store submission.
+        raise PublishError(
+            f"the release receipt names {expect_sha256[:12]!r}, "
+            f"but {msix.name} is {actual[:12]!r}"
+        )
+
+    if dest.exists():
+        raise PublishError(f"{dest} already exists; the staging directory must be fresh")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Stage into a private sibling and publish it with one rename, so a refusal
+    # (including the verifier's) leaves no directory behind at all.
+    staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}-staging-", dir=dest.parent))
+    try:
+        shutil.copy2(msix, staging / msix.name)
+        shutil.copy2(sidecar, staging / sidecar.name)
+        # The MSIX marker becomes the staged BUILD, under that exact name:
+        # preflight reads `BUILD`, and the Windows marker is not copied at all.
+        shutil.copy2(marker, staging / "BUILD")
+
+        staged, staged_digest = preflight(
+            staging, tag, verifier, expect_commit=expect_commit
+        )
+        if staged_digest != actual:
+            raise PublishError(f"staged digest for {msix.name} changed during staging")
+        staged.chmod(0o755)
+        for member in staging.iterdir():
+            member.chmod(0o644)
+        os.replace(staging, dest)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return dest / msix.name, staged_digest
 
 
 def _redact(text: str, creds: CredentialSet) -> str:
@@ -970,11 +1091,175 @@ def publish(
     return report
 
 
+# ---------------------------------------------------------------------------
+# Status and catalog readback
+# ---------------------------------------------------------------------------
+# The four states a release can be in on the Store side, kept apart on purpose.
+# A product-level "Certification" cannot identify a release; only the served
+# catalog version can say that THIS version is live.
+LIVE = "LIVE"
+PENDING_CERTIFICATION = "PENDING_CERTIFICATION"
+CATALOG_FAILED = "FAILED"
+UNVERIFIED_CATALOG = "UNVERIFIED_CATALOG"
+
+CATALOG_URL = (
+    "https://displaycatalog.mp.microsoft.com/v7.0/products/{product}"
+    "?market=US&languages=en-us&fieldsTemplate=Details"
+)
+PACKAGE_FULL_NAME_RE = re.compile(
+    r"^(?P<name>.+)_(?P<version>\d+\.\d+\.\d+\.\d+)_(?P<arch>[^_]+)_"
+)
+
+
+@dataclass(frozen=True)
+class CatalogReading:
+    """The served catalog version for a product, or why it could not be read."""
+
+    state: str
+    version: str = ""
+    detail: str = ""
+
+    def __str__(self) -> str:
+        if self.version:
+            return f"{self.state} (catalog version {self.version})"
+        return f"{self.state} ({self.detail or 'no version in the catalog response'})"
+
+
+def catalog_versions(payload: dict) -> list[str]:
+    """Every package version the display catalog serves for a product.
+
+    The display catalog has no stable `PackageVersion` field: it publishes the
+    four-part version inside `PackageFullName` (and sometimes a dotted
+    `Version`). Both shapes are read; a response with neither raises, so
+    "cannot read" is never reported as "not published".
+    """
+    product = payload.get("Product")
+    if not isinstance(product, dict):
+        raise ValueError("catalog response has no Product object")
+    availabilities = product.get("DisplaySkuAvailabilities")
+    if availabilities is None:
+        raise ValueError("catalog response has no DisplaySkuAvailabilities list")
+    versions: list[str] = []
+    for availability in availabilities:
+        sku = (availability or {}).get("Sku") or {}
+        for package in (sku.get("Properties") or {}).get("Packages") or []:
+            if not isinstance(package, dict):
+                continue
+            full = str(package.get("PackageFullName") or "")
+            match = PACKAGE_FULL_NAME_RE.match(full)
+            if match:
+                versions.append(match.group("version"))
+                continue
+            dotted = str(package.get("Version") or "")
+            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", dotted):
+                versions.append(dotted)
+    if not versions:
+        raise ValueError("catalog response carries no readable package version")
+    return versions
+
+
+def classify_catalog(payload: dict, version: str) -> CatalogReading:
+    """Compare the served catalog version with the version this release names."""
+    try:
+        versions = catalog_versions(payload)
+    except ValueError as e:
+        return CatalogReading(UNVERIFIED_CATALOG, detail=str(e))
+    partial = {tuple(v.split(".")[:3]) for v in versions if v}
+    want = tuple(version.split(".")[:3])
+    if want in partial:
+        return CatalogReading(LIVE, version=".".join(want))
+    served = ", ".join(sorted(versions))
+    if any(tuple(v.split(".")[:3]) > want for v in versions):
+        # A NEWER version is served: this release's receipt cannot claim it.
+        return CatalogReading(
+            CATALOG_FAILED,
+            detail=f"catalog serves {served}, newer than {version}",
+        )
+    return CatalogReading(
+        PENDING_CERTIFICATION,
+        detail=f"catalog serves {served}, not yet {version}",
+    )
+
+
+def fetch_catalog(product_id: str, timeout: int = 30) -> dict:
+    """Read the public display catalog. No credential, no Store API, GET only."""
+    import urllib.error
+    import urllib.request
+
+    url = CATALOG_URL.format(product=product_id)
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+        raise PublishError(f"cannot read the public display catalog: {e}") from e
+
+
+def report_status(args) -> int:
+    """`--check-status` / `--catalog-only`: read state, print it, change nothing."""
+    if args.catalog_only:
+        return report_catalog(args)
+
+    creds = require_credentials(os.environ)
+    _run_cli(_reconfigure_command(args.cli, creds), "reconfigure", creds=creds)
+    reading = parse_status(
+        _run_cli(
+            [*_cli_argv(args.cli), "submission", "status", args.product_id],
+            "submission status",
+            creds=creds,
+        )
+    )
+    # The machine-readable line the store guard consumes. The outcome is the
+    # wrapper's own vocabulary (ACCEPTED / FAILED / NOT_SUBMITTED / UNREADABLE),
+    # so no caller re-derives it from a status word.
+    print(f"CHECK_STATUS {reading.outcome} {reading.status}".rstrip())
+    if args.catalog_version:
+        catalog = classify_catalog(fetch_catalog(args.product_id), args.catalog_version)
+        print(f"CHECK_CATALOG {catalog.state} {catalog.version} {catalog.detail}".rstrip())
+    return 0 if reading.outcome in (ACCEPTED, FAILED, NOT_SUBMITTED) else 1
+
+
+def report_catalog(args) -> int:
+    """Print the served catalog version for a product. Public GET, no credentials."""
+    if not args.catalog_version:
+        print("CATALOG FAILED: --catalog-version is required", file=sys.stderr)
+        return 2
+    try:
+        catalog = classify_catalog(
+            fetch_catalog(args.product_id), args.catalog_version
+        )
+    except PublishError as e:
+        print(f"CATALOG UNVERIFIED_CATALOG {e}", file=sys.stderr)
+        return CATALOG_EXIT[UNVERIFIED_CATALOG]
+    print(f"CATALOG {catalog.state} {catalog.version} {catalog.detail}".rstrip())
+    return CATALOG_EXIT[catalog.state]
+
+
+# Distinct exit codes, so a workflow can branch without parsing text.
+CATALOG_EXIT = {
+    LIVE: 0,
+    UNVERIFIED_CATALOG: 4,
+    PENDING_CERTIFICATION: 5,
+    CATALOG_FAILED: 6,
+}
+
+
 def main(argv: list[str]) -> int:
     """CLI entry point: local-only checks, then a guarded Store submission."""
     parser = argparse.ArgumentParser(description="Publish the EbbTop MSIX to the Store")
-    parser.add_argument("--artifact-dir", required=True, type=Path)
-    parser.add_argument("--tag", required=True)
+    parser.add_argument("--artifact-dir", required=False, type=Path)
+    parser.add_argument(
+        "--stage-to",
+        default=None,
+        type=Path,
+        help="stage the Store package out of --artifact-dir into this fresh "
+             "directory and run the preflight; no Store call",
+    )
+    parser.add_argument(
+        "--msix-sha256",
+        default=None,
+        help="with --stage-to: the digest the release receipt names",
+    )
+    parser.add_argument("--tag", required=False)
     parser.add_argument("--product-id", default=DEFAULT_PRODUCT_ID)
     parser.add_argument("--cli", default="msstore")
     parser.add_argument(
@@ -986,7 +1271,51 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--listing-source", default=None, type=Path)
     parser.add_argument("--art-root", default=None, type=Path)
+    parser.add_argument(
+        "--check-status",
+        action="store_true",
+        help="read the current submission status and exit; no artifact, no mutation",
+    )
+    parser.add_argument(
+        "--catalog-only",
+        action="store_true",
+        help="read the public display catalog version only; no credentials",
+    )
+    parser.add_argument(
+        "--catalog-version",
+        default=None,
+        help="with --check-status/--catalog-only: the served version to confirm",
+    )
     args = parser.parse_args(argv)
+
+    if args.stage_to is not None:
+        # The adapter mode: no Store credential is read and no CLI is run, so a
+        # staging failure can never precede (or be mistaken for) a submission.
+        if not args.tag:
+            print("STAGE FAILED: --tag is required", file=sys.stderr)
+            return 2
+        if args.artifact_dir is None:
+            print("STAGE FAILED: --artifact-dir is required to stage", file=sys.stderr)
+            return 2
+        try:
+            path, digest = stage(
+                args.artifact_dir, args.stage_to, args.tag,
+                expect_commit=args.expect_commit,
+                expect_sha256=args.msix_sha256,
+            )
+        except PublishError as e:
+            print(f"STAGE FAILED: {e}", file=sys.stderr)
+            return 1
+        print(f"STAGED {path} {digest}")
+        return 0
+    if args.catalog_only or args.check_status:
+        return report_status(args)
+    if not args.tag:
+        print("PUBLISH FAILED: --tag is required", file=sys.stderr)
+        return 2
+    if args.artifact_dir is None:
+        print("PUBLISH FAILED: --artifact-dir is required to publish", file=sys.stderr)
+        return 2
 
     try:
         report = publish(

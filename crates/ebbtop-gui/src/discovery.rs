@@ -716,7 +716,7 @@ mod tests {
         *sink.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
     }
 
-    const FIXTURE_REPLY: &[u8] = br#"{"ebbtop_discovery":1,"name":"k-server","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","port":45976}"#;
+    const FIXTURE_REPLY: &[u8] = br#"{"ebbtop_discovery":1,"name":"host-lab","agent_version":"0.2.8","nonce":"00112233445566778899aabbccddeeff","port":45976}"#;
 
     /// A 64-hex token shape, built at run time so no compile-time literal in
     /// this file is a credential-shaped string.
@@ -736,7 +736,7 @@ mod tests {
             "one responder must produce one row: {found:?}"
         );
         let a = &found[0];
-        assert_eq!(a.name, "k-server");
+        assert_eq!(a.name, "host-lab");
         assert_eq!(a.agent_version, "0.2.8");
         assert_eq!(a.addr, "127.0.0.1");
         assert_eq!(a.port, 45976);
@@ -745,7 +745,7 @@ mod tests {
         // renders them as separate labels; the fields are what it reads).
         assert_eq!(
             (a.name.as_str(), a.agent_version.as_str(), a.host(), a.port),
-            ("k-server", "0.2.8", "127.0.0.1".to_string(), 45976)
+            ("host-lab", "0.2.8", "127.0.0.1".to_string(), 45976)
         );
     }
 
@@ -819,13 +819,13 @@ mod tests {
             200,
             "OK",
             format!(
-                r#"{{"token":"{token}","host":"k-server","agent_version":"0.2.8","nonce":"n","scope":"read_only"}}"#
+                r#"{{"token":"{token}","host":"host-lab","agent_version":"0.2.8","nonce":"n","scope":"read_only"}}"#
             ),
         );
         let url = format!("http://{addr}/pair");
         let out = exchange_blocking(&url, "123456", Some("wizard".into()), "fallback")
             .expect("fixture must pair");
-        assert_eq!(out.host, "k-server");
+        assert_eq!(out.host, "host-lab");
         assert_eq!(out.scope, "read_only");
         assert_eq!(out.token, token);
 

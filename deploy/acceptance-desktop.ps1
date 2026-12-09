@@ -69,7 +69,7 @@ Write-Host "btop's default CPU% is the share of the whole machine, like EbbTop."
 Write-Host "If you use top instead, its per-process %CPU is per core: divide by 12"
 Write-Host "threads (for example 240% in top is 20% the way EbbTop shows it)."
 Write-Host "Or run the scripted check on the agent host:"
-Write-Host "  ~/ebbtop/deploy/acceptance-kserver.sh 30"
+Write-Host "  ~/ebbtop/deploy/acceptance-agent.sh 30"
 Write-Host "Pass: total CPU and memory within 5 points of EbbTop, and EbbTop sorted"
 Write-Host "by CPU% shows the same top process name and PID as btop."
 

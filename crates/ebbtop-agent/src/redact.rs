@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn leaves_ordinary_arguments_alone() {
-        let cmd = "sleep 30 --port 8080 -p 5432 --user=kyler";
+        let cmd = "sleep 30 --port 8080 -p 5432 --user=svc-user";
         assert_eq!(redact_secrets(cmd), cmd);
     }
 

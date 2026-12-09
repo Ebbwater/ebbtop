@@ -33,6 +33,7 @@ from deploy.windows.msix.store_publish import (
     preflight,
     publish,
     require_credentials,
+    stage,
     submission_id,
 )
 
@@ -1233,6 +1234,149 @@ class PublishTests(unittest.TestCase):
         ])
         self.assertEqual(result, 1)
         self.assertIn("PUBLISH FAILED", self.stderr())
+
+
+class StageStoreArtifactTests(unittest.TestCase):
+    """The workflow submits a staged directory, never the assembled release one.
+
+    An assembled release directory holds the Windows BUILD next to the MSIX's
+    BUILD.msix, so `store_publish.preflight` counted BUILD.msix as a second
+    package and read the Windows marker. The adapter must stage exactly the
+    package, its digest sidecar, and BUILD.msix AS BUILD into a fresh private
+    directory, and it must run the real preflight before anything can claim a
+    durable intent.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.src = self.root / "release"
+        self.src.mkdir()
+        self.out = self.root / "store-package"
+        self.verifier_log = self.root / "verifier.log"
+
+    def payload(self, version="0.5.0", commit="b911b73"):
+        msix = self.src / f"EbbTop-{version}-x64.msix"
+        data = b"staged msix bytes\n"
+        msix.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        (self.src / (msix.name + ".sha256")).write_text(
+            f"{digest}  {msix.name}\n", encoding="utf-8")
+        (self.src / "BUILD.msix").write_text(
+            f"version {version}\nmsix {version}.0\nidentity Ebbwater.EbbTop\n"
+            f"commit {commit}\n", encoding="utf-8")
+        # The real assembled set also carries the Windows BUILD. Its presence is
+        # the finding: it must never be the marker the Store package is read for.
+        (self.src / "BUILD").write_text(
+            f"version {version}\ncommit {commit}\ntarget x86_64\n", encoding="utf-8")
+        return msix, data, digest
+
+    def verifier(self, code=0):
+        script = self.root / "fake-verifier.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"log = Path({str(self.verifier_log)!r})\n"
+            "with log.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(' '.join(sys.argv) + '\\n')\n"
+            f"raise SystemExit({code})\n",
+            encoding="utf-8",
+        )
+        return str(script)
+
+    def test_it_stages_exactly_the_package_sidecar_and_msix_marker(self):
+        msix, data, digest = self.payload()
+        path, got = stage(self.src, self.out, "v0.5.0", verifier=self.verifier(),
+                          expect_commit="b911b73" + "0" * 33)
+        self.assertEqual(path.name, msix.name)
+        self.assertEqual(got, digest)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         sorted(["BUILD", msix.name, msix.name + ".sha256"]))
+        # BUILD is the MSIX marker, not the Windows one assembled beside it.
+        build = (self.out / "BUILD").read_text(encoding="utf-8")
+        self.assertIn("msix 0.5.0.0", build)
+        self.assertNotIn("target x86_64", build)
+        self.assertEqual((self.out / msix.name).read_bytes(), data)
+        # The real preflight ran, on the staged directory, and the verifier was
+        # the injected one so this test stays offline.
+        self.assertIn("--expect-version", self.verifier_log.read_text(encoding="utf-8"))
+
+    def test_it_refuses_a_missing_msix_marker(self):
+        self.payload()
+        (self.src / "BUILD.msix").unlink()
+        with self.assertRaises(PublishError) as caught:
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0))
+        self.assertIn("BUILD.msix", str(caught.exception))
+        self.assertFalse(self.out.exists(), "a refusal must stage nothing")
+
+    def test_it_refuses_a_malformed_msix_marker(self):
+        self.payload()
+        (self.src / "BUILD.msix").write_text("this is not a build marker\n",
+                                             encoding="utf-8")
+        with self.assertRaises(PublishError) as caught:
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0))
+        self.assertIn("version", str(caught.exception))
+        self.assertFalse(self.out.exists())
+
+    def test_it_refuses_a_second_package(self):
+        self.payload()
+        (self.src / "EbbTop-0.4.9-x64.msix").write_bytes(b"older package\n")
+        with self.assertRaises(PublishError) as caught:
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0))
+        self.assertIn("exactly one .msix", str(caught.exception))
+        self.assertFalse(self.out.exists())
+
+    def test_it_refuses_a_package_named_for_another_version(self):
+        self.payload()
+        (self.src / "EbbTop-0.5.0-x64.msix").rename(
+            self.src / "EbbTop-0.5.1-x64.msix")
+        sidecar = self.src / "EbbTop-0.5.1-x64.msix.sha256"
+        (self.src / "EbbTop-0.5.0-x64.msix.sha256").rename(sidecar)
+        sidecar.write_text(sidecar.read_text().replace("EbbTop-0.5.0-x64.msix",
+                                                      "EbbTop-0.5.1-x64.msix"),
+                           encoding="utf-8")
+        with self.assertRaises(PublishError) as caught:
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0))
+        self.assertIn("EbbTop-0.5.0-x64.msix", str(caught.exception))
+        self.assertFalse(self.out.exists())
+
+    def test_it_refuses_a_wrong_digest_sidecar(self):
+        self.payload()
+        (self.src / "EbbTop-0.5.0-x64.msix.sha256").write_text(
+            "0" * 64 + "  EbbTop-0.5.0-x64.msix\n", encoding="utf-8")
+        with self.assertRaises(PublishError) as caught:
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0))
+        self.assertIn("digest mismatch", str(caught.exception))
+        self.assertFalse(self.out.exists())
+
+    def test_it_refuses_a_digest_that_differs_from_the_receipt(self):
+        _msix, _data, digest = self.payload()
+        with self.assertRaises(PublishError) as caught:
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0),
+                  expect_sha256="f" * 64)
+        self.assertIn("receipt", str(caught.exception))
+        self.assertFalse(self.out.exists())
+        # And the receipt's digest, when it is the right one, is accepted.
+        path, got = stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0),
+                          expect_sha256=digest)
+        self.assertEqual(got, digest)
+
+    def test_it_refuses_a_verifier_failure_before_staging(self):
+        self.payload()
+        with self.assertRaises(PublishError):
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(1))
+        self.assertFalse(self.out.exists())
+
+    def test_it_refuses_an_existing_destination(self):
+        self.payload()
+        self.out.mkdir()
+        (self.out / "stale").write_bytes(b"stale\n")
+        with self.assertRaises(PublishError) as caught:
+            stage(self.src, self.out, "v0.5.0", verifier=self.verifier(0))
+        self.assertIn("fresh", str(caught.exception))
+        self.assertEqual([p.name for p in self.out.iterdir()], ["stale"])
 
 
 if __name__ == "__main__":

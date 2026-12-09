@@ -55,7 +55,9 @@ jobs:
           cargo test --locked --target aarch64-apple-darwin -p ebbtop-agent -p ebbtop-core --no-default-features -- --skip a_broadcast_probe_reaches_an_all_interfaces_socket
 
       - name: Release build (agent, no GPU)
-        run: cargo build --release --locked --target aarch64-apple-darwin -p ebbtop-agent --no-default-features
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/build/ebbtop --remap-path-prefix=$(rustc --print sysroot)=/rust"
+          cargo build --release --locked --target aarch64-apple-darwin -p ebbtop-agent --no-default-features
 
       - name: Package the Apple Silicon archive
         run: bash deploy/macos/package-agent.sh

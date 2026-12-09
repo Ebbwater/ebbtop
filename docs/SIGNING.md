@@ -441,9 +441,14 @@ chain). `workflow_dispatch` on `windows-build.yml` builds and certifies only, an
 run is **not** published: `store-publish.yml` skips, with a notice, any run
 that was not a tag push (even one dispatched on a tag ref). The manual fallback, when a chained run
 does not appear, is to dispatch `store-publish.yml` with the id of the **tag
-push** `windows-build` run. `dry_run` defaults to true
-there, which prints the planned commands with every credential redacted and
-makes no Store call.
+push** `windows-build` run. `dry_run` defaults to true there, and it is the
+guard's own `--diagnose` mode: the same receipt binding, submission-status read
+and ledger read a live attempt performs, then the decision it would take, printed
+as `DIAGNOSE WOULD_SUBMIT …` (or the STOP it hit), with **no intent claimed, no
+result written and no Store call**. A diagnostic still exits non-zero on a
+refusal, so it cannot report a clean run over a STOP. There is no separate
+"print the plan" code path: a rehearsal that took a different route would prove
+nothing about the one that mutates.
 
 To turn it on, in this order:
 
@@ -461,7 +466,7 @@ To turn it on, in this order:
 4. Dispatch `store-publish.yml` against the last release run with `dry_run` on
    (the default) to see the planned commands. Then cut the next real `v*` tag.
 
-The k-server Arc identity is not used for Store publishing. Rollback: delete the
+No Azure Arc identity is used for Store publishing. Rollback: delete the
 pending submission in Partner Center or with
 `msstore submission delete 9PJJXH1SBQ23 --no-confirm`. Setting
 `STORE_PUBLISH_ENABLED` to anything other than `true`, or removing the

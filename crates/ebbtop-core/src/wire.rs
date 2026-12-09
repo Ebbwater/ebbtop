@@ -165,11 +165,20 @@ pub struct Process {
     #[prost(uint64, tag = "7")]
     pub start_time_ms: u64,
     /// ebbtop: cgroup path the process runs in, e.g.
-    /// "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service/libpod-payload-<id>".
+    /// "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service/libpod-payload-<id>".
     /// Empty on a legacy agent or a platform without cgroups. The client
     /// decides how to group; see `view::workload_key`.
     #[prost(string, tag = "8")]
     pub cgroup: String,
+    /// ebbtop: block-layer read bytes/sec over the agent's last IO
+    /// window (5s cadence). Absent = unavailable (unreadable counter,
+    /// first sample, counter reset, or a pre-IO agent), never zero.
+    #[prost(optional, uint64, tag = "9")]
+    pub io_read_bps: Option<u64>,
+    /// ebbtop: block-layer write bytes/sec, same window and absence
+    /// semantics as `io_read_bps`.
+    #[prost(optional, uint64, tag = "10")]
+    pub io_write_bps: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -438,7 +447,7 @@ mod tests {
     }
 
     const METRICS: &str = r#"{"sampled_at_ms":1762500000123,"cpu_total":12.5,"cpu_per_core":[10.0,15.0],
-      "mem_total":1000,"mem_used":250,"swap_total":0,"swap_used":0,"hostname":"k-server",
+      "mem_total":1000,"mem_used":250,"swap_total":0,"swap_used":0,"hostname":"host-lab",
       "cpu_temp_c":null,"disks":[],"networks":[{"name":"eth0","received":10,"transmitted":20}],
       "top_processes":[],"gpus":null}"#;
 
@@ -682,11 +691,13 @@ mod tests {
                 name: "btop".into(),
                 cpu_usage: 3.5,
                 mem_bytes: 4096,
-                user: "kyler".into(),
+                user: "svc-user".into(),
                 state: "Sleeping".into(),
                 start_time_ms: 1_700_000_002_500,
-                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/davy-pg.service"
+                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/atlas-db.service"
                     .into(),
+                io_read_bps: Some(1024),
+                io_write_bps: None,
             }],
             sampled_at_ms: 99,
         };
