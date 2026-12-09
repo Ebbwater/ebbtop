@@ -25,6 +25,7 @@ import re
 import shutil
 import stat
 import sys
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -327,7 +328,15 @@ def gh_main(root: Path, argv: list[str]) -> int:
         release = state.get("release")
         if release is None or release.get("tag_name") != bare.rsplit("/", 1)[-1]:
             return _fail("gh: Not Found (HTTP 404)", 404)
+        if release.get("draft"):
+            # Real GitHub: GET /releases/tags/{tag} serves PUBLISHED releases
+            # only. A draft answers 404 even to a push-access token.
+            return _fail("gh: Not Found (HTTP 404)", 404)
         return _emit(release)
+
+    if bare == f"repos/{repo}/releases" and method == "GET":
+        release = state.get("release")
+        return _emit([release] if release else [])
 
     if bare.startswith(f"repos/{repo}/releases/assets/") and method == "GET":
         asset_id = int(bare.rsplit("/", 1)[-1])
@@ -344,37 +353,9 @@ def gh_main(root: Path, argv: list[str]) -> int:
 
     if bare.startswith(f"repos/{repo}/releases/") and bare.endswith("/assets") \
             and method == "POST":
-        release = state.get("release") or {}
-        # repos/<owner>/<name>/releases/<id>/assets
-        release_id = bare.split("/")[4]
-        if str(release.get("id")) != release_id:
-            return _fail("gh: Not Found (HTTP 404)", 404)
-        if not release.get("draft"):
-            # Uploading to a published release is exactly the overwrite the
-            # contract forbids; the fake refuses it as GitHub does.
-            return _fail("gh: Validation Failed (HTTP 422): release is published", 422)
-        name = params.get("name", "")
-        if not name:
-            return _fail("gh: Validation Failed (HTTP 422): no name", 422)
-        if any(a["name"] == name for a in release["assets"]):
-            # GitHub refuses a duplicate asset name; it never overwrites.
-            return _fail("gh: Validation Failed (HTTP 422): asset exists", 422)
-        if not body:
-            return _fail("gh: Validation Failed (HTTP 422): no bytes", 422)
-        if name in state.get("fail_upload", []):
-            return _fail("gh: Server Error (HTTP 502)", 502)
-        digest = world.put_bytes(f"asset-{name}", body)
-        # A monotonic counter, never len(assets): a release that lost a member
-        # and gained it back must not reuse an id that now names another file.
-        state["next_asset_id"] = int(state.get("next_asset_id") or 5001)
-        asset_id = state["next_asset_id"]
-        state["next_asset_id"] = asset_id + 1
-        release["assets"].append(
-            {"id": asset_id, "name": name, "sha256": digest, "size": len(body)}
-        )
-        world.state = state
-        world.save()
-        return _emit({"id": asset_id, "name": name})
+        # Uploads are served by uploads.github.com (see curl_main), not by the
+        # REST host; calling them through `gh api` is a 404 in the field.
+        return _fail("gh: Not Found (HTTP 404)", 404)
 
     if bare.startswith(f"repos/{repo}/releases/") and method == "PATCH":
         release = state.get("release") or {}
@@ -427,6 +408,38 @@ def _gh_run_download(world: FakeWorld, state: dict, argv: list[str]) -> int:
     return 0
 
 
+def _upload_asset(world: FakeWorld, state: dict, release_id: str, name: str, body: bytes) -> int:
+    """What uploads.github.com does with a POST of asset bytes."""
+    release = state.get("release") or {}
+    if str(release.get("id")) != release_id:
+        return _fail("fake curl: Not Found (HTTP 404)", 22)
+    if not release.get("draft"):
+        # Uploading to a published release is exactly the overwrite the
+        # contract forbids; the fake refuses it as GitHub does.
+        return _fail("fake curl: Validation Failed (HTTP 422): release is published", 22)
+    if not name:
+        return _fail("fake curl: Validation Failed (HTTP 422): no name", 22)
+    if any(a["name"] == name for a in release["assets"]):
+        # GitHub refuses a duplicate asset name; it never overwrites.
+        return _fail("fake curl: Validation Failed (HTTP 422): asset exists", 22)
+    if not body:
+        return _fail("fake curl: Validation Failed (HTTP 422): no bytes", 22)
+    if name in state.get("fail_upload", []):
+        return _fail("fake curl: Server Error (HTTP 502)", 22)
+    digest = world.put_bytes(f"asset-{name}", body)
+    # A monotonic counter, never len(assets): a release that lost a member
+    # and gained it back must not reuse an id that now names another file.
+    state["next_asset_id"] = int(state.get("next_asset_id") or 5001)
+    asset_id = state["next_asset_id"]
+    state["next_asset_id"] = asset_id + 1
+    release["assets"].append(
+        {"id": asset_id, "name": name, "sha256": digest, "size": len(body)}
+    )
+    world.state = state
+    world.save()
+    return _emit({"id": asset_id, "name": name})
+
+
 def curl_main(root: Path, argv: list[str]) -> int:
     world = FakeWorld(root)
     state = world.load()
@@ -434,10 +447,22 @@ def curl_main(root: Path, argv: list[str]) -> int:
     url = ""
     output = None
     head_only = False
+    headers: list[str] = []
+    data_file = None
+    post = False
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg == "-o":
+        if arg == "-X":
+            post = argv[i + 1] == "POST"
+            i += 2
+        elif arg == "-H":
+            headers.append(argv[i + 1])
+            i += 2
+        elif arg == "--data-binary":
+            data_file = argv[i + 1]
+            i += 2
+        elif arg == "-o":
             output = argv[i + 1]
             i += 2
         elif arg == "-w":
@@ -454,6 +479,31 @@ def curl_main(root: Path, argv: list[str]) -> int:
             i += 1
         else:
             i += 1
+
+    if url.startswith("https://uploads.github.com/") and post:
+        # Real contract: needs auth and an explicit Content-Type.
+        auth = False
+        for h in headers:
+            if h.startswith("@") and "authorization:" in Path(h[1:]).read_text().lower():
+                auth = True
+        ctype = any(h.lower().startswith("content-type:") for h in headers)
+        if not auth or not ctype or not data_file or not data_file.startswith("@"):
+            return _fail("fake curl: 415 Unsupported Media Type or 401", 22)
+        path_q = url.split("uploads.github.com/", 1)[1]
+        path_only, _, query = path_q.partition("?")
+        match = re.fullmatch(
+            r"repos/" + re.escape(state["repo"]) + r"/releases/(\d+)/assets", path_only
+        )
+        if match is None:
+            return _fail("fake curl: 404", 22)
+        qs = dict(p.partition("=")[::2] for p in query.split("&") if p)
+        name = urllib.parse.unquote(qs.get("name", ""))
+        rc = _upload_asset(
+            world, state, match.group(1), name, Path(data_file[1:]).read_bytes()
+        )
+        if rc == 0:
+            sys.stdout.write("\n201")  # what `-w "\n%{http_code}"` appends
+        return rc
 
     if not url.startswith("https://github.com/") and not url.startswith(
         "https://displaycatalog"
