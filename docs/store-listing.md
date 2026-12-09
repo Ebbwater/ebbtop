@@ -263,10 +263,11 @@ Left out by the standing rule, because a Store user gets only the app:
 the packaged unit dropping `ProtectHostname` (#67), `--io-sample` (#57), and
 the Store checkout license fix (#52).
 
-Two things deliberately are **not** in this block. The dialog-focus change
+One thing deliberately is **not** in this block. The dialog-focus change
 from #70 is an accessibility fix with no visible feature to describe, and it
-ships with the statement below. The 24-pixel pointer-target limitation is a
-known limitation, so it belongs in that paragraph, not in What's new.
+ships with the statement below. (Pointer targets no longer belong in the
+limitations paragraph: they meet the 24-pixel minimum, as the statement
+below records.)
 
 ## What's new in this version
 

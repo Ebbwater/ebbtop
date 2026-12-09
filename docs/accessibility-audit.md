@@ -305,9 +305,10 @@ Click action when a screen reader is on. Their exact count (22 in the
 dashboard fixture) is pinned in the same test so a new sub-24
 interactive label cannot sneak in unmeasured.
 
-2.5.7 (Dragging Movements) *is* satisfied: the pane splitter is drag-only
-(A-8), but `Top height` in Settings → Display changes the same ratio without a
-drag, which is the alternative the criterion asks for.
+2.5.7 (Dragging Movements) *is* satisfied: the pane splitter is operated
+by keyboard as well as by pointer (A-8 below: arrow and Page keys move the
+same ratio with the same clamp), and `Top height` in Settings → Display
+changes the same ratio without a drag either.
 
 ### Resolved — focus has a visible, non-colour cue everywhere (A-7)
 
@@ -546,9 +547,9 @@ text, headings, buttons, warnings, the connection badges and the selected row
 meet WCAG 2.2 AA contrast on all three. On the default dark theme the selection
 fill (#2a6d8f) is 3.09:1 against a panel, above the 3:1 non-text minimum, and
 its cell text is white at 5.70:1 (light: 6.69:1 and 6.69:1; high contrast:
-3.48:1 and 5.57:1). Also on the default dark theme, two pairs of secondary grey
-text sit just under the bar (4.3-4.4:1); the light and high-contrast themes
-clear them. A theme file can be edited by hand for anything else, and it is not
+3.48:1 and 5.57:1). Secondary grey text clears AA on the default dark theme
+too (4.56:1 and 4.67:1 on its two tightest surfaces); the light and
+high-contrast themes clear it by wider margins. A theme file can be edited by hand for anything else, and it is not
 contrast-checked — the app says so where the theme is chosen.
 
 Language: the interface is available in English, Simplified Chinese and
