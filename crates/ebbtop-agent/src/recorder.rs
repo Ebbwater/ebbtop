@@ -371,7 +371,12 @@ pub fn sample_rows(prev: &mut HashMap<(u32, u64), (u64, i64)>, now_ms: i64) -> V
             _ => f64::NAN,
         };
         prev.insert(ident, (cpu_ticks, now_ms));
-        if !(pct >= ACTIVE_CPU_PCT) {
+        // NaN (first sighting, no previous sample) compares unordered
+        // and is skipped, exactly like a below-threshold value.
+        if pct
+            .partial_cmp(&ACTIVE_CPU_PCT)
+            .is_none_or(|o| o == std::cmp::Ordering::Less)
+        {
             continue;
         }
         out.push(SampleRow {
@@ -436,7 +441,7 @@ pub fn run_loop(secs: u64, path: &Path) -> std::io::Result<Summary> {
         records: recorder.len(),
         bytes: recorder.bytes(),
         pass_us_max,
-        pass_us_avg: if ticks > 0 { pass_us_total / ticks } else { 0 },
+        pass_us_avg: pass_us_total.checked_div(ticks).unwrap_or(0),
         peak: recorder.overall_peak(),
     })
 }
