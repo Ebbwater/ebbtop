@@ -98,6 +98,12 @@ pub struct AppState {
     /// Last IO collection instant, for the 5s cadence gate above.
     #[cfg(target_os = "linux")]
     pub io_last: Arc<Mutex<Instant>>,
+    /// Rates from the last due IO pass, re-stamped onto every 1s
+    /// collect between refreshes. Without this the 1s frames between
+    /// 5s passes would carry `None` and the IO columns would flicker
+    /// to unavailable in 4 of every 5 frames.
+    #[cfg(target_os = "linux")]
+    pub io_rates: Arc<Mutex<Vec<crate::io_sample::Row>>>,
 
     // Process detail caches (per-PID)
     pub cache_process_metrics:
@@ -236,6 +242,8 @@ impl AppState {
             io_tracker: Arc::new(Mutex::new(crate::io_rate::IoRateTracker::new())),
             #[cfg(target_os = "linux")]
             io_last: Arc::new(Mutex::new(Instant::now())),
+            #[cfg(target_os = "linux")]
+            io_rates: Arc::new(Mutex::new(Vec::new())),
             cache_process_metrics: Arc::new(Mutex::new(HashMap::new())),
             cache_journal_entries: Arc::new(Mutex::new(HashMap::new())),
             cache_container_labels: Arc::new(Mutex::new(CacheEntry::new())),

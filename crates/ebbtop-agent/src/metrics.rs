@@ -997,11 +997,14 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
 #[cfg(target_os = "linux")]
 const IO_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Stamp per-process IO rates onto collected rows, at most once per
-/// [`IO_INTERVAL`]. The first due pass only primes the tracker, so
-/// rates appear from the second pass onward. Linux only: the io
-/// counters live in /proc, and other platforms leave the fields
-/// `None` (unavailable), never zero.
+/// Stamp per-process IO rates onto collected rows. A fresh IO pass
+/// runs at most once per [`IO_INTERVAL`]; on the 1s collects in
+/// between, the rates from the last due pass are re-stamped from
+/// state, so the columns hold steady instead of flickering to
+/// unavailable in 4 of every 5 frames. The first due pass only
+/// primes the tracker, so rates appear from the second pass onward.
+/// Linux only: the io counters live in /proc, and other platforms
+/// leave the fields `None` (unavailable), never zero.
 #[cfg(target_os = "linux")]
 async fn merge_io_rates(
     state: &AppState,
@@ -1009,18 +1012,17 @@ async fn merge_io_rates(
     btime: Option<u64>,
 ) {
     let Some(btime) = btime else { return };
-    {
-        let last = state.io_last.lock().await;
-        if last.elapsed() < IO_INTERVAL {
-            return;
-        }
+    let due = state.io_last.lock().await.elapsed() >= IO_INTERVAL;
+    if due {
+        let rates = {
+            let mut tracker = state.io_tracker.lock().await;
+            crate::io_sample::one_pass(&mut tracker, true).rates
+        };
+        *state.io_last.lock().await = std::time::Instant::now();
+        *state.io_rates.lock().await = rates;
     }
-    let rates = {
-        let mut tracker = state.io_tracker.lock().await;
-        crate::io_sample::one_pass(&mut tracker, true).rates
-    };
-    *state.io_last.lock().await = std::time::Instant::now();
-    apply_io_rates(procs, &rates, btime);
+    let retained = state.io_rates.lock().await;
+    apply_io_rates(procs, &retained, btime);
 }
 
 /// Match IO rate rows onto collected rows by identity (pid + start
@@ -2019,5 +2021,45 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
             "reused pid must not inherit rates"
         );
         assert_eq!(rows[2].io_read_bps, None, "other pid untouched");
+    }
+
+    #[test]
+    fn retained_io_rates_restamp_between_refreshes_without_inheriting() {
+        // The 1s collects between 5s IO passes re-stamp the retained
+        // rates (`merge_io_rates` holds them in state): two fresh row
+        // sets stamped from the same retained vec must both carry the
+        // rates, and a pid reused with a new start time must not.
+        let btime = 1_700_000_000u64;
+        let ticks = 2000u64;
+        let start_ms = crate::proc_util::start_time_ms(btime, ticks);
+        let mk = |pid: u32, start_time_ms: u64| crate::types::ProcessInfo {
+            pid,
+            name: format!("p{pid}"),
+            cpu_usage: 0.0,
+            mem_bytes: 0,
+            user: String::new(),
+            state: String::new(),
+            start_time_ms,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+        };
+        let rates = vec![crate::io_sample::Row {
+            pid: 7,
+            name: "p7".into(),
+            start_time: ticks,
+            read_bps: 111,
+            write_bps: 222,
+            rchar_bps: 0,
+            wchar_bps: 0,
+            elapsed_ms: 1000,
+        }];
+        for _frame in 0..2 {
+            let mut rows = vec![mk(7, start_ms), mk(7, start_ms + 5)];
+            apply_io_rates(&mut rows, &rates, btime);
+            assert_eq!(rows[0].io_read_bps, Some(111));
+            assert_eq!(rows[0].io_write_bps, Some(222));
+            assert_eq!(rows[1].io_read_bps, None, "reused pid must not inherit");
+        }
     }
 }
