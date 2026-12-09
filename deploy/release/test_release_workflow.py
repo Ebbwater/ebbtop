@@ -632,5 +632,42 @@ class PyYamlDependencyTests(unittest.TestCase):
                       "a contributor must know how to run the suites locally")
 
 
+class GhBooleanFieldTests(unittest.TestCase):
+    """GitHub answers HTTP 422 when `draft` or `prerelease` arrive as the
+    strings "true"/"false". The publisher must send typed booleans (-F)."""
+
+    def _argv(self, fields):
+        import subprocess
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT))
+        from deploy.release import publish_github_release as pub
+
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+        with mock.patch.object(pub.subprocess, "run", fake_run):
+            pub.Gh(gh="gh", env={}).call("POST", "repos/o/r/releases", fields=fields)
+        return seen[0]
+
+    def test_booleans_are_typed_fields(self):
+        argv = self._argv({"draft": True, "prerelease": False, "name": "x"})
+        self.assertIn("-F", argv)
+        self.assertIn("draft=true", argv)
+        self.assertIn("prerelease=false", argv)
+        for i, a in enumerate(argv):
+            if a in ("draft=true", "prerelease=false"):
+                self.assertEqual(argv[i - 1], "-F")
+        self.assertEqual(argv[argv.index("name=x") - 1], "-f")
+
+    def test_publisher_source_has_no_string_booleans(self):
+        src = (ROOT / "deploy" / "release" / "publish_github_release.py").read_text(
+            encoding="utf-8")
+        self.assertNotRegex(src, r'"(draft|prerelease)":\s*"(true|false)"')
+
+
 if __name__ == "__main__":
     unittest.main()

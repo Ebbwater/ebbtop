@@ -143,6 +143,12 @@ def gh_main(root: Path, argv: list[str]) -> int:
         if arg == "-X":
             method = argv[i + 1]
             i += 2
+        elif arg in ("-F", "--field"):
+            # Typed field, as the real gh sends it: true/false become JSON
+            # booleans. Kept distinct from raw string fields on purpose.
+            key, _, value = argv[i + 1].partition("=")
+            fields[key] = {"true": True, "false": False}.get(value, value)
+            i += 2
         elif arg in ("-f", "--raw-field"):
             key, _, value = argv[i + 1].partition("=")
             fields[key] = value
@@ -291,6 +297,15 @@ def gh_main(root: Path, argv: list[str]) -> int:
         key, _, value = part.partition("=")
         params[key] = value
 
+    for boolean in ("draft", "prerelease"):
+        if isinstance(fields.get(boolean), str):
+            # Real GitHub answers 422 when a boolean property arrives as a string.
+            return _fail(
+                f"gh: Invalid request. For 'properties/{boolean}', "
+                f'"{fields[boolean]}" is not of type boolean. (HTTP 422)',
+                422,
+            )
+
     if bare == f"repos/{repo}/releases" and method == "POST":
         if state.get("release"):
             # A published release exists: creating a draft would overwrite it.
@@ -300,7 +315,7 @@ def gh_main(root: Path, argv: list[str]) -> int:
             "id": state.get("next_release_id", 9001),
             "tag_name": fields.get("tag_name"),
             "body": fields.get("body", ""),
-            "draft": fields.get("draft") == "true",
+            "draft": fields.get("draft") is True,
             "assets": [],
         }
         state["release"] = release
@@ -366,7 +381,7 @@ def gh_main(root: Path, argv: list[str]) -> int:
         rid = bare.split("/")[4]
         if str(release.get("id")) != rid:
             return _fail("gh: Not Found (HTTP 404)", 404)
-        if fields.get("draft") == "false":
+        if fields.get("draft") is False:
             release["draft"] = False
             # Publishing is what makes the bytes PUBLIC in this model.
             for asset in release["assets"]:
