@@ -72,8 +72,8 @@ impl NodeInfo {
     }
 
     /// The drag handle between the top panes and the tables: `Sense::drag()`,
-    /// named Splitter role since A-2 (still no keyboard operation, finding
-    /// A-8).
+    /// named Splitter role since A-2, keyboard-operable since A-8 (arrow
+    /// and Page keys move it).
     pub(super) fn is_splitter(&self) -> bool {
         self.role == egui::Role::Splitter
     }
@@ -114,7 +114,9 @@ impl Frame {
             .collect()
     }
 
-    /// Focusable controls a reader reaches with Tab, minus the pinned gaps.
+    /// Focusable controls a reader reaches with Tab. Table rows and the
+    /// splitter are excluded here: both are named since A-2, and their
+    /// generated names are censused by the tab-order test instead.
     pub(super) fn unnamed_focusables(&self) -> Vec<&NodeInfo> {
         self.nodes
             .iter()
@@ -447,9 +449,9 @@ fn screens() -> Vec<(&'static str, App)> {
 // ---------------------------------------------------------------- tests ---
 
 /// Invariant: every screen builds a tree, and every control a reader reaches
-/// has an accessible name. Only the pinned gaps (table rows, the splitter) are
-/// exempt, and they are asserted separately by
-/// `a11y_table_rows_and_splitter_have_no_role_or_name`.
+/// has an accessible name. Table rows and the splitter (named since A-2)
+/// are asserted separately by
+/// `a11y_table_rows_and_splitter_have_role_and_name`.
 #[test]
 fn a11y_every_screen_exposes_named_controls() {
     let mut w = Walk::new();
@@ -949,13 +951,15 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     );
 }
 
-/// Finding A-7 (pinned gap): focus is visibly indicated on buttons —
-/// egui maps `has_focus` to `widgets.active` (white 1px frame, white text) —
-/// but nothing changes on a focused panel title or a focused table row, so a
-/// keyboard user cannot see where they are while Tab walks the table. The
-/// fixing slice adds a focus visual there and inverts these assertions.
+/// Finding A-7 (resolved): focus is visibly indicated everywhere a
+/// keyboard user can land — buttons get egui's white frame
+/// (`widgets.active`, white 1px frame, white text), a focused panel
+/// title turns pure white and thickens its rule, a focused table row
+/// paints an accent frame inside its first cell, and the focused
+/// splitter repaints its handle line accent. Each assertion below pins
+/// the shape of that indication, not just that something changed.
 #[test]
-fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
+fn a11y_focus_visuals_on_buttons_titles_rows_and_splitter() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
     let mut w = Walk::new();
     let mut app = dashboard();
@@ -990,8 +994,9 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
         "the focused button's frame must be white: {after_button:?}"
     );
 
-    // Panel title: focus repaints the text pure white and nothing else — a
-    // colour-only cue on a header that already reads as a link (finding A-7).
+    // Panel title: focus repaints the text pure white and thickens the
+    // rule under it (finding A-7); the title also reads as a link, so
+    // the cue must not be colour alone.
     let mut w = Walk::new();
     let mut app = dashboard();
     w.settle(&mut app, SCREEN);
@@ -1012,7 +1017,7 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
     assert_eq!(
         whites.len(),
         1,
-        "pinned gap A-7: the title's only focus cue is its text turning white: {after_title:?}"
+        "a focused title's only pure-white paint must be its text (the rule is accent): {after_title:?}"
     );
     assert!(
         before_title.iter().all(|p| !p.contains("#FF_FF_FF")),
@@ -1061,8 +1066,8 @@ fn a11y_focus_visual_on_buttons_but_not_on_titles_or_rows() {
         "the focused row frame must be accent coloured: {after_row:?}"
     );
 
-    // Drag handle: it has real bounds, is focusable, and paints the same line
-    // focused or not — no focus indicator (finding A-7).
+    // Drag handle: focus repaints its own line accent (finding A-7),
+    // the same cue the rows get.
     let mut w = Walk::new();
     let mut app = dashboard();
     let base = w.settle(&mut app, SCREEN);
@@ -1796,7 +1801,11 @@ fn a11y_custom_nodes_carry_the_ui_language() {
 
 /// Finding A-10 (resolved for the dashboard): the `/` shortcut focuses
 /// the filter only when no text field holds focus. While typing in the
-/// filter itself, `/` stays a character.
+/// filter itself, `/` stays a character. A platform delivers a typed
+/// character as the key press plus the text, so both events go in:
+/// injecting `Text` alone would pass even with the guard deleted (the
+/// already-focused filter inserts it either way) and prove nothing
+/// about the key path.
 #[test]
 fn a11y_slash_typed_into_the_filter_stays_text() {
     let mut w = Walk::new();
@@ -1809,12 +1818,74 @@ fn a11y_slash_typed_into_the_filter_stays_text() {
     w.frame(
         &mut app,
         (960.0, 1000.0),
-        vec![egui::Event::Text("a/b".to_string())],
+        vec![key(egui::Key::Slash), text("a/b")],
     );
     assert_eq!(
         app.filter, "a/b",
         "typing / into the focused filter must insert it, not steal focus"
     );
+}
+
+/// The other arm of A-10: with no text field focused, `/` must focus
+/// the filter — and the slash that focuses must not also type itself
+/// into the field it just focused. Following text lands in the filter.
+#[test]
+fn a11y_slash_outside_text_fields_focuses_the_filter() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    let settled = w.settle(&mut app, SCREEN);
+    assert!(
+        !settled
+            .focus()
+            .is_some_and(|n| n.role == egui::Role::TextInput),
+        "the test needs no text field focused, got {:?} {:?}",
+        settled.focus().map(|n| n.role_name()),
+        settled.focus().and_then(|n| n.name())
+    );
+    let f = w.frame(&mut app, SCREEN, vec![key(egui::Key::Slash), text("/")]);
+    assert_eq!(
+        f.focus().and_then(|n| n.name()),
+        Some("Filter processes"),
+        "pressing / outside a text field must focus the filter"
+    );
+    assert_eq!(
+        app.filter, "",
+        "the slash that focuses the filter must not type itself into it"
+    );
+    w.frame(&mut app, SCREEN, vec![text("cpu")]);
+    assert_eq!(app.filter, "cpu", "following text must land in the filter");
+}
+
+/// A-10's non-filter arm: every text field outside the dashboard lives
+/// in Settings (including the pairing code field, rendered from
+/// Settings). While one holds the keyboard, `/` is a character there:
+/// it must arrive in that field, and focus must never jump to the
+/// (not even drawn) filter.
+#[test]
+fn a11y_slash_in_a_settings_field_stays_text() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    app.onboard = None;
+    app.settings_open = true;
+    app.settings_tab = SettingsTab::Connection;
+    w.settle(&mut app, SCREEN);
+    w.focus_matching(&mut app, SCREEN, 400, |n| n.name() == Some("Agent URL"))
+        .expect("the Agent URL field must be Tab-reachable");
+    let before = app.url_edit.clone();
+    let f = w.frame(&mut app, SCREEN, vec![key(egui::Key::Slash), text("/")]);
+    assert!(
+        app.url_edit.contains('/'),
+        "typing / into a Settings field must insert it (before: {before:?}, after: {:?})",
+        app.url_edit
+    );
+    assert_ne!(
+        f.focus().and_then(|n| n.name()),
+        Some("Filter processes"),
+        "the / shortcut must not steal focus from a Settings field"
+    );
+    assert_eq!(app.filter, "", "the filter must stay empty and unfocused");
 }
 
 /// A single-letter shortcut must be inert while a text field holds the
