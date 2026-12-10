@@ -324,11 +324,13 @@ class Publisher:
 
     def _upload(self, release_id: int, name: str) -> None:
         self.write_calls.append(WRITE_METHODS[1])
-        # The asset name is a query parameter; `--input` supplies the bytes, so a
-        # binary never passes through argv.
+        # Asset uploads go to the uploads host, not api.github.com: the
+        # api host answers POST /repos/{repo}/releases/{id}/assets with
+        # 404. The asset name is a query parameter; `--input` supplies
+        # the bytes, so a binary never passes through argv.
         self.gh.call(
             "POST",
-            f"repos/{self.repo}/releases/{release_id}/assets?name={name}",
+            f"https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets?name={name}",
             input_file=self.asset_dir / name,
             accept="application/octet-stream",
         )
