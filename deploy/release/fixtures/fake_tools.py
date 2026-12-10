@@ -363,6 +363,15 @@ def gh_main(root: Path, argv: list[str]) -> int:
             # The api host has no asset-upload route: real GitHub
             # answers this path there with 404.
             return _fail("gh: Not Found (HTTP 404)", 404)
+        if "octet-stream" in accept:
+            # The uploads endpoint refuses an octet-stream Accept
+            # with 415 and requires its JSON accept (the v0.5.0 tag
+            # run failed exactly here).
+            return _fail(
+                "gh: Unsupported 'Accept' header: 'application/octet-stream'. "
+                "Must accept 'application/json'. (HTTP 415)",
+                415,
+            )
         release = state.get("release") or {}
         # repos/<owner>/<name>/releases/<id>/assets
         release_id = bare.split("/")[4]

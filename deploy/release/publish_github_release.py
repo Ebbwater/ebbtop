@@ -326,13 +326,14 @@ class Publisher:
         self.write_calls.append(WRITE_METHODS[1])
         # Asset uploads go to the uploads host, not api.github.com: the
         # api host answers POST /repos/{repo}/releases/{id}/assets with
-        # 404. The asset name is a query parameter; `--input` supplies
-        # the bytes, so a binary never passes through argv.
+        # 404. No Accept override: the uploads endpoint refuses
+        # 'application/octet-stream' with 415 and requires its JSON
+        # accept. The asset name is a query parameter; `--input`
+        # supplies the bytes, so a binary never passes through argv.
         self.gh.call(
             "POST",
             f"https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets?name={name}",
             input_file=self.asset_dir / name,
-            accept="application/octet-stream",
         )
         self.uploads += 1
 
