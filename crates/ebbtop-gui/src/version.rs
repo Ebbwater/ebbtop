@@ -37,10 +37,20 @@ pub fn agent_upgrade_command(target: &str) -> String {
     )
 }
 
-/// What the operator reads when a host stays behind (or a push rolled back):
-/// the agent's own journal, exactly as the installer writes it.
+/// What the operator reads when a host stays behind: the agent's own journal,
+/// exactly as the installer writes it.
 pub const AGENT_UPGRADE_JOURNAL_COMMAND: &str =
     "journalctl --user -u ebbtop-agent.service -n 40 --no-pager";
+
+/// Where the installer's own account is published: the transient upgrade unit
+/// the agent starts (`systemd-run --unit=ebbtop-agent-upgrade`). Its last
+/// stdout line is the machine-readable `result=` value. That line never
+/// reaches the wire, so the "restarted on the previous version" notice points
+/// the operator here instead of claiming to know the installer's outcome.
+/// Desktop builds only: the Store package has no pushed upgrade to report.
+#[cfg(not(feature = "store"))]
+pub const INSTALLER_JOURNAL_COMMAND: &str =
+    "journalctl --user -u ebbtop-agent-upgrade -n 40 --no-pager";
 
 /// A dotted version plus an optional pre-release tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,11 +496,18 @@ mod tests {
         // same readable version.
         assert_eq!(agent_upgrade_command("0.5.1"), cmd);
         assert!(agent_upgrade_command("v0.5.1+build.7").contains("--version v0.5.1"));
-        // The journal command is the installer's own, unpinned.
+        // The journal command is the agent's own, unpinned.
         assert!(
             AGENT_UPGRADE_JOURNAL_COMMAND.contains("journalctl --user -u ebbtop-agent.service")
         );
         assert!(AGENT_UPGRADE_JOURNAL_COMMAND.ends_with("--no-pager"));
+        // The installer's account is the transient unit's journal: the
+        // `result=` line is published there and only there.
+        #[cfg(not(feature = "store"))]
+        assert_eq!(
+            INSTALLER_JOURNAL_COMMAND,
+            "journalctl --user -u ebbtop-agent-upgrade -n 40 --no-pager"
+        );
     }
 
     /// One log line, once, on the frame a host that was behind reaches the

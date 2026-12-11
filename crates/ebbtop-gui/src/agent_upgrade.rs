@@ -5,7 +5,10 @@
 //! whether a push is allowed at all, downloads the host's package through the
 //! updater's verified path, posts it to `POST /agent-upgrade` on the agent's
 //! existing port, and maps the agent's answer onto the five client states:
-//! `confirmed`, `rolled_back`, `unsupported`, `failed`, plus idle/in-flight.
+//! `confirmed`, `restarted_on_previous`, `unsupported`, `failed`, plus
+//! idle/in-flight. The states are named for what the client can observe: the
+//! installer's own `result=` line is published in the host's journal, never on
+//! the wire, so the client never claims to know it.
 //!
 //! Everything here is presentation plus one decision — the host-side work
 //! (staging, hashing, probing, swapping, rolling back) belongs to the agent and
@@ -42,7 +45,7 @@ pub const ENDPOINT_MIN_VERSION: &str = "0.5.1";
 pub const PUSH_PLATFORM: &str = "linux";
 /// How long the client watches a restarted host before calling the push
 /// failed. The agent answers before it stops, so the window covers a service
-/// restart, the installer's probes and a rollback.
+/// restart, the installer's probes and a restart on the previous version.
 pub const WATCH_WINDOW: Duration = Duration::from_secs(180);
 /// Header names from section 5.1.
 pub const TARGET_VERSION_HEADER: &str = "X-Ebbtop-Target-Version";
@@ -141,7 +144,8 @@ pub struct Selection {
 /// The agent's answer, reduced to what the client acts on (section 5.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    /// `202`: the package was accepted and one unit will run it.
+    /// `202` with a clean body: the package was accepted and the deferred unit
+    /// start ran. A body that does not complete cleanly is never this.
     Accepted,
     /// A refusal that does not change in this session: flag off, read-only
     /// scope, no endpoint on the agent, unsupported platform. Never retried.
@@ -206,29 +210,38 @@ pub enum Phase {
     },
     /// `confirmed`: the host reports the target version.
     Confirmed { from: String, to: String },
-    /// `rolled_back`: the host restarted and kept the old version.
-    RolledBack { from: String, target: String },
+    /// `restarted_on_previous`: the host's boot nonce changed and it still
+    /// reports the old version — a restart that kept the previous build. This
+    /// is what the client can observe; the installer's own `result=` line
+    /// never reaches the wire, so the state names the observation, not the
+    /// installer's outcome.
+    RestartedOnPrevious { from: String, target: String },
     /// `unsupported`: the host or the credential refused the route.
     Unsupported { reason: String },
-    /// `failed`: transport, hash, a named `4xx`/`5xx`, or no confirmation.
+    /// `failed`: transport, hash, a named `4xx`/`5xx`, a `202` whose body did
+    /// not end cleanly, or no confirmation in the watch window.
     Failed { reason: String },
 }
 
 /// The push state machine, plus the one fact that outlives a single attempt:
-/// which hosts answered `unsupported` this session.
+/// which selections answered `unsupported` this session.
 ///
 /// Every piece of state belongs to a [`Selection`]. The state machine refuses
 /// to start before one is selected, and the application only feeds it frames
 /// and replies whose selection matches the one that admitted them, so no
-/// observation made on host A can move, confirm, roll back or refuse host B.
+/// observation made on host A can move, confirm, restart-on-previous or refuse
+/// host B. Refusals are keyed by the whole selection, so an earlier
+/// generation's refusal of a host cannot suppress a fresh attempt after the
+/// operator re-selects that host.
 #[derive(Debug, Default)]
 pub struct AgentUpgrade {
     /// The host and generation this state machine belongs to.
     selection: Option<Selection>,
     phase: Phase,
-    /// Sticky for the session, per host. A refusal from A is remembered for A
-    /// and never suppresses B; returning to A still finds it.
-    refusals: Vec<(SourceId, String)>,
+    /// Sticky for the session, per (host, generation). A refusal from A is
+    /// remembered for exactly the epoch that earned it and never suppresses
+    /// another host or a later generation of the same host.
+    refusals: Vec<(Selection, String)>,
 }
 
 impl AgentUpgrade {
@@ -245,67 +258,65 @@ impl AgentUpgrade {
     ///
     /// A different host, or the same host re-selected under a new generation,
     /// drops any in-flight attempt: its reply is no longer this epoch's. The
-    /// sticky refusal of the newly selected host is restored, so switching
-    /// back to a host that answered `404` does not offer a second attempt.
+    /// sticky refusal of exactly this (host, generation) is restored, so the
+    /// same generation keeps its no-retry rule while a re-selected host under
+    /// a new generation is a fresh attempt.
     pub fn select(&mut self, source: SourceId, generation: u64) {
-        if self.selection.as_ref()
-            == Some(&Selection {
-                source: source.clone(),
-                generation,
-            })
-        {
+        let selection = Selection { source, generation };
+        if self.selection.as_ref() == Some(&selection) {
             return;
         }
-        let phase = match self.refusal_for(&source) {
+        let phase = match self.refusal_for(&selection) {
             Some(reason) => Phase::Unsupported {
                 reason: reason.to_string(),
             },
             None => Phase::Idle,
         };
         self.phase = phase;
-        self.selection = Some(Selection { source, generation });
+        self.selection = Some(selection);
     }
 
     /// Drop the selection: no host is active, so nothing may be pushed or
-    /// observed. Sticky refusals stay with their hosts.
+    /// observed. Sticky refusals stay with their selections.
     pub fn deselect(&mut self) {
         self.selection = None;
         self.phase = Phase::Idle;
     }
 
-    /// The sticky refusal of `source`, if that host refused this session.
-    pub fn refusal_for(&self, source: &SourceId) -> Option<&str> {
+    /// The sticky refusal of exactly this selection, if it refused.
+    pub fn refusal_for(&self, selection: &Selection) -> Option<&str> {
         self.refusals
             .iter()
-            .find(|(s, _)| s == source)
+            .find(|(s, _)| s == selection)
             .map(|(_, r)| r.as_str())
     }
 
-    /// Record a refusal against the host it came from. If that host is the one
-    /// selected now, the surface moves to `unsupported` at once; a refusal for
-    /// another host is stored without touching the selected host's phase.
-    pub fn record_refusal(&mut self, source: SourceId, reason: String) {
-        let is_current = self.selection.as_ref().is_some_and(|s| s.source == source);
-        match self.refusals.iter_mut().find(|(s, _)| *s == source) {
+    /// Record a refusal against the selection it came from (host and
+    /// generation). If that selection is the one selected now, the surface
+    /// moves to `unsupported` at once; a refusal for another selection is
+    /// stored without touching the selected host's phase.
+    pub fn record_refusal(&mut self, selection: Selection, reason: String) {
+        let is_current = self.selection.as_ref() == Some(&selection);
+        match self.refusals.iter_mut().find(|(s, _)| *s == selection) {
             Some(slot) => slot.1 = reason.clone(),
-            None => self.refusals.push((source, reason.clone())),
+            None => self.refusals.push((selection, reason.clone())),
         }
         if is_current {
             self.phase = Phase::Unsupported { reason };
         }
     }
 
-    /// True while nothing is in flight and this host has never refused.
+    /// True while nothing is in flight and this selection has never refused.
     pub fn can_push(&self) -> bool {
         let Some(selection) = &self.selection else {
             return false;
         };
-        self.refusal_for(&selection.source).is_none()
+        self.refusal_for(selection).is_none()
             && matches!(
                 self.phase,
                 Phase::Idle
                     | Phase::Confirmed { .. }
-                    | Phase::RolledBack { .. }
+                    | Phase::RestartedOnPrevious { .. }
                     | Phase::Failed { .. }
             )
     }
@@ -313,9 +324,7 @@ impl AgentUpgrade {
     /// The sticky refusal of the selected host, if it answered `unsupported`.
     #[cfg(test)]
     pub fn unsupported_reason(&self) -> Option<&str> {
-        self.selection
-            .as_ref()
-            .and_then(|s| self.refusal_for(&s.source))
+        self.selection.as_ref().and_then(|s| self.refusal_for(s))
     }
 
     /// Mark the attempt in flight, capturing the host's per-boot nonce at
@@ -357,13 +366,10 @@ impl AgentUpgrade {
                     };
                 }
             }
-            Reply::Unsupported { reason } => {
-                let source = self.selection.as_ref().map(|s| s.source.clone());
-                match source {
-                    Some(source) => self.record_refusal(source, reason),
-                    None => self.phase = Phase::Unsupported { reason },
-                }
-            }
+            Reply::Unsupported { reason } => match self.selection.clone() {
+                Some(selection) => self.record_refusal(selection, reason),
+                None => self.phase = Phase::Unsupported { reason },
+            },
             Reply::Failed { reason } => self.phase = Phase::Failed { reason },
         }
     }
@@ -378,11 +384,13 @@ impl AgentUpgrade {
     /// One frame of watching a host that accepted a push. Returns true when
     /// the phase changed.
     ///
-    /// `confirmed`: the host reports the target version. `rolled_back`: the
-    /// per-boot nonce changed AND the agent reports the old version — a restart
-    /// that kept the old binary, which is the installer's rollback and not a
-    /// slow upgrade. A changed nonce on any other build is not a rollback. The
-    /// watch window ends in `failed` rather than waiting for ever.
+    /// `confirmed`: the host reports the target version after a clean `202`
+    /// body. `restarted_on_previous`: the per-boot nonce changed AND the agent
+    /// still reports the old version — a restart that kept the previous build,
+    /// which is what the client can observe (the installer's own result is in
+    /// the host's journal, never on the wire). A changed nonce on any other
+    /// build is not that state. The watch window ends in `failed` rather than
+    /// waiting for ever.
     pub fn observe(&mut self, agent: Option<&str>, boot_nonce: Option<&str>, now_ms: u64) -> bool {
         let Phase::Upgrading {
             from,
@@ -403,15 +411,16 @@ impl AgentUpgrade {
                 };
                 return true;
             }
-            // A restart that kept the old version: the nonce is the signal, not
-            // the clock. Both sides must be readable before "changed" means
-            // anything; an agent that reports no nonce keeps waiting.
+            // A restart that kept the previous version: the nonce is the
+            // signal, not the clock. Both sides must be readable before
+            // "changed" means anything; an agent that reports no nonce keeps
+            // waiting.
             let restarted = match (boot_nonce.map(str::trim), before.as_deref()) {
                 (Some(now), Some(then)) => now != then,
                 _ => false,
             };
             if restarted && version::same_version(agent, &from) {
-                self.phase = Phase::RolledBack { from, target };
+                self.phase = Phase::RestartedOnPrevious { from, target };
                 return true;
             }
         }
@@ -480,6 +489,26 @@ pub fn header_version(target: &str) -> Option<String> {
     )
 }
 
+/// The disposition of a response whose status arrived but whose body did not
+/// end cleanly (section 5.1).
+///
+/// The agent answers `202` from a stream that carries the JSON first and the
+/// deferred unit start second: a start failure ends that body with an error
+/// instead of the clean end, so a `202` whose body errors or stops after the
+/// JSON chunk means the unit did not start. That is the retryable `failed`
+/// disposition, never `confirmed`. The status-only refusals (`403`, `404`,
+/// `501`) are complete answers even with an unreadable body, so they keep
+/// their sticky classification.
+fn body_ended_early(status: u16, why: &str) -> Reply {
+    if matches!(status, 403 | 404 | 501) {
+        classify(status, "")
+    } else {
+        Reply::Failed {
+            reason: format!("{status}: agent upgrade response body did not end cleanly: {why}"),
+        }
+    }
+}
+
 /// POST the verified package. Blocking: call on the worker thread only.
 ///
 /// Errors never contain the token or the URL's query (there is none).
@@ -508,8 +537,14 @@ pub fn post_package(
         .send()
         .map_err(|e| format!("agent upgrade request failed: {e}"))?;
     let status = resp.status().as_u16();
-    let body = resp.text().unwrap_or_default();
-    Ok(classify(status, &body))
+    // The 202 body carries the deferred start's own result: it must be read to
+    // its clean end before the answer counts. A read error here is the agent's
+    // post-reply start failure (or a body that stopped after the JSON chunk),
+    // and it can never be promoted to `Accepted`.
+    match resp.text() {
+        Ok(body) => Ok(classify(status, &body)),
+        Err(e) => Ok(body_ended_early(status, &e.to_string())),
+    }
 }
 
 /// Run the whole sequence on a worker thread: verified download against the
@@ -632,7 +667,8 @@ mod tests {
                 started_ms: 1_000,
             }
         );
-        // Still the old agent, same boot: a slow upgrade, not a rollback.
+        // Still the old agent, same boot: a slow upgrade, not a restart on
+        // the previous version.
         assert!(!up.observe(Some("0.4.4"), Some("nonce-a"), 2_000));
         // The host comes back on the target version.
         assert!(up.observe(Some("0.5.1"), Some("nonce-b"), 3_000));
@@ -650,7 +686,7 @@ mod tests {
     /// C2: the baseline nonce is the one captured at admission. `replied` has
     /// no nonce parameter at all, so a metric frame that arrives while the POST
     /// is in flight (or just before the reply is drained) cannot become the
-    /// rollback baseline.
+    /// restart baseline.
     #[test]
     fn the_baseline_nonce_is_captured_at_admission() {
         let mut up = bound_a();
@@ -665,37 +701,39 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_boot_nonce_with_the_old_version_is_a_rollback() {
+    fn a_changed_boot_nonce_with_the_old_version_is_a_restart_on_previous() {
         let mut up = bound_a();
         assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
         up.replied(classify(202, ""), 1_000);
         // The restarted host reports the old build under a new nonce: the
-        // installer rolled back, so the journal is the next step.
+        // host restarted on the previous version, so the installer's journal
+        // is the next step.
         assert!(up.observe(Some("0.4.4"), Some("nonce-b"), 5_000));
         assert_eq!(
             up.phase(),
-            &Phase::RolledBack {
+            &Phase::RestartedOnPrevious {
                 from: "0.4.4".into(),
                 target: "v0.5.1".into()
             }
         );
     }
 
-    /// C2: rollback requires the old version, not merely a changed nonce. A
-    /// host that restarts on some third build is still being watched.
+    /// C2: `restarted_on_previous` requires the old version, not merely a
+    /// changed nonce. A host that restarts on some third build is still being
+    /// watched.
     #[test]
-    fn a_changed_nonce_on_a_third_version_is_not_a_rollback() {
+    fn a_changed_nonce_on_a_third_version_is_not_a_restart_on_previous() {
         let mut up = bound_a();
         assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
         up.replied(classify(202, ""), 1_000);
         assert!(
             !up.observe(Some("0.5.0"), Some("nonce-b"), 5_000),
-            "a third version was treated as a rollback"
+            "a third version was treated as a restart on the previous version"
         );
         assert!(matches!(up.phase(), Phase::Upgrading { .. }));
-        // The old version under the new nonce is the rollback.
+        // The old version under the new nonce is the observable state.
         assert!(up.observe(Some("0.5.1"), Some("nonce-b"), 6_000));
-        assert!(matches!(up.phase(), Phase::RolledBack { .. }));
+        assert!(matches!(up.phase(), Phase::RestartedOnPrevious { .. }));
     }
 
     #[test]
@@ -805,22 +843,28 @@ mod tests {
     }
 
     /// C2: every observation belongs to a selection. Leaving A for B drops the
-    /// in-flight attempt and A's refusal stays with A; a re-selection of A under
-    /// a later generation is a new epoch, so A's old attempt does not return.
+    /// in-flight attempt and a refusal stays with the exact selection that
+    /// earned it; returning to the same selection (same generation) finds it.
     #[test]
-    fn a_selection_generation_binds_the_attempt_and_keeps_refusals_per_host() {
+    fn a_selection_generation_binds_the_attempt_and_keeps_refusals_per_selection() {
         let mut up = bound_a();
         assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
         // Switch to B while A's push is pending.
         up.select(source_b(), 2);
         assert_eq!(up.phase(), &Phase::Idle, "A's attempt followed B");
         assert!(up.can_push());
-        // A's late 404 is recorded against A and never touches B.
-        up.record_refusal(source_a(), "agent has no upgrade endpoint".into());
+        // A's late 404 is recorded against A's generation and never touches B.
+        up.record_refusal(
+            Selection {
+                source: source_a(),
+                generation: 1,
+            },
+            "agent has no upgrade endpoint".into(),
+        );
         assert_eq!(up.phase(), &Phase::Idle);
         assert!(up.can_push(), "A's 404 suppressed B");
-        // Back to A under a new generation: A's refusal is restored.
-        up.select(source_a(), 3);
+        // Back to A under the same generation: the refusal is restored.
+        up.select(source_a(), 1);
         assert_eq!(
             up.phase(),
             &Phase::Unsupported {
@@ -828,19 +872,63 @@ mod tests {
             }
         );
         assert!(!up.can_push());
-        // Re-selecting the same host under a new generation starts over, so an
-        // earlier epoch's in-flight attempt is not resurrected either.
+        // A refusal recorded while its selection is current surfaces at once.
         let mut up = bound_a();
         assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
-        up.select(source_a(), 2);
-        assert_eq!(up.phase(), &Phase::Idle);
-        // A refusal recorded while its host is selected surfaces at once.
-        up.record_refusal(source_a(), "read-only token scope".into());
+        up.record_refusal(
+            Selection {
+                source: source_a(),
+                generation: 1,
+            },
+            "read-only token scope".into(),
+        );
         assert_eq!(
             up.phase(),
             &Phase::Unsupported {
                 reason: "read-only token scope".into()
             }
+        );
+    }
+
+    /// C2 residual: refusals are keyed by (SourceId, generation). A refusal
+    /// recorded for an earlier generation of a host must not suppress a fresh
+    /// attempt after the operator re-selects that same host.
+    #[test]
+    fn a_refusal_from_an_earlier_generation_does_not_suppress_the_same_source() {
+        let mut up = bound_a();
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
+        up.replied(classify(404, ""), 1_000);
+        assert_eq!(
+            up.phase(),
+            &Phase::Unsupported {
+                reason: "agent has no upgrade endpoint".into()
+            }
+        );
+        assert!(!up.can_push());
+        // The operator re-selects the same host under a new generation: a new
+        // epoch, so the earlier 404 is not this attempt's answer.
+        up.select(source_a(), 2);
+        assert_eq!(up.phase(), &Phase::Idle, "the earlier refusal survived");
+        assert!(
+            up.can_push(),
+            "the earlier generation's 404 suppressed a fresh attempt"
+        );
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-b")));
+        // The earlier generation's refusal is still remembered for exactly the
+        // epoch that earned it.
+        assert_eq!(
+            up.refusal_for(&Selection {
+                source: source_a(),
+                generation: 1
+            }),
+            Some("agent has no upgrade endpoint")
+        );
+        assert_eq!(
+            up.refusal_for(&Selection {
+                source: source_a(),
+                generation: 2
+            }),
+            None
         );
     }
 
@@ -1106,6 +1194,26 @@ mod tests {
         out
     }
 
+    /// Serve exactly one request and answer with these exact response bytes,
+    /// then half-close. No `Content-Length` is synthesised: a test can end the
+    /// body before its framing does, exactly like the agent's deferred start
+    /// failing after the JSON chunk.
+    fn serve_raw(response: &'static [u8]) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let req = read_request(&mut sock);
+            sock.write_all(response).expect("write");
+            let _ = sock.flush();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            req
+        });
+        (format!("http://{addr}{ENDPOINT}"), handle)
+    }
+
     /// Serve `responses` in order, one connection each, and capture every
     /// request. Returns the base URL and the join handle.
     fn serve_times(responses: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
@@ -1192,6 +1300,75 @@ mod tests {
             }
         );
         let _ = handle.join();
+    }
+
+    /// Section 5.1: a `202` whose body ends with an error is the retryable
+    /// `failed` disposition, never `confirmed`. The agent sends the status,
+    /// then the JSON chunk, then the deferred start: a start failure ends the
+    /// body with an error.
+    #[test]
+    fn a_202_whose_body_ends_with_an_error_is_failed_and_never_confirmed() {
+        // 202, the JSON chunk, then a chunk header that never completes: the
+        // body ends with an error instead of the clean terminator.
+        const ENDS_WITH_ERROR: &[u8] = b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n5\r\n";
+        let (url, handle) = serve_raw(ENDS_WITH_ERROR);
+        let reply = post_package(&url, "tok", "v0.5.2", "aa", b"x").expect("answered");
+        let _ = handle.join();
+        assert!(
+            matches!(reply, Reply::Failed { .. }),
+            "an errored 202 body was not failed: {reply:?}"
+        );
+        // It lands in `failed`, stays retryable, and a later target-version
+        // frame never turns it into a confirmation.
+        let mut up = bound_a();
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
+        up.replied(reply, 1_000);
+        assert!(
+            matches!(up.phase(), Phase::Failed { reason } if reason.contains("202")),
+            "unexpected phase: {:?}",
+            up.phase()
+        );
+        assert!(up.can_push(), "a failed 202 body must stay retryable");
+        assert!(
+            !up.observe(Some("0.5.2"), Some("nonce-b"), 2_000),
+            "a failed 202 body was confirmed"
+        );
+        assert!(matches!(up.phase(), Phase::Failed { .. }));
+    }
+
+    /// Section 5.1: the same for a body that stops right after the JSON chunk.
+    /// The clean chunked end (the control) is the only `Accepted`.
+    #[test]
+    fn a_202_body_truncated_after_the_json_chunk_is_failed_not_accepted() {
+        const TRUNCATED: &[u8] = b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n";
+        let (url, handle) = serve_raw(TRUNCATED);
+        let reply = post_package(&url, "tok", "v0.5.2", "aa", b"x").expect("answered");
+        let _ = handle.join();
+        assert!(
+            matches!(reply, Reply::Failed { .. }),
+            "a truncated 202 body was not failed: {reply:?}"
+        );
+        let mut up = bound_a();
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
+        up.replied(reply, 1_000);
+        assert!(matches!(up.phase(), Phase::Failed { .. }));
+        assert!(up.can_push(), "a truncated 202 body must stay retryable");
+        assert!(
+            !up.observe(Some("0.5.2"), Some("nonce-b"), 2_000),
+            "a truncated 202 body was confirmed"
+        );
+        assert!(matches!(up.phase(), Phase::Failed { .. }));
+
+        // Control: the same 202 with the terminating chunk is `Accepted`.
+        const CLEAN: &[u8] = b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        let (url, handle) = serve_raw(CLEAN);
+        let reply = post_package(&url, "tok", "v0.5.2", "aa", b"x").expect("answered");
+        let _ = handle.join();
+        assert_eq!(
+            reply,
+            Reply::Accepted,
+            "a clean chunked 202 body was refused"
+        );
     }
 
     /// A transport failure is a `Failed` with no credential in its text: the

@@ -388,10 +388,10 @@ strings! {
         "正在升級；將在 180 秒內觀察主機"
     ),
     UpgradeConfirmed => ("agent {} -> {} confirmed", "代理 {} -> {} 已确认", "代理程式 {} -> {} 已確認"),
-    UpgradeRolledBack => (
-        "the host restarted on the old build; read {}",
-        "主机已重启但仍是旧版本；请查看 {}",
-        "主機已重新啟動但仍為舊版本；請查看 {}"
+    UpgradeRestartedOnPrevious => (
+        "the host restarted on the previous version; the installer's account is in {}",
+        "主机已重启并仍运行先前版本；安装器记录请查看 {}",
+        "主機已重新啟動並仍執行先前的版本；安裝器記錄請查看 {}"
     ),
     UpgradeUnsupported => (
         "the host refused a pushed upgrade: {}",
