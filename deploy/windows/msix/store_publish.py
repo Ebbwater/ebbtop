@@ -508,8 +508,12 @@ def _run_cli(
     an exit code alone cannot distinguish a bad credential from a bad flag.
     """
     try:
+        # UTF-8 explicitly: the locale codepage on a Windows runner
+        # (cp1252) cannot decode the zh listing text the CLI returns,
+        # and undefined bytes corrupt the capture instead of failing it.
         result = subprocess.run(
-            cmd, check=False, capture_output=True, text=True, timeout=timeout
+            cmd, check=False, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout
         )
     except subprocess.TimeoutExpired as e:
         detail = f" after {timeout}s" if timeout is not None else ""
