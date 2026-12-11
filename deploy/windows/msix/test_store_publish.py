@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -359,6 +360,20 @@ class PublishTests(unittest.TestCase):
         self.addCleanup(stdout_redirect.__exit__, None, None, None)
         stderr_redirect.__enter__()
         self.addCleanup(stderr_redirect.__exit__, None, None, None)
+
+        # Bundle preparation downloads listing images and PUTs the ZIP
+        # to the submission's SAS URL; both are stubbed here so no test
+        # touches the network, and uploads are captured for assertion.
+        self.bundle_uploads: list[bytes] = []
+        download_patch = mock.patch.object(
+            store_publish, "_download_image", return_value=b"fake-image")
+        download_patch.start()
+        self.addCleanup(download_patch.stop)
+        upload_patch = mock.patch.object(
+            store_publish, "_upload_bundle",
+            side_effect=lambda url, data: self.bundle_uploads.append(data))
+        upload_patch.start()
+        self.addCleanup(upload_patch.stop)
 
         verifier = self.dir / "fake-verifier.py"
         verifier.write_text(
@@ -958,11 +973,21 @@ class PublishTests(unittest.TestCase):
         by_type = {}
         for img in en_images:
             by_type.setdefault(img["ImageType"], []).append(img)
-        # Existing screenshot slot re-uploaded through the bundle rewrite.
+        # Existing screenshot slot re-uploaded through the bundle rewrite:
+        # the wrapper's bundle preparation rewrites the name to its ZIP
+        # path and the image stays PendingUpload for ingestion to consume
+        # from the uploaded bundle.
         self.assertTrue(
             by_type["Screenshot"][0]["FileName"].startswith("en-us/Screenshot_")
         )
-        self.assertEqual(by_type["Screenshot"][0]["FileStatus"], "Uploaded")
+        self.assertEqual(by_type["Screenshot"][0]["FileStatus"], "PendingUpload")
+        self.assertEqual(len(self.bundle_uploads), 1)
+        bundle_names = zipfile.ZipFile(
+            io.BytesIO(self.bundle_uploads[0])).namelist()
+        self.assertIn("EbbTop-0.3.3-x64.msix", bundle_names)
+        self.assertIn(
+            "en-us/Screenshot_ebbtop-store-1366x768-dashboard.png",
+            bundle_names)
         # Existing poster slot kept, not duplicated by the addition pass.
         self.assertEqual(len(by_type["StoreLogo9x16"]), 1)
         self.assertIn(
@@ -979,8 +1004,11 @@ class PublishTests(unittest.TestCase):
         self.assertIn("submission get", log)
         self.assertIn("submission update", log)
         self.assertIn("submission publish", log)
+        # Exactly one draft publish: a second `publish --noCommit` would
+        # delete the patched pending submission and recreate it from the
+        # live listing (PublishAsync), discarding the patch.
         self.assertEqual(
-            sum(1 for line in log.splitlines() if line.startswith("publish ")), 2
+            sum(1 for line in log.splitlines() if line.startswith("publish ")), 1
         )
 
     def test_listing_gate_refuses_long_block_before_any_cli_call(self):
@@ -1161,7 +1189,8 @@ class PublishTests(unittest.TestCase):
             if cmd[1:3] == ["submission", "publish"]:
                 return "Submission Committed with status CommitStarted\n"
             if cmd[1] == "publish":
-                # The second draft publish consumes PendingUpload images.
+                # (Bundle preparation is stubbed in setUp; this branch only
+                # answers the single draft publish.)
                 if stored.get("submission") is not None:
                     for listing in stored["submission"]["Listings"].values():
                         for img in listing["BaseListing"].get("Images") or []:
