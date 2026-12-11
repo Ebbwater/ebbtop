@@ -1,4 +1,8 @@
-# EbbTop 0.5.1
+# EbbTop 0.5.2
+
+0.5.2 is a re-cut of 0.5.1: the same app code, plus a repair to the
+Store-feature test build that the v0.5.1 tag failed on before anything
+was published. No behaviour changes from the notes below.
 
 The desktop client now aims at the newest published release, and can bring a
 Linux host's agent up to it from the client itself.
@@ -8,7 +12,7 @@ Linux host's agent up to it from the client itself.
   so a host that is behind is flagged even when the client is older than the
   release, and a host that is already at it stays quiet. The notice names the
   exact version and a pinned command you can copy:
-  `... | bash -s -- --update --version v0.5.1`.
+  `... | bash -s -- --update --version v0.5.2`.
 - **A pushed agent upgrade, off unless the host opts in.** With
   `EBBTOP_ALLOW_REMOTE_UPGRADE=1` in `agent.env` and the operator token stored
   for that host, the client can upgrade a Linux agent in place. It downloads the
@@ -50,4 +54,4 @@ Linux host's agent up to it from the client itself.
 - The Microsoft Store build has no downloader, so it shows the notice and the
   pinned command rather than pushing.
 - A host must already speak the endpoint to receive a push. Bringing a host to
-  0.5.1 the first time is the operator command, as before.
+  0.5.2 the first time is the operator command, as before.
