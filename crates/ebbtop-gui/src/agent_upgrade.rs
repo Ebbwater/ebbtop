@@ -70,23 +70,26 @@ pub fn plan(agent: Option<&str>, target: &str, arch: Option<&str>) -> Plan {
             reason: "host reports no agent version".into(),
         };
     };
-    if version::agent_version_label(Some(agent)).is_none() {
+    // Stable-only, exactly as the agent enforces it (C4): two to four numeric
+    // components, no pre-release. A pre-release tag is refused here, before a
+    // download, instead of being attempted and refused on the wire as `400`.
+    let Some(agent_stable) = version::stable_target(agent) else {
         return Plan::Notice {
-            reason: format!("unreadable agent version {agent:?}"),
+            reason: format!("agent version {agent:?} is outside the stable vX.Y.Z domain"),
         };
-    }
-    if version::agent_version_label(Some(target)).is_none() {
+    };
+    let Some(target_stable) = version::stable_target(target) else {
         return Plan::Notice {
-            reason: format!("unreadable release target {target:?}"),
+            reason: format!("release target {target:?} is outside the stable vX.Y.Z domain"),
         };
-    }
-    if !version::agent_behind(agent, target) {
+    };
+    if !version::stable_agent_behind(&agent_stable, &target_stable) {
         return Plan::Notice {
             reason: format!("agent {agent} is already at {target}"),
         };
     }
     // The endpoint arrived in 0.5.1; an older agent has no route to answer.
-    if version::agent_behind(agent, ENDPOINT_MIN_VERSION) {
+    if version::stable_agent_behind(&agent_stable, ENDPOINT_MIN_VERSION) {
         return Plan::Notice {
             reason: format!("agent {agent} predates the upgrade endpoint ({ENDPOINT_MIN_VERSION})"),
         };
@@ -102,6 +105,37 @@ pub fn plan(agent: Option<&str>, target: &str, arch: Option<&str>) -> Plan {
             reason: format!("no agent package for {PUSH_PLATFORM}/{arch}"),
         },
     }
+}
+
+/// Immutable identity of the host an observation belongs to: the source's
+/// stored name and address. A source edited in place is a different host, and
+/// two sources that differ in either field are never each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceId {
+    name: String,
+    url: String,
+}
+
+impl SourceId {
+    pub fn new(name: &str, url: &str) -> Self {
+        Self {
+            name: name.trim().to_string(),
+            url: url.trim().to_string(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// One selection epoch: which host, and the generation the selection was made
+/// under. Every reply, metric frame and reconnect is checked against this
+/// pair, so switching away and back cannot resurrect an earlier attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub source: SourceId,
+    pub generation: u64,
 }
 
 /// The agent's answer, reduced to what the client acts on (section 5.5).
@@ -134,11 +168,13 @@ pub fn classify(status: u16, body: &str) -> Reply {
     };
     match status {
         202 => Reply::Accepted,
+        // 403 flag off / read-only scope, 404 no endpoint, 501 platform or
+        // manager: all permanent for this host and credential, so sticky.
         403 | 404 | 501 => Reply::Unsupported {
             reason: named(match status {
                 403 => "remote upgrade disabled",
                 404 => "agent has no upgrade endpoint",
-                _ => "unsupported platform",
+                _ => "unsupported platform or manager",
             }),
         },
         _ => Reply::Failed {
@@ -154,12 +190,17 @@ pub enum Phase {
     #[default]
     Idle,
     /// The verified download or the POST is in flight.
-    InFlight { from: String, target: String },
+    InFlight {
+        from: String,
+        target: String,
+        /// The host's per-boot nonce at admission (not at reply time).
+        boot_nonce: Option<String>,
+    },
     /// `202`: the agent is restarting. The client is watching it.
     Upgrading {
         from: String,
         target: String,
-        /// The host's per-boot nonce before the push.
+        /// The host's per-boot nonce before the push, captured at admission.
         boot_nonce: Option<String>,
         started_ms: u64,
     },
@@ -174,14 +215,20 @@ pub enum Phase {
 }
 
 /// The push state machine, plus the one fact that outlives a single attempt:
-/// that this host answered `unsupported`.
+/// which hosts answered `unsupported` this session.
+///
+/// Every piece of state belongs to a [`Selection`]. The state machine refuses
+/// to start before one is selected, and the application only feeds it frames
+/// and replies whose selection matches the one that admitted them, so no
+/// observation made on host A can move, confirm, roll back or refuse host B.
 #[derive(Debug, Default)]
 pub struct AgentUpgrade {
+    /// The host and generation this state machine belongs to.
+    selection: Option<Selection>,
     phase: Phase,
-    /// Sticky for the session. Set by the first `Unsupported` reply; nothing
-    /// clears it, so a `404` cannot turn into a retry loop on a host that will
-    /// answer `404` for ever.
-    unsupported: Option<String>,
+    /// Sticky for the session, per host. A refusal from A is remembered for A
+    /// and never suppresses B; returning to A still finds it.
+    refusals: Vec<(SourceId, String)>,
 }
 
 impl AgentUpgrade {
@@ -189,9 +236,71 @@ impl AgentUpgrade {
         &self.phase
     }
 
+    /// The selection this state machine is bound to.
+    pub fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
+    }
+
+    /// Point the state machine at the host selected under `generation`.
+    ///
+    /// A different host, or the same host re-selected under a new generation,
+    /// drops any in-flight attempt: its reply is no longer this epoch's. The
+    /// sticky refusal of the newly selected host is restored, so switching
+    /// back to a host that answered `404` does not offer a second attempt.
+    pub fn select(&mut self, source: SourceId, generation: u64) {
+        if self.selection.as_ref()
+            == Some(&Selection {
+                source: source.clone(),
+                generation,
+            })
+        {
+            return;
+        }
+        let phase = match self.refusal_for(&source) {
+            Some(reason) => Phase::Unsupported {
+                reason: reason.to_string(),
+            },
+            None => Phase::Idle,
+        };
+        self.phase = phase;
+        self.selection = Some(Selection { source, generation });
+    }
+
+    /// Drop the selection: no host is active, so nothing may be pushed or
+    /// observed. Sticky refusals stay with their hosts.
+    pub fn deselect(&mut self) {
+        self.selection = None;
+        self.phase = Phase::Idle;
+    }
+
+    /// The sticky refusal of `source`, if that host refused this session.
+    pub fn refusal_for(&self, source: &SourceId) -> Option<&str> {
+        self.refusals
+            .iter()
+            .find(|(s, _)| s == source)
+            .map(|(_, r)| r.as_str())
+    }
+
+    /// Record a refusal against the host it came from. If that host is the one
+    /// selected now, the surface moves to `unsupported` at once; a refusal for
+    /// another host is stored without touching the selected host's phase.
+    pub fn record_refusal(&mut self, source: SourceId, reason: String) {
+        let is_current = self.selection.as_ref().is_some_and(|s| s.source == source);
+        match self.refusals.iter_mut().find(|(s, _)| *s == source) {
+            Some(slot) => slot.1 = reason.clone(),
+            None => self.refusals.push((source, reason.clone())),
+        }
+        if is_current {
+            self.phase = Phase::Unsupported { reason };
+        }
+    }
+
     /// True while nothing is in flight and this host has never refused.
     pub fn can_push(&self) -> bool {
-        self.unsupported.is_none()
+        let Some(selection) = &self.selection else {
+            return false;
+        };
+        self.refusal_for(&selection.source).is_none()
             && matches!(
                 self.phase,
                 Phase::Idle
@@ -201,42 +310,59 @@ impl AgentUpgrade {
             )
     }
 
-    /// The sticky refusal, if this host answered `unsupported`.
+    /// The sticky refusal of the selected host, if it answered `unsupported`.
     #[cfg(test)]
     pub fn unsupported_reason(&self) -> Option<&str> {
-        self.unsupported.as_deref()
+        self.selection
+            .as_ref()
+            .and_then(|s| self.refusal_for(&s.source))
     }
 
-    /// Mark the attempt in flight. Returns false when a request must not be
-    /// made: one is already running, or the host refused earlier this session.
-    pub fn begin(&mut self, from: &str, target: &str) -> bool {
+    /// Mark the attempt in flight, capturing the host's per-boot nonce at
+    /// admission (section 5.4 step 4). Returns false when a request must not be
+    /// made: no selection, one is already running, or the host refused earlier
+    /// this session.
+    pub fn begin(&mut self, from: &str, target: &str, boot_nonce: Option<&str>) -> bool {
         if !self.can_push() {
             return false;
         }
         self.phase = Phase::InFlight {
             from: from.trim().to_string(),
             target: target.trim().to_string(),
+            boot_nonce: boot_nonce
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_string),
         };
         true
     }
 
-    /// The agent answered. `boot_nonce` and `now_ms` are recorded for the watch
-    /// only when the answer was `202`.
-    pub fn replied(&mut self, reply: Reply, boot_nonce: Option<&str>, now_ms: u64) {
+    /// The agent answered the attempt this state machine is bound to.
+    pub fn replied(&mut self, reply: Reply, now_ms: u64) {
         match reply {
             Reply::Accepted => {
-                if let Phase::InFlight { from, target } = &self.phase {
+                if let Phase::InFlight {
+                    from,
+                    target,
+                    boot_nonce,
+                } = &self.phase
+                {
                     self.phase = Phase::Upgrading {
                         from: from.clone(),
                         target: target.clone(),
-                        boot_nonce: boot_nonce.map(str::to_string),
+                        // The nonce captured at admission, never one read when
+                        // the reply happened to arrive.
+                        boot_nonce: boot_nonce.clone(),
                         started_ms: now_ms,
                     };
                 }
             }
             Reply::Unsupported { reason } => {
-                self.unsupported = Some(reason.clone());
-                self.phase = Phase::Unsupported { reason };
+                let source = self.selection.as_ref().map(|s| s.source.clone());
+                match source {
+                    Some(source) => self.record_refusal(source, reason),
+                    None => self.phase = Phase::Unsupported { reason },
+                }
             }
             Reply::Failed { reason } => self.phase = Phase::Failed { reason },
         }
@@ -253,9 +379,10 @@ impl AgentUpgrade {
     /// the phase changed.
     ///
     /// `confirmed`: the host reports the target version. `rolled_back`: the
-    /// per-boot nonce changed while the version did not — a restart that kept
-    /// the old binary, which is the installer's rollback and not a slow
-    /// upgrade. The watch window ends in `failed` rather than waiting for ever.
+    /// per-boot nonce changed AND the agent reports the old version — a restart
+    /// that kept the old binary, which is the installer's rollback and not a
+    /// slow upgrade. A changed nonce on any other build is not a rollback. The
+    /// watch window ends in `failed` rather than waiting for ever.
     pub fn observe(&mut self, agent: Option<&str>, boot_nonce: Option<&str>, now_ms: u64) -> bool {
         let Phase::Upgrading {
             from,
@@ -283,7 +410,7 @@ impl AgentUpgrade {
                 (Some(now), Some(then)) => now != then,
                 _ => false,
             };
-            if restarted {
+            if restarted && version::same_version(agent, &from) {
                 self.phase = Phase::RolledBack { from, target };
                 return true;
             }
@@ -337,16 +464,17 @@ pub fn release_sums_url(target: &str) -> Option<String> {
 }
 
 /// Release tag for a URL: the normalized `vX.Y.Z` form, or `None` when the
-/// target is not a version this build can read.
+/// target is outside the stable release domain this build may fetch from.
 fn tag_for_url(target: &str) -> Option<String> {
-    version::agent_version_label(Some(target))
+    version::stable_target(target)
 }
 
 /// Version header value: the target without the `v` the tag carries
-/// (`X-Ebbtop-Target-Version: 0.5.1`).
+/// (`X-Ebbtop-Target-Version: 0.5.1`). Stable-only, exactly as the agent's
+/// `normalize_version` requires; anything else is refused before a request.
 pub fn header_version(target: &str) -> Option<String> {
     Some(
-        version::agent_version_label(Some(target))?
+        version::stable_target(target)?
             .trim_start_matches('v')
             .to_string(),
     )
@@ -420,15 +548,29 @@ pub fn run(
         release_sums_url(target).ok_or_else(|| format!("unreadable release target {target:?}"))?;
     let endpoint = upgrade_url(source_url)
         .ok_or_else(|| format!("cannot derive the upgrade URL from {source_url:?}"))?;
-    // The same temp location and the same verified path the client updater uses:
-    // one hasher, one download implementation, one SHA256SUMS check.
-    let dest = crate::update::download_dest_path(target, asset);
+    run_with_urls(&endpoint, token, target, asset, &url, &sums)
+}
+
+/// [`run`] with the two release URLs supplied, so the verified-buffer handoff
+/// can be driven against a local fake release in tests. The bytes posted are
+/// exactly the buffer whose SHA-256 matched the trusted `SHA256SUMS` line: the
+/// download returns the buffer and its digest from one pass, and the request
+/// body is that buffer (C1). No pathname is reopened between the check and the
+/// POST, and no shared, predictable temp path is involved.
+pub fn run_with_urls(
+    endpoint: &str,
+    token: &str,
+    target: &str,
+    asset: &'static str,
+    asset_url: &str,
+    sums_url: &str,
+) -> Result<Reply, String> {
+    // The same verified path the client updater uses: one hasher, one
+    // SHA256SUMS parse, one download implementation.
     let (progress, _rx) = mpsc::channel();
-    let sha256 = crate::update::download_verified_hash(&url, &sums, asset, &dest, &progress)?;
-    let package = std::fs::read(&dest).map_err(|e| format!("read {asset}: {e}"))?;
-    let result = post_package(&endpoint, token, target, &sha256, &package);
-    let _ = std::fs::remove_file(&dest);
-    result
+    let (package, sha256) =
+        crate::update::download_verified_buffer(asset_url, sums_url, asset, &progress)?;
+    post_package(endpoint, token, target, &sha256, &package)
 }
 
 #[cfg(test)]
@@ -436,29 +578,51 @@ mod tests {
     use super::*;
     use ebbtop_core::update::AGENT_LINUX_X86_64_ASSET;
 
+    fn source_a() -> SourceId {
+        SourceId::new("host-a", "ws://host-a:45976/ws")
+    }
+
+    fn source_b() -> SourceId {
+        SourceId::new("host-b", "ws://host-b:45976/ws")
+    }
+
+    /// A state machine bound to host A under generation 1.
+    fn bound_a() -> AgentUpgrade {
+        let mut up = AgentUpgrade::default();
+        up.select(source_a(), 1);
+        up
+    }
+
     #[test]
     fn idle_is_the_starting_state_and_a_push_is_allowed() {
-        let mut up = AgentUpgrade::default();
+        // Unbound state cannot act: an observation must belong to a host.
+        let mut unbound = AgentUpgrade::default();
+        assert_eq!(unbound.phase(), &Phase::Idle);
+        assert!(!unbound.can_push(), "no host selected yet");
+        assert!(!unbound.begin("0.4.4", "v0.5.1", Some("nonce-a")));
+
+        let mut up = bound_a();
         assert_eq!(up.phase(), &Phase::Idle);
         assert!(up.can_push());
         assert_eq!(up.unsupported_reason(), None);
-        assert!(up.begin("0.4.4", "v0.5.1"));
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
         // One request at a time.
-        assert!(!up.begin("0.4.4", "v0.5.1"));
+        assert!(!up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
         assert_eq!(
             up.phase(),
             &Phase::InFlight {
                 from: "0.4.4".into(),
-                target: "v0.5.1".into()
+                target: "v0.5.1".into(),
+                boot_nonce: Some("nonce-a".into()),
             }
         );
     }
 
     #[test]
     fn a_202_moves_to_upgrading_and_the_target_version_confirms_it() {
-        let mut up = AgentUpgrade::default();
-        assert!(up.begin("0.4.4", "v0.5.1"));
-        up.replied(classify(202, ""), Some("nonce-a"), 1_000);
+        let mut up = bound_a();
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
+        up.replied(classify(202, ""), 1_000);
         assert_eq!(
             up.phase(),
             &Phase::Upgrading {
@@ -483,11 +647,28 @@ mod tests {
         assert!(up.can_push());
     }
 
+    /// C2: the baseline nonce is the one captured at admission. `replied` has
+    /// no nonce parameter at all, so a metric frame that arrives while the POST
+    /// is in flight (or just before the reply is drained) cannot become the
+    /// rollback baseline.
+    #[test]
+    fn the_baseline_nonce_is_captured_at_admission() {
+        let mut up = bound_a();
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-admit")));
+        up.replied(classify(202, ""), 1_000);
+        match up.phase() {
+            Phase::Upgrading { boot_nonce, .. } => {
+                assert_eq!(boot_nonce.as_deref(), Some("nonce-admit"))
+            }
+            other => panic!("expected upgrading, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_changed_boot_nonce_with_the_old_version_is_a_rollback() {
-        let mut up = AgentUpgrade::default();
-        assert!(up.begin("0.4.4", "v0.5.1"));
-        up.replied(classify(202, ""), Some("nonce-a"), 1_000);
+        let mut up = bound_a();
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
+        up.replied(classify(202, ""), 1_000);
         // The restarted host reports the old build under a new nonce: the
         // installer rolled back, so the journal is the next step.
         assert!(up.observe(Some("0.4.4"), Some("nonce-b"), 5_000));
@@ -500,11 +681,28 @@ mod tests {
         );
     }
 
+    /// C2: rollback requires the old version, not merely a changed nonce. A
+    /// host that restarts on some third build is still being watched.
+    #[test]
+    fn a_changed_nonce_on_a_third_version_is_not_a_rollback() {
+        let mut up = bound_a();
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
+        up.replied(classify(202, ""), 1_000);
+        assert!(
+            !up.observe(Some("0.5.0"), Some("nonce-b"), 5_000),
+            "a third version was treated as a rollback"
+        );
+        assert!(matches!(up.phase(), Phase::Upgrading { .. }));
+        // The old version under the new nonce is the rollback.
+        assert!(up.observe(Some("0.5.1"), Some("nonce-b"), 6_000));
+        assert!(matches!(up.phase(), Phase::RolledBack { .. }));
+    }
+
     #[test]
     fn a_silent_host_fails_when_the_watch_window_ends() {
-        let mut up = AgentUpgrade::default();
-        assert!(up.begin("0.4.4", "v0.5.1"));
-        up.replied(classify(202, ""), Some("nonce-a"), 1_000);
+        let mut up = bound_a();
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
+        up.replied(classify(202, ""), 1_000);
         let window = WATCH_WINDOW.as_millis() as u64;
         assert!(!up.observe(Some("0.4.4"), Some("nonce-a"), 1_000 + window - 1));
         assert!(up.observe(Some("0.4.4"), Some("nonce-a"), 1_000 + window));
@@ -518,10 +716,11 @@ mod tests {
             (403, "read-only token scope"),
             (404, ""),
             (501, "unsupported platform"),
+            (501, "unsupported manager"),
         ] {
-            let mut up = AgentUpgrade::default();
-            assert!(up.begin("0.4.4", "v0.5.1"));
-            up.replied(classify(status, body), None, 1_000);
+            let mut up = bound_a();
+            assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
+            up.replied(classify(status, body), 1_000);
             assert!(
                 matches!(up.phase(), Phase::Unsupported { .. }),
                 "{status} {body:?} must be unsupported"
@@ -529,17 +728,45 @@ mod tests {
             assert!(up.unsupported_reason().is_some(), "{status} {body:?}");
             assert!(!up.can_push(), "{status} {body:?} must not be retried");
             assert!(
-                !up.begin("0.4.4", "v0.5.1"),
+                !up.begin("0.4.4", "v0.5.1", Some("nonce-a")),
                 "{status} {body:?} started a second request"
             );
         }
     }
 
+    /// The corrected reply contract: a user manager that refuses the transient
+    /// unit answers `501` and is unsupported (fall back to the notice); an
+    /// operational start failure stays `500` and retryable.
+    #[test]
+    fn a_manager_refusal_501_is_sticky_and_500_stays_retryable() {
+        let mut up = bound_a();
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
+        up.replied(classify(501, "unsupported manager"), 1_000);
+        assert_eq!(
+            up.phase(),
+            &Phase::Unsupported {
+                reason: "unsupported manager".into()
+            }
+        );
+        assert!(!up.can_push(), "501 must not be retried");
+
+        let mut up = bound_a();
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
+        up.replied(classify(500, "upgrade unit did not start"), 1_000);
+        assert_eq!(
+            up.phase(),
+            &Phase::Failed {
+                reason: "500: upgrade unit did not start".into()
+            }
+        );
+        assert!(up.can_push(), "500 is an operational failure and retryable");
+    }
+
     #[test]
     fn a_failed_reply_names_the_reason_and_may_be_retried() {
-        let mut up = AgentUpgrade::default();
-        assert!(up.begin("0.4.4", "v0.5.1"));
-        up.replied(classify(500, "staging failed"), None, 1_000);
+        let mut up = bound_a();
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
+        up.replied(classify(500, "staging failed"), 1_000);
         assert_eq!(
             up.phase(),
             &Phase::Failed {
@@ -548,8 +775,8 @@ mod tests {
         );
         assert!(up.can_push(), "a transient failure may be retried");
         // A local failure (transport, hash) lands the same way.
-        let mut up = AgentUpgrade::default();
-        assert!(up.begin("0.4.4", "v0.5.1"));
+        let mut up = bound_a();
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
         up.fail("hash mismatch for ebbtop-agent-linux-x86_64.tar.gz");
         assert!(matches!(up.phase(), Phase::Failed { .. }));
     }
@@ -558,9 +785,9 @@ mod tests {
     /// agent from before 0.5.1) ends the push for the session.
     #[test]
     fn a_404_is_never_retried_in_the_session() {
-        let mut up = AgentUpgrade::default();
-        assert!(up.begin("0.5.0", "v0.5.1"));
-        up.replied(classify(404, ""), None, 1_000);
+        let mut up = bound_a();
+        assert!(up.begin("0.5.0", "v0.5.1", Some("nonce-a")));
+        up.replied(classify(404, ""), 1_000);
         assert_eq!(
             up.phase(),
             &Phase::Unsupported {
@@ -568,13 +795,53 @@ mod tests {
             }
         );
         assert!(!up.can_push());
-        assert!(!up.begin("0.5.0", "v0.5.1"));
+        assert!(!up.begin("0.5.0", "v0.5.1", Some("nonce-a")));
         assert_eq!(
             up.unsupported_reason(),
             Some("agent has no upgrade endpoint")
         );
         // A newer target does not clear it either: the host has no route.
-        assert!(!up.begin("0.5.0", "v0.6.0"));
+        assert!(!up.begin("0.5.0", "v0.6.0", Some("nonce-a")));
+    }
+
+    /// C2: every observation belongs to a selection. Leaving A for B drops the
+    /// in-flight attempt and A's refusal stays with A; a re-selection of A under
+    /// a later generation is a new epoch, so A's old attempt does not return.
+    #[test]
+    fn a_selection_generation_binds_the_attempt_and_keeps_refusals_per_host() {
+        let mut up = bound_a();
+        assert!(up.begin("0.4.4", "v0.5.1", Some("nonce-a")));
+        // Switch to B while A's push is pending.
+        up.select(source_b(), 2);
+        assert_eq!(up.phase(), &Phase::Idle, "A's attempt followed B");
+        assert!(up.can_push());
+        // A's late 404 is recorded against A and never touches B.
+        up.record_refusal(source_a(), "agent has no upgrade endpoint".into());
+        assert_eq!(up.phase(), &Phase::Idle);
+        assert!(up.can_push(), "A's 404 suppressed B");
+        // Back to A under a new generation: A's refusal is restored.
+        up.select(source_a(), 3);
+        assert_eq!(
+            up.phase(),
+            &Phase::Unsupported {
+                reason: "agent has no upgrade endpoint".into()
+            }
+        );
+        assert!(!up.can_push());
+        // Re-selecting the same host under a new generation starts over, so an
+        // earlier epoch's in-flight attempt is not resurrected either.
+        let mut up = bound_a();
+        assert!(up.begin("0.5.1", "v0.5.2", Some("nonce-a")));
+        up.select(source_a(), 2);
+        assert_eq!(up.phase(), &Phase::Idle);
+        // A refusal recorded while its host is selected surfaces at once.
+        up.record_refusal(source_a(), "read-only token scope".into());
+        assert_eq!(
+            up.phase(),
+            &Phase::Unsupported {
+                reason: "read-only token scope".into()
+            }
+        );
     }
 
     #[test]
@@ -625,6 +892,49 @@ mod tests {
         ));
     }
 
+    /// C4: a tag outside the stable domain is refused here, before a download,
+    /// and falls back to the notice rather than being attempted and answered
+    /// `400` by the agent. The accepted side is the agent's own table.
+    #[test]
+    fn a_prerelease_or_outside_domain_target_is_refused_before_dispatch() {
+        for target in [
+            "v0.6.0-rc.1",
+            "0.6.0-beta",
+            "0.6.0.0.0",
+            "0.6.0+meta",
+            "1",
+            "dev",
+            "V0.6.0",
+        ] {
+            match plan(Some("0.5.1"), target, Some("x86_64")) {
+                Plan::Notice { reason } => {
+                    assert!(
+                        reason.contains("stable"),
+                        "{target:?}: refusal does not name the domain: {reason}"
+                    );
+                }
+                Plan::Push { .. } => panic!("{target:?} was dispatched"),
+            }
+        }
+        // The stable forms, including four components and a two-component
+        // target, are pushed (missing components count as zero).
+        for target in ["v0.5.2", "0.5.2.0", "0.6", "0.5.1.1"] {
+            assert!(
+                matches!(
+                    plan(Some("0.5.1"), target, Some("x86_64")),
+                    Plan::Push { .. }
+                ),
+                "{target:?} must be dispatched"
+            );
+        }
+        // A running pre-release is not read as a stable version to upgrade
+        // from: it is unknown, so the notice is shown.
+        assert!(matches!(
+            plan(Some("0.5.1-rc.1"), "v0.5.2", Some("x86_64")),
+            Plan::Notice { .. }
+        ));
+    }
+
     #[test]
     fn reply_classification_covers_the_named_refusals() {
         assert_eq!(classify(202, ""), Reply::Accepted);
@@ -645,6 +955,20 @@ mod tests {
             classify(501, "unsupported platform"),
             Reply::Unsupported {
                 reason: "unsupported platform".into()
+            }
+        );
+        // The corrected reply contract: the user manager refusing the unit is
+        // also 501, and lands unsupported exactly like the platform case.
+        assert_eq!(
+            classify(501, "unsupported manager"),
+            Reply::Unsupported {
+                reason: "unsupported manager".into()
+            }
+        );
+        assert_eq!(
+            classify(501, ""),
+            Reply::Unsupported {
+                reason: "unsupported platform or manager".into()
             }
         );
         // A refusal body is not required for the three status-only cases.
@@ -717,42 +1041,97 @@ mod tests {
         // Junk cannot become a URL at all.
         assert_eq!(release_asset_url("../../etc", "x"), None);
         assert_eq!(release_sums_url(""), None);
+        // C4: only the stable domain addresses a release.
+        for outside in ["v0.5.1-rc.1", "0.5.1.0.1", "1", "dev", "0.5.1+meta"] {
+            assert_eq!(
+                release_asset_url(outside, AGENT_LINUX_X86_64_ASSET),
+                None,
+                "{outside:?} produced an asset URL"
+            );
+            assert_eq!(release_sums_url(outside), None, "{outside:?}");
+        }
+    }
+
+    /// Read one HTTP request (headers plus Content-Length body) off `sock`.
+    fn read_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).expect("read");
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&buf[..n]);
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&req[..pos]).to_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if req.len() >= pos + 4 + want {
+                    break;
+                }
+            }
+        }
+        req
     }
 
     /// Serve exactly one HTTP request on loopback and answer with `response`.
     /// Returns the route URL for the agent port and the captured request bytes.
     fn serve_once(response: &'static str) -> (String, std::thread::JoinHandle<Vec<u8>>) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let handle = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().expect("accept");
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = sock.read(&mut buf).expect("read");
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&req[..pos]).to_lowercase();
-                    let want = head
-                        .lines()
-                        .find_map(|l| l.trim().strip_prefix("content-length:"))
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if req.len() >= pos + 4 + want {
-                        break;
-                    }
-                }
-            }
+            let req = read_request(&mut sock);
             sock.write_all(response.as_bytes()).expect("write");
             let _ = sock.flush();
             req
         });
         (format!("http://{addr}{ENDPOINT}"), handle)
+    }
+
+    /// One HTTP response with a fixed body and `connection: close`.
+    fn response(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Serve `responses` in order, one connection each, and capture every
+    /// request. Returns the base URL and the join handle.
+    fn serve_times(responses: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for body in responses {
+                let (mut sock, _) = listener.accept().expect("accept");
+                reqs.push(read_request(&mut sock));
+                sock.write_all(&body).expect("write");
+                let _ = sock.flush();
+            }
+            reqs
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     /// The request the agent actually receives: the credential in the `Bearer`
@@ -834,11 +1213,96 @@ mod tests {
         );
     }
 
+    /// C1: the POST body is the exact buffer the trusted `SHA256SUMS` verified.
+    /// A stand-in for the old shared destination path (a directory, so nothing
+    /// can be renamed onto it) is never consulted: the push no longer reopens a
+    /// pathname after the check, so the request succeeds and carries the
+    /// verified bytes while the old handoff would have failed to read or
+    /// replace that path.
+    #[test]
+    fn the_posted_bytes_are_the_bytes_that_were_verified() {
+        const PACKAGE: &[u8] = b"AGENT-PACKAGE-FIXTURE-BYTES";
+        let digest = sha256_hex(PACKAGE);
+        let sums = format!("{digest}  {AGENT_LINUX_X86_64_ASSET}\n");
+        let (release, release_handle) = serve_times(vec![
+            response("200 OK", sums.as_bytes()),
+            response("200 OK", PACKAGE),
+        ]);
+        let (agent, agent_handle) = serve_times(vec![response("202 Accepted", b"{}")]);
+        // The path the pre-correction code downloaded to and then reopened for
+        // the request. A directory is a portable "not a file this process can
+        // replace or read": the new handoff never touches it.
+        let decoy = crate::update::download_dest_path("v0.5.2", AGENT_LINUX_X86_64_ASSET);
+        let _ = std::fs::remove_dir_all(&decoy);
+        let _ = std::fs::remove_file(&decoy);
+        std::fs::create_dir_all(&decoy).expect("occupy the old shared destination path");
+        let reply = run_with_urls(
+            &format!("{agent}{ENDPOINT}"),
+            "tok",
+            "v0.5.2",
+            AGENT_LINUX_X86_64_ASSET,
+            &format!("{release}/asset"),
+            &format!("{release}/SHA256SUMS"),
+        )
+        .expect("the fake release and agent answered");
+        assert_eq!(reply, Reply::Accepted);
+        let reqs = agent_handle.join().expect("agent thread");
+        let req = &reqs[0];
+        let text = String::from_utf8_lossy(req);
+        assert!(
+            text.to_lowercase()
+                .contains(&format!("x-ebbtop-sha256: {digest}")),
+            "the digest header is not the verified digest: {text}"
+        );
+        assert!(
+            req.windows(PACKAGE.len()).any(|w| w == PACKAGE),
+            "the POST body is not the verified bytes"
+        );
+        let _ = std::fs::remove_dir_all(&decoy);
+        let _ = release_handle.join();
+    }
+
+    /// C1 negative control: bytes that fail the trusted digest never reach the
+    /// agent at all, so no unverified body can be posted.
+    #[test]
+    fn a_hash_mismatch_never_reaches_the_agent() {
+        const PACKAGE: &[u8] = b"TAMPERED-PACKAGE";
+        let wrong = "0".repeat(64);
+        let sums = format!("{wrong}  {AGENT_LINUX_X86_64_ASSET}\n");
+        let (release, release_handle) = serve_times(vec![
+            response("200 OK", sums.as_bytes()),
+            response("200 OK", PACKAGE),
+        ]);
+        let agent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind agent");
+        agent.set_nonblocking(true).expect("nonblocking");
+        let addr = agent.local_addr().expect("addr");
+        let err = run_with_urls(
+            &format!("http://{addr}{ENDPOINT}"),
+            "tok",
+            "v0.5.2",
+            AGENT_LINUX_X86_64_ASSET,
+            &format!("{release}/asset"),
+            &format!("{release}/SHA256SUMS"),
+        )
+        .expect_err("the digests disagree");
+        assert!(err.contains("hash mismatch"), "unexpected error: {err}");
+        assert!(
+            agent.accept().is_err(),
+            "the agent received a request for unverified bytes"
+        );
+        let _ = release_handle.join();
+    }
+
     #[test]
     fn the_header_carries_the_version_without_the_tag_prefix() {
         assert_eq!(header_version("v0.5.1").as_deref(), Some("0.5.1"));
         assert_eq!(header_version("0.5.1").as_deref(), Some("0.5.1"));
-        assert_eq!(header_version("v0.5.1+build.7").as_deref(), Some("0.5.1"));
+        assert_eq!(header_version("0.5").as_deref(), Some("0.5"));
+        assert_eq!(header_version("v0.5.1.0").as_deref(), Some("0.5.1.0"));
+        // C4: outside the stable domain there is no header at all.
+        assert_eq!(header_version("v0.5.1+build.7"), None);
+        assert_eq!(header_version("0.5.1-rc.1"), None);
+        assert_eq!(header_version("0.5.1.0.1"), None);
         assert_eq!(header_version("junk"), None);
         // The published package name the endpoint is fed is the release's own.
         assert_eq!(AGENT_LINUX_X86_64_ASSET, "ebbtop-agent-linux-x86_64.tar.gz");

@@ -204,6 +204,73 @@ pub fn same_version(a: &str, b: &str) -> bool {
     compare_versions(a, b) == Some(Ordering::Equal)
 }
 
+/// The stable release domain both ends enforce: exactly two to four numeric
+/// components after an optional leading `v`, with no pre-release and no build
+/// metadata. A component is one to nine ASCII digits and the whole value is at
+/// most 32 bytes, which is the agent's own `normalize_version` limit.
+///
+/// This is deliberately narrower than [`parse_version`]: an agent in the field
+/// may report a pre-release build, and that still renders, but a *target* the
+/// client would push or download must be in the domain the release workflow
+/// publishes (`.github/workflows/release.yml` serves stable `vX.Y.Z` only).
+pub fn stable_components(version: &str) -> Option<Vec<u64>> {
+    let s = version.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    if s.is_empty() || s.len() > 32 {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for part in s.split('.') {
+        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums.push(part.parse::<u64>().ok()?);
+    }
+    if !(2..=4).contains(&nums.len()) {
+        return None;
+    }
+    Some(nums)
+}
+
+/// The normalized `vX.Y.Z` label of a stable-domain target, or `None` when the
+/// string is outside that domain (`0.5.1-rc.1`, five components, `1`, `dev`).
+pub fn stable_target(version: &str) -> Option<String> {
+    let nums = stable_components(version)?;
+    Some(format!(
+        "v{}",
+        nums.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    ))
+}
+
+/// Compare two stable-domain versions, missing components counting as zero.
+fn stable_cmp(a: &[u64], b: &[u64]) -> Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let ord = a
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&b.get(i).copied().unwrap_or(0));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// True when a stable-domain `agent` version is older than a stable-domain
+/// `target`. A value outside the domain is never "behind" here; callers that
+/// must refuse it use [`stable_target`] first.
+pub fn stable_agent_behind(agent: &str, target: &str) -> bool {
+    match (stable_components(agent), stable_components(target)) {
+        (Some(a), Some(t)) => stable_cmp(&a, &t) == Ordering::Less,
+        _ => false,
+    }
+}
+
 /// Decide whether the dismissible notice should be shown. A host that has
 /// not reported a readable version, a host that is at (or ahead of) the
 /// release target, and a version the operator already dismissed all stay
@@ -482,5 +549,47 @@ mod tests {
         assert_eq!(agent_version_label(Some("dev")), None);
         assert!(agent_upgrade_command("v0.5.1").contains("--update"));
         assert!(agent_upgrade_command("v0.5.1").contains("ebbtop-install.sh"));
+    }
+
+    /// C4: the client and the agent admit the same release tags. The table is
+    /// the one the agent's A6/C4 card names, so a target the client would push
+    /// is exactly a target the agent accepts.
+    #[test]
+    fn the_stable_domain_is_the_one_the_agent_enforces() {
+        for (raw, want) in [
+            ("0.5.1", Some("v0.5.1")),
+            ("0.5.1.0", Some("v0.5.1.0")),
+            ("0.5", Some("v0.5")),
+            ("0.5.1-rc.1", None),
+            ("v0.5.1", Some("v0.5.1")),
+            ("0.5.1.0.1", None),
+        ] {
+            assert_eq!(stable_target(raw).as_deref(), want, "{raw:?}");
+        }
+        // The domain is digits and dots only: no pre-release, no build
+        // metadata, no leading uppercase tag, at least two components.
+        for raw in [
+            "1",
+            "V0.5.1",
+            "0.5.1+meta",
+            "0.5.1-",
+            "0..1",
+            "0.5.1.alpha",
+            "  ",
+            "0.5.1234567890",
+            "dev",
+        ] {
+            assert_eq!(stable_target(raw), None, "{raw:?} is outside the domain");
+            assert!(stable_components(raw).is_none(), "{raw:?}");
+        }
+        // Missing trailing components count as zero, as the agent's
+        // `is_newer` does.
+        assert!(stable_agent_behind("0.5", "0.5.1"));
+        assert!(!stable_agent_behind("0.5.0", "0.5"));
+        assert!(!stable_agent_behind("0.5.1", "0.5"));
+        assert!(stable_agent_behind("0.5.1.1", "0.6"));
+        assert!(stable_agent_behind("v0.5.1", "0.5.2"));
+        assert!(!stable_agent_behind("0.5.2", "0.5.2"));
+        assert!(!stable_agent_behind("0.5.1-rc.1", "0.5.2"));
     }
 }
