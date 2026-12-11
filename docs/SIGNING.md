@@ -399,7 +399,11 @@ process](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app
 so a release run that waited for `Published` would fail on every real tag.
 
 Before committing, the wrapper reads the current status and refuses unless it
-is `Published`. This is deliberate and it is the one case where a release does
+is `Published` — with one resume exception: a `PendingCommit` draft that
+already carries this release's package is this release's own leftover from a
+stopped attempt, and the draft publish recreates it from the verified
+package. Any other open draft still refuses. The `Published` rule is
+deliberate and it is the one case where a release does
 not reach the Store on the tag: `msstore publish` deletes an existing pending
 submission before creating its own (`PublishAsync` in
 [IStorePackagedAPIExtensions.cs](https://github.com/microsoft/msstore-cli/blob/main/MSStore.CLI/Helpers/IStorePackagedAPIExtensions.cs)),
