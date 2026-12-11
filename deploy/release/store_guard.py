@@ -37,6 +37,18 @@ both are what the release needs:
 The decision table (exhaustive; anything not listed refuses):
 
     no intent, status NOT_SUBMITTED          -> SUBMIT (after claiming intent)
+    no intent, status Published and the      -> SUBMIT (after claiming intent):
+      catalog serves an older version,        Published is the previous
+      not yet this release                    submission's closed state, which
+                                                the publisher requires; the
+                                                catalog line proves this release
+                                                is not the one already served
+    no intent, status Published and the      -> STOP: this release may already
+      catalog already serves this release     be live with no intent recorded
+    no intent, status Published with no      -> STOP: without the catalog half
+      readable catalog line                   of the read, Published cannot be
+                                                told apart from an unrecorded
+                                                submission of this release
     no intent, status anything else          -> STOP: a submission we did not
                                                 record exists; a human reconciles
     intent ours, no result, status NOT_SUBMITTED
@@ -312,6 +324,9 @@ def decide(
     status_outcome: str,
     status_word: str,
     want: dict,
+    catalog_state: str = "",
+    catalog_version: str = "",
+    catalog_detail: str = "",
 ) -> tuple[str, str]:
     """Return (decision, reason). Every branch is named; nothing is implicit."""
     if intent is not None and not same_identity(intent, want):
@@ -340,6 +355,38 @@ def decide(
     if intent is None:
         if status_outcome == "NOT_SUBMITTED":
             return ("SUBMIT", "no intent and no submission recorded for this release")
+        if status_outcome == "ACCEPTED" and status_word.lower() == "published":
+            # Published is the previous submission's closed, live state, and
+            # the publisher refuses to open a draft over anything else. It
+            # reaches this guard classified ACCEPTED, so without the catalog
+            # half of the same status read it is indistinguishable from an
+            # unrecorded submission of this release that already published.
+            # The catalog version is the only evidence that separates them.
+            want_version = (want["tag"][1:] if want["tag"].startswith("v")
+                            else want["tag"])
+            if (catalog_state == PENDING_CERTIFICATION
+                    and catalog_detail.rstrip().endswith(f"not yet {want_version}")):
+                return ("SUBMIT",
+                        "Partner Center reports the previous submission "
+                        f"Published and the catalog serves an older version, "
+                        f"not yet {want_version}; no submission of this "
+                        "release is in flight and no intent exists")
+            if catalog_state == LIVE and catalog_version == want_version:
+                return ("STOP_UNRECORDED_SUBMISSION",
+                        "Partner Center reports Published and the catalog "
+                        f"already serves {want_version}, but no intent was "
+                        "ever recorded; a submission we did not author may "
+                        "already be live")
+            if catalog_state == FAILED:
+                return ("STOP_UNRECORDED_SUBMISSION",
+                        f"Partner Center reports Published but the catalog "
+                        f"serves a version newer than {want_version} "
+                        f"({catalog_detail}); this release is superseded "
+                        "with no intent recorded")
+            return ("STOP_UNREADABLE_STATUS",
+                    "Partner Center reports Published but the catalog half of "
+                    "the status read cannot prove this release is not "
+                    f"already served ({catalog_state or 'no catalog line'})")
         if status_outcome == "ACCEPTED":
             return ("STOP_UNRECORDED_SUBMISSION",
                     f"Partner Center reports {status_word} but no intent was ever "
@@ -421,7 +468,8 @@ def main(argv: list[str]) -> int:
                 "submission would commit",
             )
 
-        status_outcome, status_word = read_status(args)
+        status_outcome, status_word, catalog_state, catalog_version, \
+            catalog_detail = read_status(args)
         ledger = Ledger(args.gh, args.repo, args.ledger_namespace)
         intent = ledger.read("intent", args.tag)
         result = ledger.read("result", args.tag)
@@ -429,6 +477,8 @@ def main(argv: list[str]) -> int:
         decision, reason = decide(
             intent=intent, result=result,
             status_outcome=status_outcome, status_word=status_word, want=want,
+            catalog_state=catalog_state, catalog_version=catalog_version,
+            catalog_detail=catalog_detail,
         )
         out.update({"decision": decision, "reason": reason})
         if args.diagnose:
@@ -534,8 +584,16 @@ def record_result(ledger: Ledger, want: dict, outcome: str, status_word: str) ->
                    "a result for this tag belongs to another release")
 
 
-def read_status(args) -> tuple[str, str]:
-    """Read the Partner Center submission status through the publisher wrapper."""
+def read_status(args) -> tuple[str, str, str, str, str]:
+    """Read the Partner Center submission status through the publisher wrapper.
+
+    Returns the submission outcome and word, then the catalog half of the
+    same read (`CHECK_CATALOG <state> <version> <detail>`, as printed by
+    `--check-status --catalog-version`): the catalog state, the served
+    version when the state carries one (LIVE), and the detail text
+    otherwise. A status file with no catalog line yields empty catalog
+    fields, never invented ones.
+    """
     if args.status_output is not None:
         text = Path(args.status_output).read_text(encoding="utf-8")
     else:
@@ -546,12 +604,23 @@ def read_status(args) -> tuple[str, str]:
         )
     outcome = "UNREADABLE"
     word = ""
+    catalog_state = ""
+    catalog_version = ""
+    catalog_detail = ""
     for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[0] == "CHECK_STATUS":
             outcome = parts[1]
             word = " ".join(parts[2:])
-    return outcome, word
+        elif len(parts) >= 2 and parts[0] == "CHECK_CATALOG":
+            catalog_state = parts[1]
+            if catalog_state == LIVE and len(parts) >= 3:
+                catalog_version = parts[2]
+                catalog_detail = " ".join(parts[3:])
+            else:
+                catalog_version = ""
+                catalog_detail = " ".join(parts[2:])
+    return outcome, word, catalog_state, catalog_version, catalog_detail
 
 
 if __name__ == "__main__":

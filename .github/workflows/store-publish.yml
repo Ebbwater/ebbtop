@@ -216,8 +216,14 @@ jobs:
           GIT_CONFIG_VALUE_0: 'false'
         with:
           # The tag's own scripts, so the guard that submits is the one reviewed
-          # with the release it submits.
-          ref: ${{ steps.target.outputs.sha }}
+          # with the release it submits. A manual recovery dispatch is the one
+          # deliberate exception: it runs the scripts of the ref it was
+          # dispatched from (reviewed main), because a guard defect found by a
+          # tag run can only be recovered by dispatching the fixed guard. The
+          # receipt still binds the submission to the tag, commit and MSIX
+          # digest exactly; only the submitting machinery is the dispatch
+          # ref's.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || steps.target.outputs.sha }}
           fetch-depth: 1
 
       - uses: actions/setup-python@v5
