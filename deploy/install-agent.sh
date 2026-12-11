@@ -7,7 +7,8 @@
 #                                               (no git, cargo or rustc needed)
 #   ./install-agent.sh --update                  stage, probe and swap a new
 #                                               binary; keep the old one on any
-#                                               failure (idempotent)
+#                                               failure (idempotent) and end
+#                                               with one result= line
 #   ./install-agent.sh --uninstall [--purge]    stop and remove it again;
 #                                               --purge also deletes the token
 #                                               and the pairing state
@@ -39,6 +40,25 @@ ADDR="${EBBTOP_ADDR:-}"
 SERVICE_UNIT="ebbtop-agent.service"
 UPDATE_MODE=0
 
+# --- machine-readable outcome ----------------------------------------------
+# A --update run ends with exactly one parsable line on stdout, and the same
+# line is journalled:
+#   result=rejected-before-swap     nothing was swapped; the host is untouched
+#   result=installed version=<v>    the host is at <v> and healthy
+#   result=restored version=<v>     the swap failed and <v> runs again
+#   result=failed reason=<r>        the previous state could not be restored
+# The pushed-upgrade caller reports state from what it observes, so it must be
+# able to tell "refused before the swap" from "swapped and restored" from
+# "swapped and broken".
+UPDATE_RESULT=""
+UPDATE_STARTED=0
+UPDATE_TMP=""
+SWAPPED=0
+SWAP_PREV_SHA=""
+SWAP_PREV_VER=""
+SWAP_HAD_UNIT=0
+SWAP_RESTORING=0
+
 usage() {
   cat >&2 <<'USAGE'
 usage: install-agent.sh [--prebuilt] [--update | --rollback | --uninstall [--purge]]
@@ -51,6 +71,9 @@ usage: install-agent.sh [--prebuilt] [--update | --rollback | --uninstall [--pur
                  candidate, check its version, probe it on loopback, probe the
                  unit, then swap. Any failure restores the previous binary and
                  unit and prints the journal hint. Never upgrades by itself.
+                 The last line on stdout is one result the caller can parse:
+                 result=rejected-before-swap, result=installed version=<v>,
+                 result=restored version=<v>, or result=failed reason=<r>.
   --rollback     restore the previous binary saved as ebbtop-agent.bak
   --uninstall    stop and disable the unit, remove the unit file and the
                  binary; keep ~/services/ebbtop-agent (token and settings)
@@ -61,6 +84,42 @@ USAGE
 }
 
 die() { echo "install-agent.sh: $*" >&2; exit 1; }
+
+# Print the one result line and journal the same text. Called once, on the path
+# that knows the outcome.
+emit_result() {
+  UPDATE_RESULT="$1"
+  printf '%s\n' "$1"
+  journal_note "$1"
+}
+
+# EXIT backstop. A --update run that leaves without naming its outcome still
+# ends with a result line (an unguarded command or a signal, not a path this
+# file knows), a run that had already swapped still tries the restore, and the
+# staging directory never survives the run.
+cleanup_update() {
+  if [[ -n "$UPDATE_TMP" && -d "$UPDATE_TMP" ]]; then rm -rf -- "$UPDATE_TMP"; fi
+  if (( UPDATE_STARTED )) && [[ -z "$UPDATE_RESULT" ]]; then
+    if (( SWAPPED )) && (( SWAP_RESTORING == 0 )); then
+      swap_failed "the update exited before it reported its outcome"
+    elif (( SWAPPED )); then
+      emit_result "result=failed reason=restore-not-verified"
+    else
+      emit_result "result=rejected-before-swap"
+    fi
+  fi
+}
+trap cleanup_update EXIT
+
+# The version an installed binary reports. Reads `--version` only and never
+# starts the agent; it prints 'unknown' instead of failing, so a caller can
+# always name the restored release.
+installed_version() {
+  local out
+  out="$("$1" --version 2>/dev/null || true)"
+  out="${out##* }"
+  printf '%s' "${out:-unknown}"
+}
 
 migrate_from_kmon() {
   # One-time move from the pre-rename layout. Keeps token and env.
@@ -424,31 +483,61 @@ write_fallback_unit() {
   echo "unit: installed minimal fallback unit ($reason)"
 }
 
-# Restore the previous binary and unit, then prove the service is healthy
-# again before reporting the failure.
+# Restore the previous binary and unit and restart the service. Returns 0 only
+# when the previous bytes are back, the previous unit (when the host had one)
+# is back, and the restarted service is active on a stable MainPID. Only a 0
+# here lets the caller report result=restored; anything else is result=failed.
 restore_previous() {
-  local why="$1" restored="" state=""
+  local why="$1" want_sha="$2" had_unit="$3" restored="" state="" ok=1
   echo "upgrade failed: $why" >&2
-  journal_note "agent update failed: $why; restored the previous binary and unit"
+  journal_note "agent update failed: $why"
   if [[ -f "$SVC/bin/ebbtop-agent.bak" ]]; then
-    mv -f "$SVC/bin/ebbtop-agent.bak" "$SVC/bin/ebbtop-agent"
-    restored="$(sha256sum "$SVC/bin/ebbtop-agent" | cut -d' ' -f1)"
-    echo "restored: previous binary ${restored:0:16}"
+    if mv -f "$SVC/bin/ebbtop-agent.bak" "$SVC/bin/ebbtop-agent"; then
+      restored="$(sha256sum "$SVC/bin/ebbtop-agent" | cut -d' ' -f1)"
+      echo "restored: previous binary ${restored:0:16}"
+    else
+      ok=0
+    fi
+  else
+    ok=0
   fi
+  if [[ -n "$want_sha" && "$restored" != "$want_sha" ]]; then ok=0; fi
   if [[ -f "$UNIT.bak" ]]; then
-    cp -f -- "$UNIT.bak" "$UNIT"
+    cp -f -- "$UNIT.bak" "$UNIT" || ok=0
     echo "restored: previous unit"
+  elif (( had_unit == 1 )); then
+    # The host had a unit before the swap and none could be put back.
+    ok=0
   fi
   systemctl --user daemon-reload 2>/dev/null || true
   systemctl --user reset-failed "$SERVICE_UNIT" >/dev/null 2>&1 || true
-  systemctl --user restart "$SERVICE_UNIT" >/dev/null 2>&1 || true
-  if service_stable "restored service" 2 1; then
-    echo "install failed; the previous version is running again"
-  else
+  systemctl --user restart "$SERVICE_UNIT" >/dev/null 2>&1 || ok=0
+  if ! service_stable "restored service" 2 1; then
+    ok=0
     state="$(systemctl --user is-active "$SERVICE_UNIT" 2>/dev/null || true)"
     echo "restore could not be verified (is-active: ${state:-unknown})"
+  elif (( ok == 0 )); then
+    echo "restore could not be verified (the binary or unit is not the previous one)" >&2
+  fi
+  if (( ok )); then
+    echo "install failed; the previous version is running again"
+    journal_note "agent update: the previous binary and unit are back"
   fi
   journal_hint
+  (( ok ))
+}
+
+# Every post-swap step funnels its failure here: restore the previous release,
+# then print exactly one result line. Returns 1 so the caller propagates.
+swap_failed() {
+  SWAP_RESTORING=1
+  if restore_previous "$1" "$SWAP_PREV_SHA" "$SWAP_HAD_UNIT"; then
+    emit_result "result=restored version=${SWAP_PREV_VER:-unknown}"
+  else
+    echo "the previous version could not be restored and verified" >&2
+    emit_result "result=failed reason=restore-not-verified"
+  fi
+  if [[ -n "$UPDATE_TMP" && -d "$UPDATE_TMP" ]]; then rm -rf -- "$UPDATE_TMP"; UPDATE_TMP=""; fi
   return 1
 }
 
@@ -456,6 +545,12 @@ restore_previous() {
 # upgrades anything: the operator still has to run the named --update command.
 # The release version can be injected for fixture runs; in production it comes
 # from the same GitHub Releases endpoint the desktop updater uses.
+# Every step here must run under errexit: the caller executes this helper in a
+# plain `( set -e; install_update_reminder )` subshell, so the first failed
+# write, chmod, daemon-reload or enable aborts it (nonzero) before the installed
+# line, and the caller reports the reminder as not installed. Do not call this
+# helper from a `||` list, `if` condition or other condition context: bash
+# disables errexit for the whole body there, which is the round-2 defect.
 install_update_reminder() {
   local script="$SVC/bin/agent-update-reminder.sh"
   local unit="$HOME/.config/systemd/user/ebbtop-agent-update-reminder.service"
@@ -516,15 +611,19 @@ Persistent=true
 WantedBy=timers.target
 TIMER
   chmod 644 "$unit" "$timer"
-  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user daemon-reload
   # `enable --now`, not plain `enable`: enabling only links the unit into
   # timers.target.wants, so on a host whose user manager is already running the
   # timer stays loaded and enabled but inactive with no next elapse, and the
   # reminder never fires until the next login. --now starts it and arms the
   # calendar in the same step. Measured on a host where timers.target was active
   # with other timers scheduled: ActiveState=inactive, NextElapseUSecRealtime empty.
-  systemctl --user enable --now ebbtop-agent-update-reminder.timer >/dev/null 2>&1 || true
+  # Nothing here is best-effort: with errexit on (the caller runs this helper in
+  # its own errexit shell), a failed write, reload or enable aborts the helper
+  # before the installed line below, so the operator never sees a false claim.
+  systemctl --user enable --now ebbtop-agent-update-reminder.timer >/dev/null
   echo "reminder: weekly journal reminder installed and armed (read-only, no automatic upgrade)"
+  return 0
 }
 
 # Pairing (P3a) is an opt-in surface of the installed binary. Capability is read
@@ -635,20 +734,24 @@ install_prebuilt() {
 
 # The named, idempotent upgrade path. It stages the package binary, checks its
 # version, probes it on loopback, probes the unit under a temporary name, and
-# only then swaps. Any failure restores the previous binary and unit.
+# only then swaps. Every step after the swap runs under swap_failed, so no
+# failure can exit with the candidate half-installed, and the run always ends
+# with exactly one result= line on stdout.
 install_prebuilt_update() {
-  local dir="$SCRIPT_DIR" tmp prev_sha="" cand_sha="" ver state listen linger running
-  local unit_ok=1 addr="" bind=""
+  local dir="$SCRIPT_DIR" tmp prev_sha="" prev_ver="" cand_sha="" ver state listen linger
+  local unit_ok=1 addr="" bind="" tok=""
+  UPDATE_STARTED=1
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/ebbtop-update.XXXXXXXX")" || die "cannot create a staging directory"
+  UPDATE_TMP="$tmp"
 
-  verify_package "$dir" || { rm -rf -- "$tmp"; return 1; }
-  addr="$(prebuilt_bind)" || { rm -rf -- "$tmp"; return 1; }
+  verify_package "$dir" || { UPDATE_TMP=""; rm -rf -- "$tmp"; return 1; }
+  addr="$(prebuilt_bind)" || { UPDATE_TMP=""; rm -rf -- "$tmp"; return 1; }
   migrate_from_kmon
 
   holder="$(ss -tlnpH "sport = :$PORT" 2>/dev/null || true)"
   if [[ -n "$holder" && "$holder" != *ebbtop-agent* ]]; then
     echo "port $PORT held by something else: $holder" >&2
-    rm -rf -- "$tmp"; return 1
+    UPDATE_TMP=""; rm -rf -- "$tmp"; return 1
   fi
 
   mkdir -p "$SVC/bin" "$(dirname "$UNIT")"
@@ -657,9 +760,13 @@ install_prebuilt_update() {
 
   # Idempotence: the verified candidate is already the installed binary and
   # the unit is either the packaged one or a recorded fallback. Prove the
-  # service is healthy and change nothing.
+  # service is healthy and change nothing. The host is at this version, so the
+  # result line says installed; only the result line is new on this path.
   if [[ -f "$SVC/bin/ebbtop-agent" ]]; then
     prev_sha="$(sha256sum "$SVC/bin/ebbtop-agent" | cut -d' ' -f1)"
+    # Read before anything is staged or swapped: this is the release a failed
+    # swap has to name when it restores.
+    prev_ver="$(installed_version "$SVC/bin/ebbtop-agent")"
     if [[ "$prev_sha" == "$cand_sha" ]] \
        && { cmp -s "$dir/ebbtop-agent.service" "$UNIT" || [[ -f "$SVC/unit-fallback" ]]; }; then
       if service_stable "installed service" 3 1; then
@@ -674,7 +781,8 @@ install_prebuilt_update() {
         else
           echo "unit: unchanged"
         fi
-        rm -rf -- "$tmp"
+        UPDATE_TMP=""; rm -rf -- "$tmp"
+        emit_result "result=installed version=${ver:-unknown}"
         return 0
       fi
       echo "installed binary is at version $ver but the service is not stable; re-staging"
@@ -685,58 +793,92 @@ install_prebuilt_update() {
   # candidate has proved both its version and its probe.
   install -m 755 "$dir/ebbtop-agent" "$SVC/bin/ebbtop-agent.new"
   if ! probe_candidate_binary "$SVC/bin/ebbtop-agent.new" "$dir" "$tmp"; then
-    rm -f -- "$SVC/bin/ebbtop-agent.new"; rm -rf -- "$tmp"
+    rm -f -- "$SVC/bin/ebbtop-agent.new"; UPDATE_TMP=""; rm -rf -- "$tmp"
     return 1
   fi
   probe_candidate_unit "$dir" "$tmp" || unit_ok=0
 
   if [[ -f "$SVC/bin/ebbtop-agent" ]]; then
+    prev_sha="$(sha256sum "$SVC/bin/ebbtop-agent" | cut -d' ' -f1)"
+    prev_ver="$(installed_version "$SVC/bin/ebbtop-agent")"
     cp -p "$SVC/bin/ebbtop-agent" "$SVC/bin/ebbtop-agent.bak"
   fi
-  if [[ -f "$UNIT" ]]; then cp -p -- "$UNIT" "$UNIT.bak"; fi
-  install -m 755 "$SVC/bin/ebbtop-agent.new" "$SVC/bin/ebbtop-agent"
-  rm -f -- "$SVC/bin/ebbtop-agent.new"
+  if [[ -f "$UNIT" ]]; then SWAP_HAD_UNIT=1; cp -p -- "$UNIT" "$UNIT.bak"; fi
+  SWAP_PREV_SHA="$prev_sha"
+  SWAP_PREV_VER="$prev_ver"
+
+  # --- the swap ------------------------------------------------------------
+  # From here the host carries the candidate binary. Every step below is
+  # guarded by swap_failed, which puts the previous binary and unit back,
+  # restarts them and verifies the result before the run reports it.
+  SWAPPED=1
+  install -m 755 "$SVC/bin/ebbtop-agent.new" "$SVC/bin/ebbtop-agent" \
+    || { swap_failed "the candidate binary could not be installed"; return 1; }
+  rm -f -- "$SVC/bin/ebbtop-agent.new" \
+    || { swap_failed "the staged candidate could not be removed"; return 1; }
 
   if (( unit_ok )); then
     rm -f -- "$SVC/unit-fallback"
-    install -m 644 "$dir/ebbtop-agent.service" "$UNIT"
+    install -m 644 "$dir/ebbtop-agent.service" "$UNIT" \
+      || { swap_failed "the packaged unit could not be installed"; return 1; }
     echo "unit: packaged unit"
   else
-    write_fallback_unit "$dir" "hardening refused by this host"
+    write_fallback_unit "$dir" "hardening refused by this host" \
+      || { swap_failed "the fallback unit could not be written"; return 1; }
   fi
 
   # agent.env is never rewritten: bind address, token and operator settings
   # survive the update byte-identically.
   if [[ ! -f "$SVC/agent.env" ]]; then
-    ( umask 077
-      tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-      printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_TOKEN=%s\n' "$addr" "$tok" > "$SVC/agent.env"
-      printf '%s\n' "$tok" > "$SVC/ebbtop.token" )
-    chmod 600 "$SVC/agent.env" "$SVC/ebbtop.token"
+    if ! ( umask 077
+      tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" &&
+      printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_TOKEN=%s\n' "$addr" "$tok" > "$SVC/agent.env" &&
+      printf '%s\n' "$tok" > "$SVC/ebbtop.token" ); then
+      swap_failed "the token and agent.env could not be written"; return 1
+    fi
+    chmod 600 "$SVC/agent.env" "$SVC/ebbtop.token" \
+      || { swap_failed "the token and agent.env could not be protected"; return 1; }
   fi
 
-  systemctl --user daemon-reload
+  systemctl --user daemon-reload \
+    || { swap_failed "daemon-reload failed after the swap"; return 1; }
+  # reset-failed only clears a previous failure; it cannot fail the upgrade.
   systemctl --user reset-failed "$SERVICE_UNIT" >/dev/null 2>&1 || true
-  systemctl --user restart "$SERVICE_UNIT"
+  systemctl --user restart "$SERVICE_UNIT" \
+    || { swap_failed "the service failed to restart after the swap"; return 1; }
   if ! service_stable "installed service" 4 2; then
-    restore_previous "service did not reach a stable MainPID after the swap"
-    rm -rf -- "$tmp"; return 1
+    swap_failed "service did not reach a stable MainPID after the swap"; return 1
   fi
 
   # An authenticated probe against the service we just started, using the
   # existing token file and the configured bind address.
   if [[ -f "$SVC/ebbtop.token" ]]; then
-    bind="$(prebuilt_bind)" || { rm -rf -- "$tmp"; return 1; }
+    bind="$(prebuilt_bind)" \
+      || { swap_failed "the configured bind address could not be read after the swap"; return 1; }
     if ! "$SVC/bin/ebbtop-agent" --probe "$bind:$PORT" \
           --token-file "$SVC/ebbtop.token" --timeout-ms 2000 > "$tmp/live-probe.log" 2>&1; then
-      cat "$tmp/live-probe.log" >&2
-      restore_previous "authenticated probe of the running service failed"
-      rm -rf -- "$tmp"; return 1
+      cat "$tmp/live-probe.log" >&2 || true
+      swap_failed "authenticated probe of the running service failed"; return 1
     fi
     echo "probe: live service ok at $bind:$PORT"
   fi
 
-  install_update_reminder
+  # The weekly reminder is ancillary: a host that cannot take the timer still
+  # gets the new agent, so its failure must not roll the swap back. It must not
+  # be swallowed either. The helper runs in its own shell with errexit on, so
+  # the first failed write aborts it; it is called as a plain command, never in
+  # a `||` list or other condition context (that context is what suppressed
+  # errexit inside it in the round-2 defect). The status is read from $? and
+  # turned into one warning; the agent is reported installed either way.
+  local reminder_rc=0
+  set +e
+  ( set -e; install_update_reminder )
+  reminder_rc=$?
+  set -e
+  if (( reminder_rc != 0 )); then
+    echo "warning: weekly journal reminder NOT installed (the agent itself is installed); see the error above for the failed write, then re-run --update" >&2
+    journal_note "agent update: the weekly reminder was not installed; the agent itself is installed"
+  fi
 
   state="$(systemctl --user is-active "$SERVICE_UNIT" 2>/dev/null || true)"
   listen="$(ss -tlnH "sport = :$PORT" | awk '{print $4}' | paste -sd' ' || true)"
@@ -753,7 +895,8 @@ install_prebuilt_update() {
   if supports_pairing "$SVC/bin/ebbtop-agent"; then
     echo "pair: mint a pairing code on this host with: $SVC/bin/ebbtop-agent --pair"
   fi
-  rm -rf -- "$tmp"
+  UPDATE_TMP=""; rm -rf -- "$tmp"
+  emit_result "result=installed version=${ver:-unknown}"
 }
 
 # --- uninstall -------------------------------------------------------------
