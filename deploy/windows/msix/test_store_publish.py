@@ -1021,6 +1021,37 @@ class PublishTests(unittest.TestCase):
         self.assertIn("readback", str(caught.exception))
         self.assertNotIn("submission publish", self.cli_log())
 
+    def _readback_submission(self, notes):
+        return {
+            "Pricing": {"PriceId": "Free"},
+            "Listings": {
+                "en-us": {"BaseListing": {"ReleaseNotes": notes, "Images": []}}
+            },
+        }
+
+    def test_readback_newline_formatting_is_not_a_mismatch(self):
+        # Partner Center may return CRLF endings and a trailing newline
+        # where the listing source has LF and none (v0.5.0 live run,
+        # 2026-12-11: the byte-for-byte gate refused an otherwise exact
+        # readback and no submission committed). Formatting must pass;
+        # content must still match exactly.
+        block = "New since 0.4.4: highlights.\n\n- One. First bullet.\n- Two."
+        store_publish.verify_patched_submission(
+            self._readback_submission(block.replace("\n", "\r\n") + "\r\n"),
+            {"en-us": block}, "Free")
+
+    def test_readback_content_mismatch_reports_evidence(self):
+        block = "New since 0.4.4: highlights.\n\n- One. First bullet."
+        with self.assertRaises(PublishError) as caught:
+            store_publish.verify_patched_submission(
+                self._readback_submission("old notes"),
+                {"en-us": block}, "Free")
+        message = str(caught.exception)
+        self.assertIn("ReleaseNotes do not match", message)
+        self.assertIn(f"expected {len(block)} chars", message)
+        self.assertIn("got 9;", message)
+        self.assertIn("first difference at 0", message)
+
     def test_submission_get_failure_fails_closed(self):
         fake = self.fake_failing_cli(
             "submission", "Error: get exploded", action="get"
