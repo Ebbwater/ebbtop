@@ -365,11 +365,40 @@ strings! {
     LabelAgentVersion => ("Agent version", "代理版本", "代理程式版本"),
     AgentVersionUnknown => ("unknown", "未知", "未知"),
     AgentOutdated => (
-        "agent {} is behind EbbTop {}; upgrade with {}",
-        "代理 {} 落后于 EbbTop {}；升级命令：{}",
-        "代理程式 {} 落後於 EbbTop {}；升級指令：{}"
+        "agent {} is behind EbbTop {}; upgrade with {}, then read {} if it stays behind",
+        "代理 {} 落后于 EbbTop {}；升级命令：{}；若仍落后，请查看 {}",
+        "代理程式 {} 落後於 EbbTop {}；升級指令：{}；若仍落後，請查看 {}"
     ),
     BtnDismiss => ("Dismiss", "忽略", "忽略"),
+    // ---- Pushed agent upgrade (0.5.1) ------------------------------------
+    BtnSendPackage => ("Send package to host", "发送安装包到主机", "傳送安裝包到主機"),
+    UpgradeNotPossible => (
+        "pushed upgrade unavailable for this host: {}",
+        "此主机不支持推送升级：{}",
+        "此主機不支援推送升級：{}"
+    ),
+    UpgradeInFlight => (
+        "sending the verified package…",
+        "正在发送已验证的安装包…",
+        "正在傳送已驗證的安裝包…"
+    ),
+    UpgradeRunning => (
+        "upgrading; watching the host for 180 s",
+        "正在升级；将在 180 秒内观察主机",
+        "正在升級；將在 180 秒內觀察主機"
+    ),
+    UpgradeConfirmed => ("agent {} -> {} confirmed", "代理 {} -> {} 已确认", "代理程式 {} -> {} 已確認"),
+    UpgradeRolledBack => (
+        "the host restarted on the old build; read {}",
+        "主机已重启但仍是旧版本；请查看 {}",
+        "主機已重新啟動但仍為舊版本；請查看 {}"
+    ),
+    UpgradeUnsupported => (
+        "the host refused a pushed upgrade: {}",
+        "主机拒绝了推送升级：{}",
+        "主機拒絕了推送升級：{}"
+    ),
+    UpgradeFailed => ("pushed upgrade failed: {}", "推送升级失败：{}", "推送升級失敗：{}"),
     HintKeepSavedToken => (
         "leave empty to keep the saved token",
         "留空以保留已保存的令牌",

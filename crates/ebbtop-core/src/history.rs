@@ -572,6 +572,7 @@ mod tests {
             cpu_model: None,
             agent_version: None,
             boot_nonce: None,
+            arch: None,
         }
     }
 

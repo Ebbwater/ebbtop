@@ -16,6 +16,8 @@ use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc;
 
+#[cfg(not(feature = "store"))]
+use crate::agent_upgrade;
 use crate::connection::{self as setup, CredentialWrite, ProbeResult, Probes, TestedInput};
 use crate::discovery::{self, PairAction, PairOutcome, Pairing};
 use crate::l10n::{self, Key, Locale};
@@ -462,6 +464,31 @@ pub struct App {
     /// Agent version from the latest metrics frame. Mirrored here so Settings
     /// can render it while draw() holds the shared-state lock for the frame.
     agent_version_seen: Option<String>,
+    /// The host's architecture from the latest metrics frame (the additive
+    /// `arch` field, 0.5.1). `None` from an agent that predates it, and then no
+    /// pushed upgrade is attempted for that host.
+    agent_arch_seen: Option<String>,
+    /// The host's per-boot nonce from the latest metrics frame. After a push,
+    /// a changed nonce with the old version is a rollback, not a slow upgrade.
+    agent_boot_nonce_seen: Option<String>,
+    /// Closes the notice's loop: one log line per host that reaches the target.
+    agent_notice_watch: version::NoticeWatch,
+    /// Newest release tag the updater fetched (`CheckOutcome::Available` /
+    /// `UpToDate`), normalized to `vX.Y.Z`. Hosts are compared against this,
+    /// never against this build. Absent from Store builds: there is no
+    /// updater there, so the target is this build's own version.
+    #[cfg(not(feature = "store"))]
+    agent_target: Option<String>,
+    /// The pushed upgrade: the five client states from the spec.
+    #[cfg(not(feature = "store"))]
+    agent_upgrade: agent_upgrade::AgentUpgrade,
+    /// In-flight pushed upgrade worker (verified download, then POST).
+    #[cfg(not(feature = "store"))]
+    upgrade_rx: Option<std::sync::mpsc::Receiver<Result<agent_upgrade::Reply, String>>>,
+    /// A 202 arrived: the agent is about to stop, so the session has to be
+    /// dropped and reopened. Applied after the frame releases the lock.
+    #[cfg(not(feature = "store"))]
+    upgrade_reconnect: bool,
     /// Background release check (spec section 1) + update dialog state.
     /// Absent from Store builds (see `crates/ebbtop-gui/Cargo.toml`).
     #[cfg(not(feature = "store"))]
@@ -700,6 +727,17 @@ impl App {
             kill_note: None,
             pending_source: None,
             agent_version_seen: None,
+            agent_arch_seen: None,
+            agent_boot_nonce_seen: None,
+            agent_notice_watch: version::NoticeWatch::default(),
+            #[cfg(not(feature = "store"))]
+            agent_target: None,
+            #[cfg(not(feature = "store"))]
+            agent_upgrade: agent_upgrade::AgentUpgrade::default(),
+            #[cfg(not(feature = "store"))]
+            upgrade_rx: None,
+            #[cfg(not(feature = "store"))]
+            upgrade_reconnect: false,
             #[cfg(not(feature = "store"))]
             update,
             #[cfg(not(feature = "store"))]
@@ -838,6 +876,221 @@ impl App {
         }));
     }
 
+    /// The version every host is compared against: the newest release tag the
+    /// updater fetched this session (`CheckOutcome::Available`/`UpToDate`),
+    /// else this build.
+    ///
+    /// The fallback is this build's version on purpose. Before the first check
+    /// of a session the client knows no other target, and a Store build has no
+    /// updater at all, so its target is its own version — exactly the behaviour
+    /// before 0.5.1.
+    fn agent_target(&self) -> String {
+        #[cfg(not(feature = "store"))]
+        if let Some(target) = &self.agent_target {
+            return target.clone();
+        }
+        version::current_version().to_string()
+    }
+
+    /// Mirror the updater's status into the target. Called every frame; the
+    /// target only changes when a check lands, and a later failed check leaves
+    /// the last known target in place rather than dropping back to this build.
+    #[cfg(not(feature = "store"))]
+    fn absorb_update_status(&mut self) {
+        let status = self.update.status().clone();
+        if let UpdateStatus::Available { version, .. } | UpdateStatus::UpToDate { version } = status
+            && let Some(label) = version::agent_version_label(Some(&version))
+        {
+            self.agent_target = Some(label);
+        }
+    }
+
+    /// Drain the pushed-upgrade worker and watch a host that accepted one.
+    ///
+    /// Runs before the frame's shared state is drawn, so every state change is
+    /// reflected in the same frame; it only reads the mirrored metrics fields,
+    /// never the lock the caller holds.
+    #[cfg(not(feature = "store"))]
+    fn poll_agent_upgrade(&mut self) {
+        let agent = self.agent_version_seen.clone();
+        let nonce = self.agent_boot_nonce_seen.clone();
+        if self
+            .agent_upgrade
+            .observe(agent.as_deref(), nonce.as_deref(), client::now_ms())
+        {
+            self.log_agent_upgrade();
+        }
+        let msg = match self.upgrade_rx.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(m) => Some(m),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("agent upgrade thread ended".to_string()))
+                }
+            },
+            None => None,
+        };
+        let Some(msg) = msg else { return };
+        self.upgrade_rx = None;
+        match msg {
+            Ok(reply) => {
+                let accepted = reply == agent_upgrade::Reply::Accepted;
+                let nonce = self.agent_boot_nonce_seen.clone();
+                self.agent_upgrade
+                    .replied(reply, nonce.as_deref(), client::now_ms());
+                if accepted {
+                    // The agent stops its own service once the unit runs: drop
+                    // the session on purpose and let the existing backoff bring
+                    // it back when the new agent is up.
+                    self.upgrade_reconnect = true;
+                }
+            }
+            // Transport, the release sums/hash check, or the worker itself.
+            Err(e) => self.agent_upgrade.fail(e),
+        }
+        self.log_agent_upgrade();
+    }
+
+    /// One canonical English log line per state transition (log lines are
+    /// never localized; the panes localize what they draw).
+    #[cfg(not(feature = "store"))]
+    fn log_agent_upgrade(&self) {
+        use agent_upgrade::Phase;
+        match self.agent_upgrade.phase() {
+            Phase::Idle | Phase::InFlight { .. } => {}
+            Phase::Upgrading { from, target, .. } => store::append_log(&format!(
+                "agent upgrade accepted from={from} target={target}"
+            )),
+            Phase::Confirmed { from, to } => {
+                store::append_log(&format!("agent upgrade confirmed {from} -> {to}"))
+            }
+            Phase::RolledBack { from, target } => store::append_log(&format!(
+                "agent upgrade rolled back from={from} target={target}"
+            )),
+            Phase::Unsupported { reason } => {
+                store::append_log(&format!("agent upgrade unsupported: {reason}"))
+            }
+            Phase::Failed { reason } => {
+                store::append_log(&format!("agent upgrade failed: {reason}"))
+            }
+        }
+    }
+
+    /// The operator clicked Send: decide, then download-and-post on a worker
+    /// thread. Nothing is sent when the plan refuses, and nothing is sent twice
+    /// for a host that already answered `unsupported`.
+    #[cfg(not(feature = "store"))]
+    fn begin_agent_upgrade(&mut self) {
+        let target = self.agent_target();
+        let agent = self.agent_version_seen.clone();
+        let arch = self.agent_arch_seen.clone();
+        let asset = match agent_upgrade::plan(agent.as_deref(), &target, arch.as_deref()) {
+            agent_upgrade::Plan::Push { asset } => asset,
+            agent_upgrade::Plan::Notice { reason } => {
+                store::append_log(&format!("agent upgrade not attempted: {reason}"));
+                return;
+            }
+        };
+        let Some(source_url) = self.cfg.active_source().map(|s| s.url.clone()) else {
+            self.agent_upgrade.fail("no source configured");
+            return;
+        };
+        let Some(token) = self.token.clone().filter(|t| !t.is_empty()) else {
+            self.agent_upgrade.fail("no stored credential");
+            return;
+        };
+        // The labelled build, for the log line and the "confirmed" text.
+        let from = version::agent_version_label(agent.as_deref())
+            .unwrap_or_else(|| agent.clone().unwrap_or_default());
+        if !self.agent_upgrade.begin(&from, &target) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        match agent_upgrade::start(source_url, token, target.clone(), asset, tx) {
+            Ok(()) => {
+                self.upgrade_rx = Some(rx);
+                store::append_log(&format!(
+                    "agent upgrade started from={from} target={target} asset={asset}"
+                ));
+            }
+            Err(e) => {
+                self.agent_upgrade.fail(e.clone());
+                store::append_log(&format!("agent upgrade failed to start: {e}"));
+            }
+        }
+    }
+
+    /// The pushed-upgrade controls under the notice: the one button, the plan's
+    /// refusal when there is none, and the state the host is in. Desktop builds
+    /// only — the Store package has no downloader, so it keeps the notice.
+    #[cfg(not(feature = "store"))]
+    fn agent_upgrade_controls(&mut self, ui: &mut Ui) {
+        let loc = self.loc();
+        let target = self.agent_target();
+        let agent = self.agent_version_seen.clone();
+        let arch = self.agent_arch_seen.clone();
+        let plan = agent_upgrade::plan(agent.as_deref(), &target, arch.as_deref());
+        ui.horizontal_wrapped(|ui| {
+            match &plan {
+                agent_upgrade::Plan::Push { .. } => {
+                    let can = self.agent_upgrade.can_push() && self.token.is_some();
+                    if ui
+                        .add_enabled(can, egui::Button::new(l10n::text(loc, Key::BtnSendPackage)))
+                        .clicked()
+                    {
+                        self.begin_agent_upgrade();
+                    }
+                }
+                agent_upgrade::Plan::Notice { reason } => {
+                    ui.label(
+                        RichText::new(l10n::fmt(loc, Key::UpgradeNotPossible, &[reason]))
+                            .small()
+                            .color(w::dim()),
+                    );
+                }
+            }
+            if let Some((text, color)) = self.agent_upgrade_state_text(loc) {
+                ui.label(RichText::new(text).small().color(color));
+            }
+        });
+    }
+
+    /// The five states, as one line and its colour. `None` while idle: the
+    /// notice alone is the surface until an operator does something.
+    #[cfg(not(feature = "store"))]
+    fn agent_upgrade_state_text(&self, loc: Locale) -> Option<(String, egui::Color32)> {
+        use agent_upgrade::Phase;
+        match self.agent_upgrade.phase() {
+            Phase::Idle => None,
+            Phase::InFlight { .. } => {
+                Some((l10n::text(loc, Key::UpgradeInFlight).to_string(), w::dim()))
+            }
+            Phase::Upgrading { .. } => {
+                Some((l10n::text(loc, Key::UpgradeRunning).to_string(), w::warn()))
+            }
+            Phase::Confirmed { from, to } => {
+                Some((l10n::fmt(loc, Key::UpgradeConfirmed, &[from, to]), w::ok()))
+            }
+            // A restart that kept the old build: the journal is the next step,
+            // exactly as for a host that stays behind.
+            Phase::RolledBack { .. } => Some((
+                l10n::fmt(
+                    loc,
+                    Key::UpgradeRolledBack,
+                    &[version::AGENT_UPGRADE_JOURNAL_COMMAND],
+                ),
+                w::bad(),
+            )),
+            Phase::Unsupported { reason } => Some((
+                l10n::fmt(loc, Key::UpgradeUnsupported, &[reason]),
+                w::warn(),
+            )),
+            Phase::Failed { reason } => {
+                Some((l10n::fmt(loc, Key::UpgradeFailed, &[reason]), w::bad()))
+            }
+        }
+    }
+
     pub fn draw(&mut self, ui: &mut Ui) {
         // Fonts follow the language setting: install on the first frame (a
         // test-built app has no `App::new`) and again after a locale switch.
@@ -904,6 +1157,12 @@ impl App {
                 self.update_open = true;
                 self.update.mark_notified();
             }
+            // The newest tag the updater fetched is the target every host is
+            // compared against (Slice A). Kept after a later failed check: a
+            // transient network failure must not drop the target back to this
+            // build.
+            self.absorb_update_status();
+            self.poll_agent_upgrade();
         }
         let now = client::now_ms();
         let shared = self.shared.clone();
@@ -913,6 +1172,21 @@ impl App {
         // wire. Mirror it for Settings and decide on the dismissible notice.
         let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.clone());
         self.agent_version_seen = agent_ver;
+        // 0.5.1: the push needs the host's architecture and, to tell a rollback
+        // from a slow upgrade, its per-boot nonce. Both are additive fields a
+        // legacy agent simply does not report.
+        self.agent_arch_seen = st.metrics.as_ref().and_then(|m| m.arch.clone());
+        self.agent_boot_nonce_seen = st.metrics.as_ref().and_then(|m| m.boot_nonce.clone());
+        // Close the notice's loop: one log line on the frame a host that was
+        // behind reaches the release target.
+        let agent_now = self.agent_version_seen.clone();
+        let target_now = self.agent_target();
+        if let Some(line) = self
+            .agent_notice_watch
+            .observe(agent_now.as_deref(), &target_now)
+        {
+            store::append_log(&line);
+        }
 
         // The window's top bar: its own lifted palette fill, a wordmark at
         // the leading edge, and a full-width rule on the bottom edge.
@@ -1087,6 +1361,17 @@ impl App {
                 // offset by id_salt, so no cross-table sync is applied here.
             });
         drop(st);
+        // A pushed upgrade was accepted: the agent is about to stop its own
+        // service, so the session is dropped on purpose here and reopened with
+        // the client's existing backoff (0.5 s doubling to 4 s) until the new
+        // agent answers. Deferred to here because the reconnect resets the
+        // shared state, which this frame held locked.
+        #[cfg(not(feature = "store"))]
+        if self.upgrade_reconnect {
+            self.upgrade_reconnect = false;
+            store::append_log("agent upgrade accepted; reconnecting");
+            self.start_client(ui.ctx());
+        }
         // Apply a status-bar picker choice now that the lock is released.
         if let Some(i) = self.pending_source.take() {
             self.cfg.active = i;
@@ -1326,10 +1611,15 @@ impl App {
         // word, never as a version and never as outdated.
         let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.as_deref());
         let agent_parsed = version::agent_version_label(agent_ver);
+        // Slice A: the host is compared with the newest release tag the updater
+        // fetched, not with this build. A client that is itself behind the
+        // release must still flag a host that is further behind, and a host
+        // already at the target stays quiet even though the client is older.
+        let agent_target = self.agent_target();
         let agent_outdated = version::should_show_agent_notice(
             agent_ver,
             &self.cfg.agent_update_dismissed,
-            version::current_version(),
+            &agent_target,
         );
         // A small WARN-coloured "!" makes the bar chip an indicator, not just
         // a version readout. The command itself is in Settings > Connection.
@@ -1443,8 +1733,9 @@ impl App {
                         Key::AgentOutdated,
                         &[
                             &agent_parsed.clone().unwrap_or_default(),
-                            version::current_version(),
-                            version::AGENT_UPGRADE_COMMAND,
+                            &agent_target,
+                            &version::agent_upgrade_command(&agent_target),
+                            version::AGENT_UPGRADE_JOURNAL_COMMAND,
                         ],
                     ));
                 }
@@ -4861,26 +5152,39 @@ impl App {
         } else {
             ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddUnder)).color(w::warn()));
         }
-        // Issue 17: a configured host whose agent is older than this client
-        // raises a dismissible notice naming the exact upgrade command. No
-        // automatic action: the operator copies and runs it deliberately.
+        // Slice A: a configured host whose agent is behind the newest release
+        // raises a dismissible notice naming that target, the pinned upgrade
+        // command for it (with a copy button) and the journal command that says
+        // what happened if it stays behind. No automatic action: the operator
+        // copies and runs it deliberately.
+        let agent_target = self.agent_target();
         let outdated = version::should_show_agent_notice(
             self.agent_version_seen.as_deref(),
             &self.cfg.agent_update_dismissed,
-            version::current_version(),
+            &agent_target,
         );
         if outdated {
+            let command = version::agent_upgrade_command(&agent_target);
             let text = l10n::fmt(
                 loc,
                 Key::AgentOutdated,
                 &[
-                    &self.agent_version_seen.clone().unwrap_or_default(),
-                    version::current_version(),
-                    version::AGENT_UPGRADE_COMMAND,
+                    &version::agent_version_label(self.agent_version_seen.as_deref())
+                        .unwrap_or_default(),
+                    &agent_target,
+                    &command,
+                    version::AGENT_UPGRADE_JOURNAL_COMMAND,
                 ],
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(text).small().color(w::warn()));
+                if ui
+                    .small_button(l10n::text(loc, Key::BtnCopy))
+                    .on_hover_text(l10n::text(loc, Key::HoverCopyCommand))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(command.clone());
+                }
                 if ui.small_button(l10n::text(loc, Key::BtnDismiss)).clicked() {
                     // Keyed by the normalized version so the same build is not
                     // re-announced after a restart, whichever way its raw
@@ -4895,6 +5199,10 @@ impl App {
                     ));
                 }
             });
+            // Slice B (client half): the one-click push, desktop builds only.
+            // The Store package has no downloader, so it keeps the notice.
+            #[cfg(not(feature = "store"))]
+            self.agent_upgrade_controls(ui);
             ui.add_space(4.0);
         }
         // Connection-time guidance for the token this tab can overwrite: the
@@ -5492,6 +5800,7 @@ mod tests {
                         cpu_model: Some("Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz".into()),
                         agent_version: Some("0.2.8".into()),
                         boot_nonce: Some("00112233445566778899aabbccddeeff".into()),
+                        arch: Some("x86_64".into()),
                     },
                     recv_ms: t + 3,
                 },
@@ -7447,6 +7756,277 @@ mod tests {
         assert_eq!(app.cfg.agent_update_dismissed, "v0.2.8");
     }
 
+    // ------------------------------------------- pushed upgrade (0.5.1) ---
+
+    /// A host that reports `agent_version`/`arch` as a 0.5.1 host would (the
+    /// first release with the upgrade endpoint), and an updater that has
+    /// fetched `target`.
+    #[cfg(not(feature = "store"))]
+    fn pushable_app(target: &str) -> App {
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        app.update.test_set_status(UpdateStatus::UpToDate {
+            version: target.into(),
+        });
+        app.absorb_update_status();
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            let m = s.metrics.as_mut().unwrap();
+            m.agent_version = Some("0.5.1".into());
+            m.arch = Some("x86_64".into());
+            m.boot_nonce = Some("nonce-a".into());
+        }
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        app
+    }
+
+    /// Slice A: the target comes from the release the updater fetched, and the
+    /// notice names it and pins the command to it.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn the_notice_names_the_release_target_and_pins_the_command() {
+        let mut app = pushable_app("v0.5.2");
+        assert_eq!(app.agent_target(), "v0.5.2");
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("behind EbbTop v0.5.2"),
+            "target not named: {all}"
+        );
+        assert!(
+            all.contains("--version v0.5.2"),
+            "the copied command is not pinned to the target: {all}"
+        );
+        assert!(
+            all.contains("journalctl --user -u ebbtop-agent.service"),
+            "the notice does not keep the journal command: {all}"
+        );
+        // The push is offered for this host: 0.5.1, x86_64, behind the target.
+        assert!(
+            all.contains("Send package to host"),
+            "no push control: {all}"
+        );
+        // A target that is only this build still compares against this build.
+        let mut bare = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        assert_eq!(bare.agent_target(), version::current_version());
+        bare.absorb_update_status();
+        assert_eq!(bare.agent_target(), version::current_version());
+    }
+
+    /// The two directions of the target-vs-client comparison, drawn: a host at
+    /// the target is quiet even though this build is older, and a host behind a
+    /// newer target is flagged even though it is ahead of this build.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn the_notice_follows_the_release_target_not_the_client() {
+        // This build is 0.5.0; the release is 0.5.1; the host runs 0.5.1.
+        let mut app = pushable_app("v0.5.1");
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            s.metrics.as_mut().unwrap().agent_version = Some("0.5.1".into());
+        }
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            !all.contains("behind EbbTop"),
+            "a host at the target raised the notice: {all}"
+        );
+        // A host ahead of this client but behind the release: flagged too.
+        let mut app = pushable_app("v0.6.0");
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("behind EbbTop v0.6.0"),
+            "a host behind the target was not flagged: {all}"
+        );
+    }
+
+    /// Each of the five client states, drawn from the real state machine.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn each_pushed_upgrade_state_is_reported() {
+        let now = client::now_ms();
+        // in-flight
+        let mut app = pushable_app("v0.5.2");
+        assert!(app.agent_upgrade.begin("0.5.1", "v0.5.2"));
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("sending the verified package"),
+            "in-flight state missing: {all}"
+        );
+
+        // upgrading (202 accepted)
+        let mut app = pushable_app("v0.5.2");
+        assert!(app.agent_upgrade.begin("0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), Some("nonce-a"), now);
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("upgrading; watching the host for 180 s"),
+            "upgrading state missing: {all}"
+        );
+
+        // confirmed
+        let mut app = pushable_app("v0.5.2");
+        assert!(app.agent_upgrade.begin("0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), Some("nonce-a"), now);
+        assert!(
+            app.agent_upgrade
+                .observe(Some("0.5.2"), Some("nonce-b"), now + 4_000)
+        );
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("agent 0.5.1 -> 0.5.2 confirmed"),
+            "confirmed state missing: {all}"
+        );
+
+        // rolled back: the host restarted and kept the old build
+        let mut app = pushable_app("v0.5.2");
+        assert!(app.agent_upgrade.begin("0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), Some("nonce-a"), now);
+        assert!(
+            app.agent_upgrade
+                .observe(Some("0.5.1"), Some("nonce-b"), now + 4_000)
+        );
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("the host restarted on the old build; read journalctl"),
+            "rolled-back state missing: {all}"
+        );
+
+        // unsupported: a named refusal that must not be retried
+        let mut app = pushable_app("v0.5.2");
+        assert!(app.agent_upgrade.begin("0.5.1", "v0.5.2"));
+        app.agent_upgrade.replied(
+            agent_upgrade::classify(403, "read-only token scope"),
+            None,
+            now,
+        );
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("refused a pushed upgrade: read-only token scope"),
+            "unsupported state missing: {all}"
+        );
+        assert!(
+            !app.agent_upgrade.can_push(),
+            "an unsupported host must stay refused for the session"
+        );
+
+        // failed: a local failure (hash) with its reason
+        let mut app = pushable_app("v0.5.2");
+        assert!(app.agent_upgrade.begin("0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .fail("hash mismatch for ebbtop-agent-linux-x86_64.tar.gz");
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("pushed upgrade failed: hash mismatch"),
+            "failed state missing: {all}"
+        );
+    }
+
+    /// The card's no-retry rule, at the surface: after a 404 the operator's
+    /// Send neither starts a worker nor reaches the agent again.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_404_leaves_one_attempt_for_the_session() {
+        let mut app = pushable_app("v0.5.2");
+        assert!(app.agent_upgrade.begin("0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(404, ""), None, client::now_ms());
+        assert!(app.upgrade_rx.is_none());
+        // Clicking Send now must not spawn anything: the host has no route.
+        app.begin_agent_upgrade();
+        assert!(
+            app.upgrade_rx.is_none(),
+            "a 404 started a second request in the same session"
+        );
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("refused a pushed upgrade: agent has no upgrade endpoint"),
+            "the refusal is not reported: {all}"
+        );
+    }
+
+    /// Slice A item 4, proven at the surface: while a host is behind the
+    /// target the notice stands and nothing is logged; the frame it reaches the
+    /// target the notice is gone and exactly one line records the pair.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn the_notice_closes_its_loop_with_one_log_line() {
+        let dir = std::env::temp_dir().join(format!("ebbtop-agent-catchup-{}", std::process::id()));
+        let log = dir.join("ebbtop.log");
+        store::set_test_log(Some(log.clone()));
+        let mut app = pushable_app("v0.5.2");
+        // Behind the target: the notice stands, and the watch is waiting.
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("behind EbbTop v0.5.2"),
+            "notice missing: {all}"
+        );
+        // The host catches up on the target release.
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            let m = s.metrics.as_mut().unwrap();
+            m.agent_version = Some("0.5.2".into());
+            m.arch = Some("x86_64".into());
+            m.boot_nonce = Some("nonce-b".into());
+        }
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            !all.contains("behind EbbTop"),
+            "the notice survived the catch-up: {all}"
+        );
+        store::set_test_log(None);
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            written.matches("agent 0.5.1 -> 0.5.2").count(),
+            1,
+            "the catch-up line is not logged exactly once:\n{written}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host the push cannot serve keeps the notice and is offered no button:
+    /// an agent from before the endpoint, and a host that reports no arch.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_host_without_a_pushable_package_keeps_only_the_notice() {
+        for (agent, arch, needle) in [
+            ("0.4.4", Some("x86_64"), "predates the upgrade endpoint"),
+            ("0.5.1", None, "reports no architecture"),
+            (
+                "0.5.1",
+                Some("aarch64"),
+                "no agent package for linux/aarch64",
+            ),
+        ] {
+            let mut app = pushable_app("v0.5.2");
+            {
+                let shared = app.shared();
+                let mut s = shared.lock().unwrap();
+                let m = s.metrics.as_mut().unwrap();
+                m.agent_version = Some(agent.into());
+                m.arch = arch.map(str::to_string);
+            }
+            let all = joined(&render(&mut app, 1200.0, 1000.0));
+            assert!(
+                !all.contains("Send package to host"),
+                "{agent}/{arch:?}: offered a push that cannot work: {all}"
+            );
+            assert!(
+                all.contains(needle),
+                "{agent}/{arch:?}: the reason is missing: {all}"
+            );
+            assert!(
+                all.contains("behind EbbTop v0.5.2"),
+                "{agent}/{arch:?}: the notice must remain: {all}"
+            );
+        }
+    }
+
     // ------------------------------------------------------------ themes ---
 
     /// A temp dir standing in for `%APPDATA%/ebbtop`, removed on drop.
@@ -9005,6 +9585,7 @@ mod tests {
                         cpu_model: None,
                         agent_version: Some("0.2.8".into()),
                         boot_nonce: Some("00112233445566778899aabbccddeeff".into()),
+                        arch: Some("x86_64".into()),
                     },
                     recv_ms: t + 20,
                 },
@@ -10607,6 +11188,7 @@ mod tests {
                         disk_io: vec![],
                         agent_version: None,
                         boot_nonce: None,
+                        arch: None,
                     },
                     recv_ms: now,
                 },

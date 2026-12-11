@@ -474,11 +474,28 @@ pub fn download_verified(
     dest: &std::path::Path,
     progress: &mpsc::Sender<u64>,
 ) -> Result<(), String> {
+    download_verified_hash(url, sums_url, asset, dest, progress).map(|_| ())
+}
+
+/// Same verified download, returning the hex SHA-256 the bytes actually had.
+///
+/// A caller that must state the digest to somebody else (the pushed agent
+/// upgrade sends it as `X-Ebbtop-Sha256`) gets it from the one place that
+/// verified it, so there is no second hasher and no second read of the file to
+/// disagree with the check that was just made.
+pub fn download_verified_hash(
+    url: &str,
+    sums_url: &str,
+    asset: &str,
+    dest: &std::path::Path,
+    progress: &mpsc::Sender<u64>,
+) -> Result<String, String> {
     let tmp = download_tmp_path(dest);
     let result = download_verified_inner(url, sums_url, asset, &tmp, progress);
     match result {
-        Ok(()) => {
-            std::fs::rename(&tmp, dest).map_err(|e| format!("download {}: {e}", scrub_url(url)))
+        Ok(digest) => {
+            std::fs::rename(&tmp, dest).map_err(|e| format!("download {}: {e}", scrub_url(url)))?;
+            Ok(digest)
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -493,7 +510,7 @@ fn download_verified_inner(
     asset: &str,
     tmp: &std::path::Path,
     progress: &mpsc::Sender<u64>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use ebbtop_core::update::{find_hash_for_asset, hashes_match};
     use sha2::Digest;
     use std::io::{Read, Write};
@@ -545,7 +562,7 @@ fn download_verified_inner(
     if !hashes_match(&expected, &actual) {
         return Err(format!("hash mismatch for {asset} from {}", scrub_url(url)));
     }
-    Ok(())
+    Ok(actual)
 }
 
 /// Startup shortcut name managed by `deploy/windows/install.ps1`.

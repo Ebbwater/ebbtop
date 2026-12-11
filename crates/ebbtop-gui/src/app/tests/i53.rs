@@ -249,6 +249,7 @@ fn apply_fixture(app: &App, sc: &Scenario, now: u64) {
                     cpu_model: Some(sc.host.cpu_model.clone()),
                     agent_version: Some(sc.host.agent_version.clone()),
                     boot_nonce: Some("0123456789abcdef0123456789abcdef".into()),
+                    arch: Some("x86_64".into()),
                 },
                 recv_ms: t + 2,
             },
