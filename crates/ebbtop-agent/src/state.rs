@@ -327,6 +327,13 @@ impl AppState {
         let Some(t) = presented.filter(|t| !t.is_empty()) else {
             return OperatorAuth::Missing;
         };
+        // Fail closed when the store exists but cannot be read: the whole point
+        // of this decision is to prove the token is not paired, and an
+        // unreadable store cannot prove it. Reading it as empty would let a
+        // credential configured in both stores inherit operator scope.
+        if self.pairing.clients_unreadable() {
+            return OperatorAuth::ReadOnly;
+        }
         // Read the paired store once: both "is it paired" and "is the operator
         // token also paired" come from the same snapshot.
         let paired = self.pairing.authenticate(t).is_some();
@@ -372,6 +379,20 @@ impl AuthScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_client_store_fails_closed_for_the_upgrade_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_pairing_dir(dir.path());
+        st.auth_token = Some("operator-token".into());
+        // The store exists but cannot be parsed, so the endpoint cannot prove
+        // the operator token is not also a paired one.
+        std::fs::write(dir.path().join(crate::pairing::CLIENTS_FILE), b"{not json").unwrap();
+        assert_eq!(
+            st.authenticate_operator(Some("operator-token")),
+            OperatorAuth::ReadOnly
+        );
+    }
 
     /// A credential deliberately configured in both stores must not reach
     /// operator scope for the pushed-upgrade endpoint, while the ordinary

@@ -77,6 +77,9 @@ pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 /// cap is reframing work nobody asked for, so the padding is bounded rather
 /// than merely "zero".
 pub const MAX_FRAMING_PADDING: u64 = 64 * 1024;
+/// Left in `updates/` when a staged tree could not be removed. The next
+/// admission clears it, or refuses while the tree it names still exists.
+pub const CLEANUP_FAILED_MARKER: &str = ".cleanup-failed";
 
 /// Exactly the members `deploy/bootstrap/ebbtop-install.sh` and
 /// `deploy/install-agent.sh` accept for the Linux package.
@@ -802,8 +805,28 @@ impl StagedTree {
 
 impl Drop for StagedTree {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.armed {
+            return;
+        }
+        // Never release admission silently with the tree still on disk: retry
+        // the removal, and if it still fails leave a marker that the next
+        // admission must clear (or refuse) before it stages anything.
+        for attempt in 0..5u32 {
+            match std::fs::remove_dir_all(&self.dir) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 4 => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => {
+                    if let Some(parent) = self.dir.parent() {
+                        let _ = std::fs::write(
+                            parent.join(CLEANUP_FAILED_MARKER),
+                            self.dir.to_string_lossy().as_bytes(),
+                        );
+                    }
+                    eprintln!("ebbtop-agent: agent-upgrade: staging cleanup failed: {e}");
+                    return;
+                }
+            }
         }
     }
 }
@@ -895,6 +918,20 @@ pub fn stage(
 
     let updates = state_dir.join(UPDATES_DIR);
     ensure_private_dir(&updates)?;
+    // A previous request whose cleanup could not remove its tree left this
+    // marker. Clear it only once the tree it names is really gone; staging
+    // over a tree we could not delete is what this refuses.
+    let marker = updates.join(CLEANUP_FAILED_MARKER);
+    if let Ok(text) = std::fs::read_to_string(&marker) {
+        let leftover = std::path::PathBuf::from(text.trim());
+        if leftover.starts_with(state_dir) {
+            let _ = std::fs::remove_dir_all(&leftover);
+        }
+        if leftover.exists() {
+            return Err(Refusal::Staging);
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
     // Check the chain above the staging directory before this request touches
     // anything inside it. `check_private_dir` just made `updates/` 0700, so it
     // carries the agent's uid and can serve as the reference.
@@ -902,8 +939,11 @@ pub fn stage(
     if staging.exists() {
         std::fs::remove_dir_all(staging).map_err(|_| Refusal::Staging)?;
     }
-    create_private_dir(staging)?;
+    // Arm the tree before the directory exists: `create_private_dir` creates it
+    // and then runs a fallible verification and chmod, so an early return there
+    // must still remove what it made.
     let tree = StagedTree::armed(staging.to_path_buf());
+    create_private_dir(staging)?;
     // And check the tree itself: `staging`, `updates/` and every directory up
     // to and including the state directory must be owned by this process and
     // must not be group- or other-writable. The tree is armed above, so a
@@ -1994,6 +2034,48 @@ mod tests {
     }
 
     // --------------------------------------------------------------- archives
+
+    #[test]
+    fn a_leftover_that_could_not_be_removed_refuses_until_it_is_gone() {
+        let dir = tmp();
+        let pkg = Pkg::new("0.5.9");
+        // What a failed cleanup leaves behind: a marker naming a tree that is
+        // still there. A regular file is the smallest stand-in for a tree that
+        // `remove_dir_all` cannot delete, which is the case that must refuse.
+        let updates = dir.path().join(UPDATES_DIR);
+        std::fs::create_dir_all(&updates).unwrap();
+        // Production creates this directory 0700; a plain create_dir_all lets
+        // it inherit the temp dir's group-writable ACL, which the custody rule
+        // correctly refuses before this test can reach the marker.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&updates, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let leftover = updates.join("staging-old");
+        std::fs::write(&leftover, b"not a directory").unwrap();
+        std::fs::write(
+            updates.join(CLEANUP_FAILED_MARKER),
+            leftover.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            stage_into(dir.path(), &pkg.bytes(), "0.5.9"),
+            Err(Refusal::Staging)
+        ));
+        assert!(
+            updates.join(CLEANUP_FAILED_MARKER).exists(),
+            "the marker must survive while the tree it names does"
+        );
+
+        // Once it can be removed, the next admission clears the marker and
+        // stages normally.
+        std::fs::remove_file(&leftover).unwrap();
+        let mut tree = stage_into(dir.path(), &pkg.bytes(), "0.5.9").unwrap();
+        tree.disarm();
+        assert!(!updates.join(CLEANUP_FAILED_MARKER).exists());
+    }
 
     #[test]
     fn a_valid_package_is_verified_and_staged() {

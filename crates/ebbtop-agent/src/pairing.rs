@@ -317,6 +317,19 @@ impl PairingStore {
             .unwrap_or_default()
     }
 
+    /// True when the store file exists but cannot be read or parsed.
+    ///
+    /// A missing file is a host with no issued tokens, which is legitimately
+    /// empty. An unreadable one is not: a caller that has to prove a token is
+    /// NOT paired cannot do so, and must fail closed instead of reading the
+    /// store as empty.
+    pub fn clients_unreadable(&self) -> bool {
+        match std::fs::read(self.clients_file()) {
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            Ok(bytes) => serde_json::from_slice::<ClientStore>(&bytes).is_err(),
+        }
+    }
+
     /// Scope of an issued token, or None when it is not in the store.
     ///
     /// Every record is compared (no early return) so lookup time does not
