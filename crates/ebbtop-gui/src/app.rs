@@ -5549,6 +5549,13 @@ impl App {
         }
         if url_changed {
             self.forget_probe_green(&old_url);
+            // An edited address is a different endpoint under the same source
+            // name, so everything admitted for the old one is stale: bump the
+            // selection generation and drop the push state before the session
+            // re-binds. Without this, an in-flight push or a mirrored metric
+            // for the old address could apply to the new one.
+            self.selection_generation.fetch_add(1, Ordering::SeqCst);
+            self.agent_upgrade.deselect();
         }
         if let Err(e) = store::save_config(&self.cfg) {
             self.settings_msg = Some(l10n::fmt(loc, Key::ConfigNotSaved, &[&e.to_string()]));
@@ -13151,6 +13158,44 @@ mod tests {
     /// An upgrade keeps working: a credential stored by an earlier version is
     /// read back on launch, with no Test this session, and a Save that types
     /// nothing must not drop it.
+    #[test]
+    fn editing_the_address_bumps_the_selection_generation_and_drops_the_push() {
+        let (_creds, _dir) = isolated_state("address-bump");
+        let mut app = App::with(
+            two_source_cfg(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        let before = app.selection_generation.load(Ordering::SeqCst);
+        app.url_edit = "ws://10.9.9.9:45976/ws".to_string();
+        app.save_settings(&egui::Context::default());
+        let after = app.selection_generation.load(Ordering::SeqCst);
+        assert!(
+            after > before,
+            "an edited address must start a new selection generation"
+        );
+        let sel = app
+            .agent_upgrade
+            .selection()
+            .expect("the session re-binds to the edited address");
+        assert_eq!(
+            sel.generation, after,
+            "the push state must be bound to the new generation, not the old one"
+        );
+        assert_eq!(
+            sel.source,
+            agent_upgrade::SourceId::new("lab", "ws://10.9.9.9:45976/ws"),
+            "the push state must be bound to the edited address"
+        );
+        assert_eq!(
+            app.agent_upgrade.phase(),
+            &agent_upgrade::Phase::Idle,
+            "no push state survives an address edit"
+        );
+    }
+
     #[test]
     fn an_existing_stored_credential_survives_an_upgrade_and_a_blank_save() {
         let (creds, dir) = isolated_state("upgrade-cred");
