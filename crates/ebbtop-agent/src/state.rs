@@ -83,6 +83,12 @@ pub struct AppState {
     /// unauthenticated by design, so a wrong-guess flood must not become a
     /// fsync storm on the state directory.
     pub pair_rate: Arc<std::sync::Mutex<crate::pairing::PairRateLimit>>,
+    /// ebbtop 0.5.1: the pushed-upgrade endpoint's gate, tools, state
+    /// directory and journal. Off unless `EBBTOP_ALLOW_REMOTE_UPGRADE=1`.
+    pub upgrade: crate::upgrade::UpgradeConfig,
+    /// Serialises `/agent-upgrade` requests so two pushes cannot both stage
+    /// and both start a unit.
+    pub upgrade_lock: Arc<tokio::sync::Mutex<()>>,
     // GPU negative cache (probe once). gpu_checked=true after first attempt; gpu_present reflects result.
     pub gpu_checked: Arc<AtomicBool>,
     pub gpu_present: Arc<AtomicBool>,
@@ -208,10 +214,15 @@ impl AppState {
     /// Test/embedding constructor: identical state, explicit pairing
     /// directory instead of the `EBBTOP_STATE_DIR` resolution.
     pub fn with_pairing_dir(dir: impl Into<std::path::PathBuf>) -> Self {
+        let dir = dir.into();
         let sys = System::new();
         let components = Components::new_with_refreshed_list();
         let disks = Disks::new_with_refreshed_list();
         let networks = Networks::new_with_refreshed_list();
+        // Resolved before the struct literal: `dir` moves into the pairing
+        // store, and the pushed-upgrade endpoint roots `updates/` at the same
+        // state directory.
+        let upgrade = crate::upgrade::UpgradeConfig::from_env(dir.clone());
 
         Self {
             sys: Arc::new(Mutex::new(sys)),
@@ -233,6 +244,8 @@ impl AppState {
             pairing: Arc::new(crate::pairing::PairingStore::new(dir)),
             pair_lock: Arc::new(tokio::sync::Mutex::new(())),
             pair_rate: Arc::new(std::sync::Mutex::new(crate::pairing::PairRateLimit::new())),
+            upgrade,
+            upgrade_lock: Arc::new(tokio::sync::Mutex::new(())),
             gpu_checked: Arc::new(AtomicBool::new(false)),
             gpu_present: Arc::new(AtomicBool::new(false)),
             cache_metrics: Arc::new(Mutex::new(CacheEntry::new())),

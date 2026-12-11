@@ -21,6 +21,7 @@ pub mod secret;
 pub mod server;
 pub mod state;
 pub mod types;
+pub mod upgrade;
 pub mod ws;
 
 pub use metrics::{collect_journal_entries, collect_process_metrics};
