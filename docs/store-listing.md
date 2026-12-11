@@ -15,10 +15,9 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
-Status: the Store catalog reported `EbbTop-0.4.4` on 2026-12-10
-(`Ebbwater.EbbTop_0.4.4.0_x64__46f4w9xy8kqdr`, unchanged since the
-2026-12-08 readback; the 0.5.0 submission had not been committed yet).
-This pack prepares copy for **0.5.0**. Read the live listing and recheck
+Status: the Store catalog reported `EbbTop-0.5.0` on 2026-12-11
+(`Ebbwater.EbbTop_0.5.0.0_x64__46f4w9xy8kqdr`).
+This pack prepares copy for **0.5.2**. Read the live listing and recheck
 the served version before reusing a block:
 
 ```sh
@@ -140,7 +139,18 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 **0.5.0** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 370 个字符。
+适用于 **0.5.2** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 205 个字符。
+
+```
+自 0.5.0 以来的新功能：与最新版本落后的主机会被标明确切版本，更新检查不再依赖 GitHub API。
+
+- 落后的主机会标明确切版本。每台主机都会与最新版本比较，提示会写明该版本号并给出可复制的升级命令。在 GitHub 版本中，Linux 主机选择加入后也可以直接从应用接收升级。
+- 更新检查。应用改通过 GitHub 网页重定向查找最新版本，不再走 API，因此 API 速率限制不会再阻断检查。
+```
+
+### zh-CN Previous releases
+
+0.5.0
 
 ```
 自 0.4.4 以来的新功能：屏幕阅读器可以读取仪表盘数值，深色主题的文字更清晰。
@@ -153,8 +163,6 @@ EbbTop 由汐度（Ebbwater）开发。
 - 点击目标。按钮、下拉框、文本框、表头和表格行现在至少有 24 像素高。
 - 进程 IO 速率。Linux 代理会在宽窗口的列中报告每个进程的磁盘读取和写入速率；无法读取的计数器显示为不可用，绝不显示为零。
 ```
-
-### zh-CN Previous releases
 
 0.4.4
 
@@ -226,7 +234,18 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 **0.5.0** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 388 個字元。
+適用於 **0.5.2** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 208 個字元。
+
+```
+自 0.5.0 以來的新功能：與最新版本落後的主機會標明確切版本，更新檢查不再依賴 GitHub API。
+
+- 落後的主機會標明確切版本。每台主機都會與最新版本比較，通知會寫明該版本號並提供可複製的升級命令。在 GitHub 版本中，Linux 主機選擇加入後也可以直接從應用程式接收升級。
+- 更新檢查。應用程式改用 GitHub 網頁重新導向查找最新版本，不再走 API，因此 API 速率限制不會再阻斷檢查。
+```
+
+### zh-TW Previous releases
+
+0.5.0
 
 ```
 自 0.4.4 以來的新功能：螢幕閱讀器可以讀取儀表板數值，深色佈景主題的文字更清楚。
@@ -239,8 +258,6 @@ EbbTop 由汐度（Ebbwater）開發。
 - 點擊目標。按鈕、下拉式選單、文字方塊、表頭和表格列現在至少有 24 像素高。
 - 處理程序 IO 速率。Linux 代理程式會在寬視窗的欄位中回報每個處理程序的磁碟讀取和寫入速率；無法讀取的計數器顯示為無法使用，絕不顯示為零。
 ```
-
-### zh-TW Previous releases
 
 0.4.4
 
@@ -266,25 +283,23 @@ EbbTop 由汐度（Ebbwater）開發。
 - Store 版本透過 Microsoft Store 更新。
 ```
 
-### What's new for 0.5.0: where it comes from
+### What's new for 0.5.2: where it comes from
 
-The Store catalog serves 0.4.4. These app changes are in the 0.5.0
-release branch after the `v0.4.4` tag.
+The Store catalog serves 0.5.0. These app changes are in the 0.5.2
+release after the `v0.5.0` tag. 0.5.2 is a re-cut of 0.5.1 (same app
+code, plus the Store-feature test-build repair); the v0.5.1 tag failed
+its Windows build before anything was published, so no 0.5.1 copy ever
+reached the Store.
 
 | Bullet | PR | Evidence |
 |---|---|---|
-| Dashboard readings | #103 | `a11y_painted_metrics_are_in_the_tree` in `crates/ebbtop-gui/src/app/tests/a11y.rs` |
-| Dark-theme contrast | #102 | A-6 in `docs/accessibility-audit.md` and the `DARK` palette in `crates/ebbtop-gui/src/theme.rs` |
-| Older connection settings | #101 | `legacy_single_url_config_yields_a_usable_source`, `first_generation_default_url_migrates_to_a_sensible_name` in `crates/ebbtop-gui/src/store.rs` |
-| Keyboard operation | #104 | `a11y_keyboard_reveals_the_values_clipped_at_200_percent` in `crates/ebbtop-gui/src/app/tests/a11y.rs` |
-| Focus and announcements | #104 | `a11y_focus_visuals_on_buttons_titles_rows_and_splitter`, `a11y_status_changes_are_announced` in the same file |
-| Pointer targets | #104 | `wcag_258_pointer_targets_meet_the_minimum` in the same file |
-| Process IO rates | #104 | `apply_io_rates_matches_by_pid_and_start_only` in `crates/ebbtop-agent/src/metrics.rs`; `view::io_rate` in `crates/ebbtop-core/src/view.rs` |
+| Behind hosts flagged with the exact version | #131 | `the_notice_compares_the_agent_with_the_release_target`, `the_pinned_command_carries_the_target_version` in `crates/ebbtop-gui/src/version.rs`; push plan `plan_refuses_before_the_endpoint_release_and_without_an_arch` in `crates/ebbtop-gui/src/agent_upgrade.rs` (GitHub build only, compiled out of Store builds) |
+| Update check | #77 | `RELEASES_LATEST_URL` read through the GitHub web redirect with redirects disabled in `crates/ebbtop-gui/src/update.rs` |
 
 ## What's new in this version
 
-Applies to the **0.5.0** submission. Partner Center's What's new field takes
-1500 characters. The block below is 986 characters.
+Applies to the **0.5.2** submission. Partner Center's What's new field takes
+1500 characters. The block below is 544 characters.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -294,15 +309,10 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.4.4: dashboard readings for screen readers and clearer text in the dark theme.
+New since 0.5.0: hosts behind the newest release are flagged with the exact version, and the update check no longer depends on the GitHub API.
 
-- Dashboard readings. Screen readers can read the resource gauges and CPU percentages in the process table.
-- Dark-theme contrast. Secondary text is easier to read on the status bar and in striped table rows.
-- Older connection settings. The app preserves the saved credential when it migrates the original default connection.
-- Keyboard operation. Arrow and Page keys move the pane splitter, and tabbing to a pane title scrolls its values into view at 150-200% zoom.
-- Focus and announcements. Rows, titles and the splitter show a visible focus frame, and connection or kill-result changes are announced to screen readers.
-- Pointer targets. Buttons, drop-downs, text fields, headers and table rows now measure at least 24 pixels high.
-- Process IO rates. Linux agents report per-process disk read and write rates in wide-window columns; an unreadable counter shows as unavailable, never zero.
+- Behind hosts are flagged with the exact version. Each host is compared with the newest release, and the notice names that version with a copyable upgrade command. In the GitHub build, a Linux host that opts in can also be upgraded from the app itself.
+- Update check. The app finds the newest release through the GitHub web redirect instead of the API, so API rate limits no longer block the check.
 ```
 
 ## How these lengths were measured
@@ -330,11 +340,25 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 986, zh-CN 370, zh-TW 388 characters against the 1500 limit,
+Measured: en-US 544, zh-CN 205, zh-TW 208 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
 ## Previous releases (kept for the record)
+
+### 0.5.0
+
+```
+New since 0.4.4: dashboard readings for screen readers and clearer text in the dark theme.
+
+- Dashboard readings. Screen readers can read the resource gauges and CPU percentages in the process table.
+- Dark-theme contrast. Secondary text is easier to read on the status bar and in striped table rows.
+- Older connection settings. The app preserves the saved credential when it migrates the original default connection.
+- Keyboard operation. Arrow and Page keys move the pane splitter, and tabbing to a pane title scrolls its values into view at 150-200% zoom.
+- Focus and announcements. Rows, titles and the splitter show a visible focus frame, and connection or kill-result changes are announced to screen readers.
+- Pointer targets. Buttons, drop-downs, text fields, headers and table rows now measure at least 24 pixels high.
+- Process IO rates. Linux agents report per-process disk read and write rates in wide-window columns; an unreadable counter shows as unavailable, never zero.
+```
 
 ### 0.4.4
 

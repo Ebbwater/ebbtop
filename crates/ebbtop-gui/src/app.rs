@@ -7639,7 +7639,11 @@ mod tests {
             "Update available",
             "Download update",
             "Restart to update",
-            "update ",
+            // No bare "update " ban: the behind-host notice deliberately
+            // remains in Store builds (no downloader, so it shows the
+            // notice and the pinned command), and its `--update` flag
+            // would trip a substring ban that is really aimed at the
+            // updater UI banned above.
         ] {
             assert!(!has(&t, banned), "store build rendered {banned:?}: {t:?}");
         }
@@ -7647,7 +7651,7 @@ mod tests {
         app.settings_open = false;
         let t = render(&mut app, 960.0, 1040.0);
         assert!(has(&t, " LIVE "), "dashboard still renders: {t:?}");
-        for banned in ["update ", "Update", "Later"] {
+        for banned in ["Update", "Later"] {
             assert!(
                 !t.iter().any(|x| x == banned || x.contains(banned)),
                 "store build rendered {banned:?}: {t:?}"
@@ -13161,6 +13165,7 @@ mod tests {
     /// An upgrade keeps working: a credential stored by an earlier version is
     /// read back on launch, with no Test this session, and a Save that types
     /// nothing must not drop it.
+    #[cfg(not(feature = "store"))]
     #[test]
     fn editing_the_address_bumps_the_selection_generation_and_drops_the_push() {
         let (_creds, _dir) = isolated_state("address-bump");
