@@ -379,8 +379,9 @@ A separate workflow's conclusion cannot affect it:
    publish runs the CLI's bundle preparation, which downloads those http
    images into the upload ZIP under `<language>/<ImageType>_<name>`. The
    wrapper then re-reads the draft and refuses to commit unless the
-   pricing is unchanged, every ReleaseNotes block matches the doc byte
-   for byte, and no image is still `PendingUpload`. Only then does
+   pricing is unchanged, every ReleaseNotes block matches the doc
+   (after newline normalization: Partner Center may return CRLF and a
+   trailing newline), and no image is still `PendingUpload`. Only then does
    `submission publish` commit. Any failure before that point leaves an
    uncommitted draft and fails the publish job only; the draft can be
    finished or deleted in Partner Center by hand. A submission whose

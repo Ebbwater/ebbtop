@@ -807,13 +807,37 @@ def patch_submission(submission: dict, blocks: dict, tag: str, art_root: Path) -
     return queued
 
 
+def _normalize_listing_text(value) -> str:
+    """Newline-normalize listing text for readback comparison.
+
+    Partner Center may return ReleaseNotes with CRLF line endings and a
+    trailing newline where the listing source uses LF and none. That is
+    transport formatting, not content: the comparison stays exact on
+    the normalized text, so a dropped or altered word still refuses.
+    """
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+
+def _first_difference(left: str, right: str) -> int:
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return index
+    return min(len(left), len(right))
+
+
 def verify_patched_submission(submission: dict, blocks: dict, price_id: str) -> None:
     """Readback gate after the update and bundle upload, before any commit.
 
     Fails closed if the pricing moved, any language's ReleaseNotes do
-    not match the listing source byte for byte, or any image in the
-    three listings is still PendingUpload (the bundle preparation did
-    not consume it, so committing would ship without that image).
+    not match the listing source (after newline normalization), or any
+    image in the three listings is still PendingUpload (the bundle
+    preparation did not consume it, so committing would ship without
+    that image). A mismatch reports both lengths and the first
+    differing position: the text is public listing copy, and the next
+    person reconciling a refused draft needs that evidence in the log
+    instead of a bare refusal.
     """
     if _preservable_price_id(submission) != price_id:
         raise PublishError("pricing changed across the listing update; refusing to commit")
@@ -824,10 +848,15 @@ def verify_patched_submission(submission: dict, blocks: dict, price_id: str) -> 
         key = _ci_key(listings, language)
         listing = listings[key] if key is not None else None
         base = _ci_get(listing, "BaseListing") if isinstance(listing, dict) else None
-        if not isinstance(base, dict) or _ci_get(base, "ReleaseNotes") != block:
+        expected = _normalize_listing_text(block)
+        actual = _normalize_listing_text(
+            _ci_get(base, "ReleaseNotes")) if isinstance(base, dict) else ""
+        if not isinstance(base, dict) or actual != expected:
             raise PublishError(
                 f"readback: {language} ReleaseNotes do not match the listing "
-                "source; refusing to commit"
+                f"source; refusing to commit (expected {len(expected)} chars "
+                f"after newline normalization, got {len(actual)}; first "
+                f"difference at {_first_difference(expected, actual)})"
             )
         for image in _ci_get(base, "Images") or []:
             if isinstance(image, dict) and str(
