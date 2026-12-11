@@ -5963,7 +5963,7 @@ mod tests {
             let mut app = app;
             app.onboard = None;
             fake_state(&app, now);
-            app.update.start(|| Ok(r#"{"tag_name": "v99.7.0"}"#.into()));
+            app.update.start(|| Ok("v99.7.0".into()));
             settle_update(&mut app);
             let t = render(&mut app, 960.0, 1040.0);
             assert!(has(&t, "update v99.7.0 ready"), "update prompt: {t:?}");
@@ -6032,7 +6032,7 @@ mod tests {
             let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
             app.onboard = None;
             fake_state(&app, now);
-            app.update.start(|| Ok(r#"{"tag_name": "v99.7.0"}"#.into()));
+            app.update.start(|| Ok("v99.7.0".into()));
             settle_update(&mut app);
             let ctx = egui::Context::default();
             style(&ctx);
@@ -7163,7 +7163,7 @@ mod tests {
     #[test]
     fn available_update_prompts_with_version() {
         let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
-        app.update.start(|| Ok(r#"{"tag_name": "v99.7.0"}"#.into()));
+        app.update.start(|| Ok("v99.7.0".into()));
         settle_update(&mut app);
         // The frame pops the dialog on its own; no manual open needed.
         let t = render(&mut app, 960.0, 1000.0);

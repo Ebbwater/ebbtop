@@ -1,9 +1,12 @@
 //! Background release check + update dialog state (spec: hot-updater design, section 1).
 //!
 //! The check runs on a plain thread (never the UI thread, never blocking
-//! startup): `GET .../releases/latest`, `tag_name` out of the JSON body,
-//! semver-compare against this build's `CARGO_PKG_VERSION`. A failed check
-//! is a quiet status-bar note + log line; the next check runs at the next
+//! startup): `GET` the web `/releases/latest` URL without following the
+//! redirect, tag out of the `Location` header, semver-compare against
+//! this build's `CARGO_PKG_VERSION`. The web endpoint costs no GitHub
+//! API quota, so a rate-limited IP cannot break the check (the API's
+//! 60/hour unauthenticated budget did exactly that). A failed check is
+//! a quiet status-bar note + log line; the next check runs at the next
 //! interval. Accepting records the approved version; `download_verified`
 //! streams the asset to `<dest>.tmp`, hash-checks it against `SHA256SUMS`,
 //! and renames on success. Windows apply spawns the installer detached
@@ -18,12 +21,20 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use ebbtop_core::update::{ReleaseAsset, is_update_available, parse_release_assets};
+use ebbtop_core::update::{
+    MACOS_ASSET, ReleaseAsset, SUMS_ASSET, WINDOWS_ASSET, is_update_available,
+};
 
-/// GitHub API endpoint for the newest stable release (`/latest` already
-/// excludes drafts and prereleases, so no extra filtering is needed).
-pub const RELEASES_LATEST_URL: &str =
-    "https://api.github.com/repos/Ebbwater/ebbtop/releases/latest";
+/// Web endpoint for the newest stable release (`/latest` already excludes
+/// drafts and prereleases). Queried with redirects disabled: GitHub
+/// answers 302 to `/releases/tag/<tag>`, and the tag is read from
+/// `Location`. A plain web request, so it spends none of the GitHub
+/// API's 60/hour unauthenticated budget, which a shared IP exhausts.
+pub const RELEASES_LATEST_URL: &str = "https://github.com/Ebbwater/ebbtop/releases/latest";
+
+/// Base for direct release-asset downloads (also web requests, no API
+/// quota): `<base>/<tag>/<asset>`.
+pub const RELEASE_DOWNLOAD_BASE_URL: &str = "https://github.com/Ebbwater/ebbtop/releases/download";
 
 /// Automatic re-check cadence from the spec.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
@@ -31,16 +42,35 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// This build's version, shared with the store-gated build (`version.rs`).
 pub use crate::version::current_version;
 
-/// `tag_name` out of a `/releases/latest` body. `None` when the body is not
-/// JSON, carries no string `tag_name`, or the tag is blank.
-pub fn parse_latest_tag(body: &str) -> Option<String> {
-    let tag = serde_json::from_str::<serde_json::Value>(body)
-        .ok()?
-        .get("tag_name")?
-        .as_str()?
-        .trim()
-        .to_string();
-    (!tag.is_empty()).then_some(tag)
+/// Latest tag out of a `/releases/latest` redirect `Location` value: the
+/// path segment after `/releases/tag/`. `None` when there is no such
+/// segment, or it is empty or carries whitespace/control characters.
+pub fn tag_from_release_location(location: &str) -> Option<String> {
+    let path = location.split(['?', '#']).next()?;
+    let tag = path.split("/releases/tag/").nth(1)?;
+    let tag = tag.split('/').next()?;
+    if tag.is_empty() || tag.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Direct download URL for one asset of `tag` (web endpoint, no API quota).
+pub fn release_download_url(tag: &str, asset: &str) -> String {
+    format!("{RELEASE_DOWNLOAD_BASE_URL}/{tag}/{asset}")
+}
+
+/// The assets the apply flow can pick, with their direct download URLs for
+/// `tag`. Built locally from the tag: every release assembly stages this
+/// same fixed set, so no release-body fetch is needed to know the URLs.
+fn known_release_assets(tag: &str) -> Vec<ReleaseAsset> {
+    [WINDOWS_ASSET, MACOS_ASSET, INSTALL_PS1_ASSET, SUMS_ASSET]
+        .into_iter()
+        .map(|name| ReleaseAsset {
+            name: name.to_string(),
+            url: release_download_url(tag, name),
+        })
+        .collect()
 }
 
 /// Outcome of one finished check. `Available` carries the release's
@@ -58,18 +88,23 @@ pub enum CheckOutcome {
 }
 
 /// Decide the outcome of a check from this build's version and the fetch
-/// result (body text or transport error).
+/// result (latest tag or transport error).
 pub fn decide(current: &str, fetched: Result<String, String>) -> CheckOutcome {
     match fetched {
         Err(e) => CheckOutcome::Failed(e),
-        Ok(body) => match parse_latest_tag(&body) {
-            None => CheckOutcome::Failed("unparseable release body".into()),
-            Some(tag) if is_update_available(current, &tag) => CheckOutcome::Available {
-                version: tag,
-                assets: parse_release_assets(&body),
-            },
-            Some(tag) => CheckOutcome::UpToDate { version: tag },
-        },
+        Ok(raw) => {
+            let tag = raw.trim().to_string();
+            if tag.is_empty() {
+                CheckOutcome::Failed("no release tag".into())
+            } else if is_update_available(current, &tag) {
+                CheckOutcome::Available {
+                    assets: known_release_assets(&tag),
+                    version: tag,
+                }
+            } else {
+                CheckOutcome::UpToDate { version: tag }
+            }
+        }
     }
 }
 
@@ -383,23 +418,33 @@ impl Default for UpdateCheck {
     }
 }
 
-/// Default fetch: body text of `RELEASES_LATEST_URL`, or a transport error.
-/// Plain thread + blocking client; never called on the UI thread. GitHub's
-/// API requires a User-Agent; without one it answers 403.
+/// Default fetch: the newest release tag, read off the web endpoint's
+/// redirect `Location` (see `RELEASES_LATEST_URL`). Plain thread +
+/// blocking client; never called on the UI thread. Every failure maps
+/// to one short, detail-free string: the status bar shows it as-is,
+/// and a raw HTTP error (the old API 403 rate-limit text, with URL and
+/// status) must never reach the user.
 pub fn fetch_latest_release() -> Result<String, String> {
-    reqwest::blocking::Client::builder()
+    let unavailable = || "update check unavailable".to_string();
+    let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent(format!("ebbtop/{}", current_version()))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?
+        .map_err(|_| unavailable())?;
+    let resp = client
         .get(RELEASES_LATEST_URL)
-        .header("Accept", "application/vnd.github+json")
         .send()
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .map_err(|e| e.to_string())
+        .map_err(|_| unavailable())?;
+    if !resp.status().is_redirection() {
+        return Err(unavailable());
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(unavailable)?;
+    tag_from_release_location(location).ok_or_else(unavailable)
 }
 
 /// Download destination for a release asset: the OS temp dir, named
@@ -847,59 +892,91 @@ mod tests {
     }
 
     #[test]
-    fn latest_tag_parses_tag_name() {
-        let body = r#"{"tag_name": "v0.3.0", "name": "EbbTop 0.3.0"}"#;
-        assert_eq!(parse_latest_tag(body).as_deref(), Some("v0.3.0"));
+    fn tag_parses_out_of_release_location() {
+        assert_eq!(
+            tag_from_release_location("https://github.com/Ebbwater/ebbtop/releases/tag/v0.4.2")
+                .as_deref(),
+            Some("v0.4.2")
+        );
+        assert_eq!(
+            tag_from_release_location("/Ebbwater/ebbtop/releases/tag/v1.2.3/").as_deref(),
+            Some("v1.2.3")
+        );
+        assert_eq!(
+            tag_from_release_location(
+                "https://github.com/Ebbwater/ebbtop/releases/tag/v1.2.3?expanded=true"
+            )
+            .as_deref(),
+            Some("v1.2.3")
+        );
     }
 
     #[test]
-    fn latest_tag_rejects_missing_or_blank() {
-        assert_eq!(parse_latest_tag(r#"{"name": "no tag"}"#), None);
-        assert_eq!(parse_latest_tag("not json at all"), None);
-        assert_eq!(parse_latest_tag(r#"{"tag_name": "  "}"#), None);
-        assert_eq!(parse_latest_tag(r#"{"tag_name": 42}"#), None);
+    fn tag_rejects_locations_without_a_tag_segment() {
+        assert_eq!(
+            tag_from_release_location("https://github.com/Ebbwater/ebbtop/releases/latest"),
+            None
+        );
+        assert_eq!(
+            tag_from_release_location("https://github.com/Ebbwater/ebbtop/releases/tag/"),
+            None
+        );
+        assert_eq!(tag_from_release_location(""), None);
+        assert_eq!(tag_from_release_location("not a url"), None);
+    }
+
+    #[test]
+    fn download_urls_are_built_from_the_tag() {
+        assert_eq!(
+            release_download_url("v0.4.2", "ebbtop.exe"),
+            "https://github.com/Ebbwater/ebbtop/releases/download/v0.4.2/ebbtop.exe"
+        );
+        let assets = known_release_assets("v0.4.2");
+        for name in ["ebbtop.exe", "EbbTop.app.zip", "install.ps1", "SHA256SUMS"] {
+            assert_eq!(
+                ebbtop_core::update::release_asset_url(&assets, name).as_deref(),
+                Some(release_download_url("v0.4.2", name).as_str()),
+                "missing asset {name}"
+            );
+        }
     }
 
     #[test]
     fn decide_available_only_when_newer() {
+        match decide("0.2.0", Ok("v0.3.0".into())) {
+            CheckOutcome::Available { version, .. } => assert_eq!(version, "v0.3.0"),
+            other => panic!("expected Available, got {other:?}"),
+        }
         assert_eq!(
-            decide("0.2.0", Ok(r#"{"tag_name": "v0.3.0"}"#.into())),
-            CheckOutcome::Available {
-                version: "v0.3.0".into(),
-                assets: Vec::new()
-            }
-        );
-        assert_eq!(
-            decide("0.3.0", Ok(r#"{"tag_name": "v0.3.0"}"#.into())),
+            decide("0.3.0", Ok("v0.3.0".into())),
             CheckOutcome::UpToDate {
                 version: "v0.3.0".into()
             }
         );
         assert_eq!(
-            decide("0.4.0", Ok(r#"{"tag_name": "v0.3.0"}"#.into())),
+            decide("0.4.0", Ok("v0.3.0".into())),
             CheckOutcome::UpToDate {
                 version: "v0.3.0".into()
             }
         );
         assert_eq!(
-            decide("0.2.0", Ok("garbage".into())),
-            CheckOutcome::Failed("unparseable release body".into())
+            decide("0.2.0", Ok("   ".into())),
+            CheckOutcome::Failed("no release tag".into())
         );
         assert_eq!(
-            decide("0.2.0", Err("dns down".into())),
-            CheckOutcome::Failed("dns down".into())
+            decide("0.2.0", Err("offline".into())),
+            CheckOutcome::Failed("offline".into())
         );
     }
 
     #[test]
     fn decide_carries_asset_urls() {
-        let body = r#"{"tag_name":"v9.9.9","assets":[{"name":"ebbtop.exe","browser_download_url":"http://x/e"},{"name":"SHA256SUMS","browser_download_url":"http://x/s"}]}"#;
-        match decide("0.2.0", Ok(body.into())) {
+        match decide("0.2.0", Ok("v9.9.9".into())) {
             CheckOutcome::Available { version, assets } => {
                 assert_eq!(version, "v9.9.9");
                 assert_eq!(
                     ebbtop_core::update::release_asset_url(&assets, "ebbtop.exe").as_deref(),
-                    Some("http://x/e")
+                    Some("https://github.com/Ebbwater/ebbtop/releases/download/v9.9.9/ebbtop.exe")
                 );
                 assert_eq!(
                     ebbtop_core::update::release_asset_url(
@@ -907,7 +984,7 @@ mod tests {
                         ebbtop_core::update::SUMS_ASSET
                     )
                     .as_deref(),
-                    Some("http://x/s")
+                    Some("https://github.com/Ebbwater/ebbtop/releases/download/v9.9.9/SHA256SUMS")
                 );
             }
             other => panic!("expected Available, got {other:?}"),
@@ -1157,15 +1234,13 @@ mod tests {
     fn check_is_due_until_interval_passes() {
         let mut c = UpdateCheck::with_interval(Duration::from_secs(60));
         assert!(c.due(), "never checked: due");
-        c.start(|| Ok(r#"{"tag_name": "v99.9.9"}"#.into()));
+        c.start(|| Ok("v99.9.9".into()));
         assert!(!c.due(), "running check: not due");
         assert!(poll_settled(&mut c), "finished check transitions");
-        assert_eq!(
-            c.status(),
-            &UpdateStatus::Available {
-                version: "v99.9.9".into(),
-                assets: Vec::new()
-            }
+        assert!(
+            matches!(c.status(), UpdateStatus::Available { version, .. } if version == "v99.9.9"),
+            "got {:?}",
+            c.status()
         );
         assert!(!c.due(), "just checked: not due");
     }
@@ -1184,7 +1259,7 @@ mod tests {
         // Tags well above this build's own version: the point of the test is the
         // once-per-version prompt, and a tag equal to the release version (as
         // v0.3.0 became when the workspace was bumped to 0.3.0) is not newer.
-        c.start(|| Ok(r#"{"tag_name": "v99.9.8"}"#.into()));
+        c.start(|| Ok("v99.9.8".into()));
         assert!(poll_settled(&mut c));
         assert!(c.should_prompt(), "fresh available version prompts");
         c.mark_notified();
@@ -1192,7 +1267,7 @@ mod tests {
         c.decline();
         assert!(!c.should_prompt(), "declined version stays quiet");
         // A newer tag re-prompts even after a decline.
-        c.start(|| Ok(r#"{"tag_name": "v99.9.9"}"#.into()));
+        c.start(|| Ok("v99.9.9".into()));
         assert!(poll_settled(&mut c));
         assert!(c.should_prompt(), "newer version re-prompts");
     }
@@ -1200,15 +1275,13 @@ mod tests {
     #[test]
     fn accept_records_version_for_download() {
         let mut c = UpdateCheck::with_interval(Duration::from_secs(60));
-        c.start(|| Ok(r#"{"tag_name": "v99.1.0"}"#.into()));
+        c.start(|| Ok("v99.1.0".into()));
         assert!(poll_settled(&mut c));
         c.accept();
-        assert_eq!(
-            c.status(),
-            &UpdateStatus::Accepted {
-                version: "v99.1.0".into(),
-                assets: Vec::new()
-            }
+        assert!(
+            matches!(c.status(), UpdateStatus::Accepted { version, .. } if version == "v99.1.0"),
+            "got {:?}",
+            c.status()
         );
         assert!(!c.should_prompt(), "accepted version does not prompt");
     }
