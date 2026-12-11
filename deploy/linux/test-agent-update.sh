@@ -539,4 +539,33 @@ grep -q 'result=failed reason=restore-not-verified$' "$STATE/journal.log" \
   || fail f "the result was not journalled: $(cat "$STATE/journal.log" 2>/dev/null)"
 pass f "an unverifiable restore is reported as failed: $(tail -n 1 "$WORK/f.out") rc=$RC"
 
-printf 'SUMMARY: 15 cases passed\n'
+# 16. (g) The reminder destination is a directory, so the reminder script write
+#     fails after a healthy swap. That is an ancillary failure: the agent must
+#     stay installed (exit 0, result=installed), the run must warn that the
+#     reminder is NOT installed, and it must not print the installed claim.
+reset_state
+install_release 0.3.3
+build_release 0.3.4
+reminder="$HOME_DIR/services/ebbtop-agent/bin/agent-update-reminder.sh"
+rm -f "$reminder"
+mkdir -p "$reminder"                  # isolated post-swap I/O failure
+run_update_capture g
+[[ "$RC" == 0 ]] || fail g "exit code $RC, expected 0: $(cat "$WORK/g.out" "$WORK/g.err")"
+[[ "$(tail -n 1 "$WORK/g.out")" == "result=installed version=0.3.4" ]] \
+  || fail g "last stdout line does not name the installed release: $(tail -n 3 "$WORK/g.out")"
+grep -qF 'warning: weekly journal reminder NOT installed' "$WORK/g.err" \
+  || fail g "no not-installed warning: $(cat "$WORK/g.err")"
+if grep -qF 'reminder: weekly journal reminder installed' "$WORK/g.out" "$WORK/g.err"; then
+  fail g "the reminder was falsely reported installed: $(cat "$WORK/g.out" "$WORK/g.err")"
+fi
+[[ "$(sha256sum "$HOME_DIR/services/ebbtop-agent/bin/ebbtop-agent" | cut -d' ' -f1)" \
+   == "$(sha256sum "$PKG/ebbtop-agent" | cut -d' ' -f1)" ]] \
+  || fail g "the candidate agent was not left installed"
+[[ "$(cat "$STATE/service")" == active ]] || fail g "the installed service is not active"
+grep -q 'result=installed version=0.3.4$' "$STATE/journal.log" \
+  || fail g "the installed result was not journalled: $(cat "$STATE/journal.log" 2>/dev/null)"
+grep -q 'the weekly reminder was not installed' "$STATE/journal.log" \
+  || fail g "the reminder failure was not journalled: $(cat "$STATE/journal.log" 2>/dev/null)"
+pass g "a failed reminder write warned and still reported the agent installed: $(tail -n 1 "$WORK/g.out") rc=$RC"
+
+printf 'SUMMARY: 16 cases passed\n'

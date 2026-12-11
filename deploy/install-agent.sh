@@ -545,6 +545,12 @@ swap_failed() {
 # upgrades anything: the operator still has to run the named --update command.
 # The release version can be injected for fixture runs; in production it comes
 # from the same GitHub Releases endpoint the desktop updater uses.
+# Every step here must run under errexit: the caller executes this helper in a
+# plain `( set -e; install_update_reminder )` subshell, so the first failed
+# write, chmod, daemon-reload or enable aborts it (nonzero) before the installed
+# line, and the caller reports the reminder as not installed. Do not call this
+# helper from a `||` list, `if` condition or other condition context: bash
+# disables errexit for the whole body there, which is the round-2 defect.
 install_update_reminder() {
   local script="$SVC/bin/agent-update-reminder.sh"
   local unit="$HOME/.config/systemd/user/ebbtop-agent-update-reminder.service"
@@ -605,15 +611,19 @@ Persistent=true
 WantedBy=timers.target
 TIMER
   chmod 644 "$unit" "$timer"
-  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user daemon-reload
   # `enable --now`, not plain `enable`: enabling only links the unit into
   # timers.target.wants, so on a host whose user manager is already running the
   # timer stays loaded and enabled but inactive with no next elapse, and the
   # reminder never fires until the next login. --now starts it and arms the
   # calendar in the same step. Measured on a host where timers.target was active
   # with other timers scheduled: ActiveState=inactive, NextElapseUSecRealtime empty.
-  systemctl --user enable --now ebbtop-agent-update-reminder.timer >/dev/null 2>&1 || true
+  # Nothing here is best-effort: with errexit on (the caller runs this helper in
+  # its own errexit shell), a failed write, reload or enable aborts the helper
+  # before the installed line below, so the operator never sees a false claim.
+  systemctl --user enable --now ebbtop-agent-update-reminder.timer >/dev/null
   echo "reminder: weekly journal reminder installed and armed (read-only, no automatic upgrade)"
+  return 0
 }
 
 # Pairing (P3a) is an opt-in surface of the installed binary. Capability is read
@@ -853,8 +863,22 @@ install_prebuilt_update() {
     echo "probe: live service ok at $bind:$PORT"
   fi
 
-  install_update_reminder \
-    || { swap_failed "the weekly reminder could not be installed"; return 1; }
+  # The weekly reminder is ancillary: a host that cannot take the timer still
+  # gets the new agent, so its failure must not roll the swap back. It must not
+  # be swallowed either. The helper runs in its own shell with errexit on, so
+  # the first failed write aborts it; it is called as a plain command, never in
+  # a `||` list or other condition context (that context is what suppressed
+  # errexit inside it in the round-2 defect). The status is read from $? and
+  # turned into one warning; the agent is reported installed either way.
+  local reminder_rc=0
+  set +e
+  ( set -e; install_update_reminder )
+  reminder_rc=$?
+  set -e
+  if (( reminder_rc != 0 )); then
+    echo "warning: weekly journal reminder NOT installed (the agent itself is installed); see the error above for the failed write, then re-run --update" >&2
+    journal_note "agent update: the weekly reminder was not installed; the agent itself is installed"
+  fi
 
   state="$(systemctl --user is-active "$SERVICE_UNIT" 2>/dev/null || true)"
   listen="$(ss -tlnH "sport = :$PORT" | awk '{print $4}' | paste -sd' ' || true)"
