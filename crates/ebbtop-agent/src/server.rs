@@ -3,13 +3,17 @@
 //! Routes:
 //! * `GET  /ws`       — the existing token-gated WebSocket (unchanged).
 //! * `GET  /healthz`  — the existing unauthenticated liveness probe.
-//! * `POST /pair`     — NEW: exchange a pairing code for one client token.
+//! * `POST /pair`     — exchange a pairing code for one client token.
+//! * `POST /agent-upgrade` — 0.5.1: accept a signed release tarball and start
+//!   exactly one transient unit running the packaged installer. Operator
+//!   token only, off unless `EBBTOP_ALLOW_REMOTE_UPGRADE=1`.
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::rejection::JsonRejection,
     extract::{ConnectInfo, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -17,6 +21,7 @@ use std::net::SocketAddr;
 
 use crate::pairing::{PAIR_PATH, PairError, PairRequest, PairResponse, now_ms};
 use crate::state::AppState;
+use crate::upgrade;
 use crate::ws;
 
 /// Longest `/pair` label persisted into `clients.json`, which is re-read on
@@ -31,11 +36,55 @@ pub fn router(state: AppState) -> Router {
         .route("/ws", get(ws::ws_handler))
         .route("/healthz", get(healthz))
         .route(PAIR_PATH, post(pair_handler))
+        // No `DefaultBodyLimit` layer: `Body` is not one of the extractors
+        // that layer applies to, so a limit here would be decorative. The cap
+        // is enforced by `upgrade::read_body`, which reads the body itself and
+        // refuses anything over `upgrade::MAX_ARCHIVE_BYTES` (a real release
+        // asset is 2,657,408 bytes, well over axum's 2 MB extractor default).
+        .route(upgrade::UPGRADE_PATH, post(agent_upgrade_handler))
         .with_state(state)
 }
 
 async fn healthz() -> StatusCode {
     StatusCode::OK
+}
+
+/// `POST /agent-upgrade` — a pushed agent upgrade.
+///
+/// The response is `202 {from_version, to_version, sha256, unit}` once one
+/// transient unit is scheduled, or a named refusal. Every outcome is
+/// journalled once inside [`upgrade::run`]; the token is never logged and
+/// never echoed.
+async fn agent_upgrade_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match upgrade::run(&state, &headers, body).await {
+        Ok(reply) => accepted(reply),
+        Err(refusal) => {
+            let status =
+                StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            no_store(status, serde_json::json!({ "error": refusal.reason() }))
+        }
+    }
+}
+
+/// `202` whose JSON is the first body chunk. The transient unit is started by
+/// the body stream once that chunk has been handed to the transport, so the
+/// reply cannot be lost to the installer stopping the agent: the handoff is an
+/// event, not a two-second delay.
+fn accepted(reply: upgrade::AcceptedReply) -> Response {
+    let mut response = Response::new(reply.into_body());
+    *response.status_mut() = StatusCode::ACCEPTED;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// HTTP status for a refused exchange. The messages differ so the operator

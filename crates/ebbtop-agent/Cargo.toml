@@ -1,6 +1,9 @@
 [package]
 name = "ebbtop-agent"
-version = "0.5.0"
+# Inherit the workspace version: a pinned copy here once drifted from the
+# release tag, which would ship a binary whose --version disagrees with BUILD
+# and the installer's own candidate probe refuses it.
+version.workspace = true
 authors = ["Ebbwater"]
 description = "EbbTop agent daemon. Serves host metrics over WebSocket (tailnet-only)."
 edition = "2024"
@@ -31,6 +34,10 @@ once_cell = "1.19"
 anyhow = "1"
 hostname = "0.3"
 prost = "0.14"
+# sha256 while streaming a pushed upgrade body, and for the archive's inner
+# SHA256SUMS. Already in the workspace lockfile (the GUI's updater uses it):
+# this adds no new crate version, only an edge from the agent.
+sha2 = "0.11"
 time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
 # Read podman's storage database read-only. Bundled SQLite so the agent stays
 # one static binary; it compiles C, so it is a feature rather than

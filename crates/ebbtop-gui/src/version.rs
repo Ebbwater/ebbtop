@@ -25,7 +25,32 @@ pub fn current_version() -> &'static str {
 /// The exact command the notice names. It is a deliberate operator action:
 /// the installer stages, probes and can roll the agent back. Nothing in the
 /// GUI runs it.
-pub const AGENT_UPGRADE_COMMAND: &str = "curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --update";
+///
+/// 0.5.1 pins the version the client is aiming at (`--version v0.5.1`) instead
+/// of tracking `/latest`: the notice names one target, and an operator who
+/// copies the command must land on exactly that release rather than on
+/// whatever is newest when the command finally runs.
+pub fn agent_upgrade_command(target: &str) -> String {
+    let label = agent_version_label(Some(target)).unwrap_or_else(|| target.trim().to_string());
+    format!(
+        "curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --update --version {label}"
+    )
+}
+
+/// What the operator reads when a host stays behind: the agent's own journal,
+/// exactly as the installer writes it.
+pub const AGENT_UPGRADE_JOURNAL_COMMAND: &str =
+    "journalctl --user -u ebbtop-agent.service -n 40 --no-pager";
+
+/// Where the installer's own account is published: the transient upgrade unit
+/// the agent starts (`systemd-run --unit=ebbtop-agent-upgrade`). Its last
+/// stdout line is the machine-readable `result=` value. That line never
+/// reaches the wire, so the "restarted on the previous version" notice points
+/// the operator here instead of claiming to know the installer's outcome.
+/// Desktop builds only: the Store package has no pushed upgrade to report.
+#[cfg(not(feature = "store"))]
+pub const INSTALLER_JOURNAL_COMMAND: &str =
+    "journalctl --user -u ebbtop-agent-upgrade -n 40 --no-pager";
 
 /// A dotted version plus an optional pre-release tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,16 +201,96 @@ pub fn agent_version_key(version: &str) -> String {
     agent_version_label(Some(version)).unwrap_or_else(|| version.trim().to_string())
 }
 
-/// True when the agent on a configured host is older than this client.
+/// True when the agent on a configured host is older than `target` — the
+/// release tag the client is aiming at, not this build.
 /// Missing, empty and malformed versions are never "behind".
-pub fn agent_behind(agent: &str, client: &str) -> bool {
-    compare_versions(agent, client) == Some(Ordering::Less)
+pub fn agent_behind(agent: &str, target: &str) -> bool {
+    compare_versions(agent, target) == Some(Ordering::Less)
+}
+
+/// True when both strings name the same version, tolerating a leading `v`,
+/// missing trailing components (`0.3` == `0.3.0`) and build metadata.
+pub fn same_version(a: &str, b: &str) -> bool {
+    compare_versions(a, b) == Some(Ordering::Equal)
+}
+
+/// The stable release domain both ends enforce: exactly two to four numeric
+/// components after an optional leading `v`, with no pre-release and no build
+/// metadata. A component is one to nine ASCII digits and the whole value is at
+/// most 32 bytes, which is the agent's own `normalize_version` limit.
+///
+/// This is deliberately narrower than [`parse_version`]: an agent in the field
+/// may report a pre-release build, and that still renders, but a *target* the
+/// client would push or download must be in the domain the release workflow
+/// publishes (`.github/workflows/release.yml` serves stable `vX.Y.Z` only).
+pub fn stable_components(version: &str) -> Option<Vec<u64>> {
+    let s = version.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    if s.is_empty() || s.len() > 32 {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for part in s.split('.') {
+        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums.push(part.parse::<u64>().ok()?);
+    }
+    if !(2..=4).contains(&nums.len()) {
+        return None;
+    }
+    Some(nums)
+}
+
+/// The normalized `vX.Y.Z` label of a stable-domain target, or `None` when the
+/// string is outside that domain (`0.5.1-rc.1`, five components, `1`, `dev`).
+pub fn stable_target(version: &str) -> Option<String> {
+    let nums = stable_components(version)?;
+    Some(format!(
+        "v{}",
+        nums.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    ))
+}
+
+/// Compare two stable-domain versions, missing components counting as zero.
+fn stable_cmp(a: &[u64], b: &[u64]) -> Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let ord = a
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&b.get(i).copied().unwrap_or(0));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// True when a stable-domain `agent` version is older than a stable-domain
+/// `target`. A value outside the domain is never "behind" here; callers that
+/// must refuse it use [`stable_target`] first.
+pub fn stable_agent_behind(agent: &str, target: &str) -> bool {
+    match (stable_components(agent), stable_components(target)) {
+        (Some(a), Some(t)) => stable_cmp(&a, &t) == Ordering::Less,
+        _ => false,
+    }
 }
 
 /// Decide whether the dismissible notice should be shown. A host that has
-/// not reported a readable version, an up-to-date host, and a version the
-/// operator already dismissed all stay quiet.
-pub fn should_show_agent_notice(agent: Option<&str>, dismissed: &str, client: &str) -> bool {
+/// not reported a readable version, a host that is at (or ahead of) the
+/// release target, and a version the operator already dismissed all stay
+/// quiet.
+///
+/// `target` is the newest release tag the updater fetched, never this build:
+/// a client that is itself behind the release must still flag a host whose
+/// agent is further behind, and a host already at the target stays quiet even
+/// though the client is older than that tag.
+pub fn should_show_agent_notice(agent: Option<&str>, dismissed: &str, target: &str) -> bool {
     let Some(version) = agent else {
         return false;
     };
@@ -203,7 +308,50 @@ pub fn should_show_agent_notice(agent: Option<&str>, dismissed: &str, client: &s
     if !dismissed.is_empty() && agent_version_key(version) == agent_version_key(dismissed) {
         return false;
     }
-    agent_behind(version, client)
+    agent_behind(version, target)
+}
+
+/// Closes the loop the notice opens: remembers the agent build a host was
+/// behind on, and reports the one log line that says it caught up.
+///
+/// The notice itself is derived per frame (`should_show_agent_notice`), so it
+/// clears by itself once the host reaches the target. What cannot be derived
+/// is the *pair* of versions, and the requirement that the transition is
+/// recorded once: a host that stays behind keeps raising the line here, and a
+/// dismissal never looks like a catch-up because this watch compares versions
+/// rather than reading the notice.
+#[derive(Debug, Default)]
+pub struct NoticeWatch {
+    /// (agent version seen while behind, target it was behind on).
+    behind: Option<(String, String)>,
+}
+
+impl NoticeWatch {
+    /// Feed one metrics frame. Returns the log line exactly once, on the
+    /// frame a host that was behind is first seen at or past its target.
+    pub fn observe(&mut self, agent: Option<&str>, target: &str) -> Option<String> {
+        let agent = agent.map(str::trim).filter(|a| !a.is_empty());
+        let target = target.trim();
+        let Some(agent) = agent else {
+            // An unreadable or absent version says nothing about progress.
+            return None;
+        };
+        // A version this build cannot read is never "the target": it must not
+        // close the loop for a host that is still behind.
+        agent_version_label(Some(agent))?;
+        if agent_behind(agent, target) {
+            self.behind = Some((agent.to_string(), target.to_string()));
+            return None;
+        }
+        let (from, _) = self.behind.take()?;
+        Some(format!("agent {from} -> {agent}"))
+    }
+
+    /// The build this watch is still waiting on, for tests and diagnostics.
+    #[cfg(test)]
+    pub fn waiting_on(&self) -> Option<&str> {
+        self.behind.as_ref().map(|(from, _)| from.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -275,21 +423,123 @@ mod tests {
 
     #[test]
     fn notice_is_quiet_when_unknown_equal_newer_or_dismissed() {
-        assert!(!should_show_agent_notice(None, "", "0.3.3"));
-        assert!(!should_show_agent_notice(Some(""), "", "0.3.3"));
-        assert!(!should_show_agent_notice(Some("   "), "", "0.3.3"));
-        assert!(!should_show_agent_notice(Some("dev"), "", "0.3.3"));
-        assert!(!should_show_agent_notice(Some("0.3.3"), "", "0.3.3"));
-        assert!(!should_show_agent_notice(Some("0.3.4"), "", "0.3.3"));
-        assert!(!should_show_agent_notice(Some("0.2.9"), "0.2.9", "0.3.3"));
-        assert!(should_show_agent_notice(Some("0.2.9"), "", "0.3.3"));
+        assert!(!should_show_agent_notice(None, "", "0.5.1"));
+        assert!(!should_show_agent_notice(Some(""), "", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("   "), "", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("dev"), "", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("0.5.1"), "", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("0.5.2"), "", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("0.4.4"), "0.4.4", "0.5.1"));
+        assert!(should_show_agent_notice(Some("0.4.4"), "", "0.5.1"));
         // A newer agent arriving after a dismissal raises a fresh notice.
-        assert!(should_show_agent_notice(Some("0.2.10"), "0.2.9", "0.3.3"));
+        assert!(should_show_agent_notice(Some("0.4.5"), "0.4.4", "0.5.1"));
         // The dismissal key is the normalized label, so a config written
         // before the key was normalized still matches.
-        assert!(!should_show_agent_notice(Some("0.2.9"), "v0.2.9", "0.3.3"));
-        assert!(!should_show_agent_notice(Some("v0.2.9"), "0.2.9", "0.3.3"));
-        assert!(!should_show_agent_notice(Some("0.2.9"), "0.2.9", "0.3.3"));
+        assert!(!should_show_agent_notice(Some("0.4.4"), "v0.4.4", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("v0.4.4"), "0.4.4", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("0.4.4"), "0.4.4", "0.5.1"));
+    }
+
+    /// The notice compares the agent with the release *target*, not with this
+    /// build. Both directions matter: a stale client must still flag a stale
+    /// host, and a host at the target must stay quiet even though the client
+    /// is older than that tag.
+    #[test]
+    fn the_notice_compares_the_agent_with_the_release_target() {
+        // The client is 0.4.0; the newest release is 0.5.1; the host is 0.4.4.
+        // Against the client the host would look *current* (0.4.4 > 0.4.0) and
+        // the notice would stay silent; against the target it is behind.
+        assert!(!agent_behind("0.4.4", "0.4.0"));
+        assert!(should_show_agent_notice(Some("0.4.4"), "", "v0.5.1"));
+
+        // The other way: the host already runs the newest release while the
+        // client is older than it. Nothing to do on the host, so quiet.
+        assert!(!should_show_agent_notice(Some("0.5.1"), "", "v0.5.1"));
+        assert!(!should_show_agent_notice(Some("0.5.1"), "", "0.5.1"));
+        assert!(!should_show_agent_notice(
+            Some("v0.5.1+build.9"),
+            "",
+            "0.5.1"
+        ));
+
+        // A host ahead of the target (a pre-release of the next tag, or a
+        // build the release API has not published yet) is quiet too.
+        assert!(!should_show_agent_notice(Some("0.6.0"), "", "0.5.1"));
+        // Missing and malformed values stay unknown whatever the target is.
+        assert!(!should_show_agent_notice(None, "", "0.5.1"));
+        assert!(!should_show_agent_notice(Some("dev"), "", "0.5.1"));
+        assert!(!should_show_agent_notice(
+            Some("0.4.4"),
+            "",
+            "not-a-version"
+        ));
+
+        assert!(same_version("v0.5.1", "0.5.1"));
+        assert!(same_version("0.5.1+build.7", "0.5.1"));
+        assert!(!same_version("0.5.1", "0.5.2"));
+        assert!(!same_version("dev", "dev"));
+    }
+
+    /// The notice's command carries the target, so a copy lands on the release
+    /// the notice names rather than on whatever `/latest` has become.
+    #[test]
+    fn the_pinned_command_carries_the_target_version() {
+        let cmd = agent_upgrade_command("v0.5.1");
+        assert!(cmd.contains("--update"), "not an update: {cmd}");
+        assert!(cmd.contains("--version v0.5.1"), "target not pinned: {cmd}");
+        assert!(cmd.contains("ebbtop-install.sh"), "no installer: {cmd}");
+        assert!(
+            cmd.starts_with("curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- "),
+            "command shape changed: {cmd}"
+        );
+        // A tag spelled without the prefix, and with build metadata, pins the
+        // same readable version.
+        assert_eq!(agent_upgrade_command("0.5.1"), cmd);
+        assert!(agent_upgrade_command("v0.5.1+build.7").contains("--version v0.5.1"));
+        // The journal command is the agent's own, unpinned.
+        assert!(
+            AGENT_UPGRADE_JOURNAL_COMMAND.contains("journalctl --user -u ebbtop-agent.service")
+        );
+        assert!(AGENT_UPGRADE_JOURNAL_COMMAND.ends_with("--no-pager"));
+        // The installer's account is the transient unit's journal: the
+        // `result=` line is published there and only there.
+        #[cfg(not(feature = "store"))]
+        assert_eq!(
+            INSTALLER_JOURNAL_COMMAND,
+            "journalctl --user -u ebbtop-agent-upgrade -n 40 --no-pager"
+        );
+    }
+
+    /// One log line, once, on the frame a host that was behind reaches the
+    /// target; a host that stays behind produces nothing, and a dismissal is
+    /// not a catch-up.
+    #[test]
+    fn the_watch_logs_one_catch_up_line() {
+        let mut w = NoticeWatch::default();
+        // Still behind: no line, and the watch keeps waiting on that build.
+        assert_eq!(w.observe(Some("0.4.4"), "v0.5.1"), None);
+        assert_eq!(w.observe(Some("0.4.4"), "v0.5.1"), None);
+        assert_eq!(w.waiting_on(), Some("0.4.4"));
+        // Caught up: exactly one line, naming both ends.
+        assert_eq!(
+            w.observe(Some("0.5.1"), "v0.5.1").as_deref(),
+            Some("agent 0.4.4 -> 0.5.1")
+        );
+        assert_eq!(w.waiting_on(), None);
+        assert_eq!(w.observe(Some("0.5.1"), "v0.5.1"), None, "logged twice");
+        // An absent or unreadable version neither logs nor forgets.
+        assert_eq!(w.observe(Some("0.4.4"), "v0.5.1"), None);
+        assert_eq!(w.observe(None, "v0.5.1"), None);
+        assert_eq!(w.observe(Some("dev"), "v0.5.1"), None);
+        assert_eq!(w.waiting_on(), Some("0.4.4"));
+        // A host that overtakes the target also closes the loop.
+        assert_eq!(
+            w.observe(Some("0.6.0"), "v0.5.1").as_deref(),
+            Some("agent 0.4.4 -> 0.6.0")
+        );
+        // A fresh watch does not inherit anything.
+        let mut fresh = NoticeWatch::default();
+        assert_eq!(fresh.observe(Some("0.5.1"), "v0.5.1"), None);
     }
 
     #[test]
@@ -314,7 +564,49 @@ mod tests {
         assert_eq!(agent_version_label(None), None);
         assert_eq!(agent_version_label(Some("")), None);
         assert_eq!(agent_version_label(Some("dev")), None);
-        assert!(AGENT_UPGRADE_COMMAND.contains("--update"));
-        assert!(AGENT_UPGRADE_COMMAND.contains("ebbtop-install.sh"));
+        assert!(agent_upgrade_command("v0.5.1").contains("--update"));
+        assert!(agent_upgrade_command("v0.5.1").contains("ebbtop-install.sh"));
+    }
+
+    /// C4: the client and the agent admit the same release tags. The table is
+    /// the one the agent's A6/C4 card names, so a target the client would push
+    /// is exactly a target the agent accepts.
+    #[test]
+    fn the_stable_domain_is_the_one_the_agent_enforces() {
+        for (raw, want) in [
+            ("0.5.1", Some("v0.5.1")),
+            ("0.5.1.0", Some("v0.5.1.0")),
+            ("0.5", Some("v0.5")),
+            ("0.5.1-rc.1", None),
+            ("v0.5.1", Some("v0.5.1")),
+            ("0.5.1.0.1", None),
+        ] {
+            assert_eq!(stable_target(raw).as_deref(), want, "{raw:?}");
+        }
+        // The domain is digits and dots only: no pre-release, no build
+        // metadata, no leading uppercase tag, at least two components.
+        for raw in [
+            "1",
+            "V0.5.1",
+            "0.5.1+meta",
+            "0.5.1-",
+            "0..1",
+            "0.5.1.alpha",
+            "  ",
+            "0.5.1234567890",
+            "dev",
+        ] {
+            assert_eq!(stable_target(raw), None, "{raw:?} is outside the domain");
+            assert!(stable_components(raw).is_none(), "{raw:?}");
+        }
+        // Missing trailing components count as zero, as the agent's
+        // `is_newer` does.
+        assert!(stable_agent_behind("0.5", "0.5.1"));
+        assert!(!stable_agent_behind("0.5.0", "0.5"));
+        assert!(!stable_agent_behind("0.5.1", "0.5"));
+        assert!(stable_agent_behind("0.5.1.1", "0.6"));
+        assert!(stable_agent_behind("v0.5.1", "0.5.2"));
+        assert!(!stable_agent_behind("0.5.2", "0.5.2"));
+        assert!(!stable_agent_behind("0.5.1-rc.1", "0.5.2"));
     }
 }

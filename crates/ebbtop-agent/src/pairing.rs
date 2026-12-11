@@ -187,6 +187,35 @@ pub struct PairingStore {
     dir: PathBuf,
 }
 
+/// Scope of `presented` within one already-read store, or None when no record
+/// matches. Every record is compared so lookup time does not reveal which one
+/// matched. An empty store is an ordinary "no such token"; the caller decides
+/// what an unreadable store means.
+fn scope_in(store: &ClientStore, presented: &str) -> Option<String> {
+    if presented.is_empty() {
+        return None;
+    }
+    let mut found: Option<String> = None;
+    for rec in &store.clients {
+        if secret::constant_time_eq(&rec.token, presented) && found.is_none() {
+            found = Some(if rec.scope.is_empty() {
+                SCOPE_READ_ONLY.to_string()
+            } else {
+                rec.scope.clone()
+            });
+        }
+    }
+    found
+}
+
+/// The client store exists but could not be read or parsed.
+///
+/// Distinct from an absent store, which is an ordinary "no issued tokens": a
+/// caller that must prove a token is not paired fails closed on this, while a
+/// missing file is simply an empty store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreUnreadable;
+
 impl PairingStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
@@ -317,26 +346,41 @@ impl PairingStore {
             .unwrap_or_default()
     }
 
+    /// True when the store file exists but cannot be read or parsed.
+    ///
+    /// A missing file is a host with no issued tokens, which is legitimately
+    /// empty. An unreadable one is not: a caller that has to prove a token is
+    /// NOT paired cannot do so, and must fail closed instead of reading the
+    /// store as empty. `authenticate_checked` answers the same question from a
+    /// single read; this remains for callers that only need the state.
+    pub fn clients_unreadable(&self) -> bool {
+        matches!(self.authenticate_checked(""), Err(StoreUnreadable))
+    }
+
     /// Scope of an issued token, or None when it is not in the store.
     ///
     /// Every record is compared (no early return) so lookup time does not
     /// reveal which position matched.
     pub fn authenticate(&self, presented: &str) -> Option<String> {
-        if presented.is_empty() {
-            return None;
-        }
-        let store = self.read_clients();
-        let mut found: Option<String> = None;
-        for rec in &store.clients {
-            if secret::constant_time_eq(&rec.token, presented) && found.is_none() {
-                found = Some(if rec.scope.is_empty() {
-                    SCOPE_READ_ONLY.to_string()
-                } else {
-                    rec.scope.clone()
-                });
-            }
-        }
-        found
+        scope_in(&self.read_clients(), presented)
+    }
+
+    /// The same lookup from ONE read, distinguishing an unreadable store.
+    ///
+    /// `authenticate` reads a store it cannot parse as empty, which is right
+    /// for the WebSocket gate but wrong for a caller that has to prove a token
+    /// is *not* paired. `Err(StoreUnreadable)` means the store exists and
+    /// cannot be read or parsed; `Ok(None)` means no such token, including an
+    /// absent store. Reading twice would leave a window where the second read
+    /// fails and the caller silently falls back to empty, so this is one read.
+    pub fn authenticate_checked(&self, presented: &str) -> Result<Option<String>, StoreUnreadable> {
+        let bytes = match std::fs::read(self.clients_file()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(StoreUnreadable),
+            Ok(b) => b,
+        };
+        let store: ClientStore = serde_json::from_slice(&bytes).map_err(|_| StoreUnreadable)?;
+        Ok(scope_in(&store, presented))
     }
 
     /// Write `bytes` to `path` atomically with mode 600: a temp file in the
@@ -447,6 +491,19 @@ impl PairRateLimit {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// The upgrade decision has to tell "no issued tokens" from "a store we
+    /// cannot read", and it must get both from ONE read: a second read that
+    /// fails would silently fall back to empty.
+    #[test]
+    fn authenticate_checked_separates_an_absent_store_from_an_unreadable_one() {
+        let (_dir, store) = store();
+        // Absent: an ordinary "no such token", not an error.
+        assert_eq!(store.authenticate_checked("tok"), Ok(None));
+        // Unreadable: an error the caller must fail closed on.
+        std::fs::write(store.clients_file(), b"{not json").unwrap();
+        assert_eq!(store.authenticate_checked("tok"), Err(StoreUnreadable));
+    }
 
     fn store() -> (tempfile::TempDir, PairingStore) {
         let dir = tempfile::tempdir().unwrap();

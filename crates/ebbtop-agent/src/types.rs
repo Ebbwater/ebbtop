@@ -85,6 +85,11 @@ pub struct Metrics {
     /// ebbtop P3a: random per-boot nonce, minted once per agent process. A
     /// client that sees it change knows the agent restarted.
     pub boot_nonce: String,
+    /// ebbtop 0.5.1: host architecture (`std::env::consts::ARCH`, e.g.
+    /// `x86_64`, `aarch64`). Additive and optional: an agent older than
+    /// 0.5.1 sends no field, so a client decodes `None` and falls back to the
+    /// platform string.
+    pub arch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

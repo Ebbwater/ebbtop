@@ -3,6 +3,8 @@
 //! The window title starts generic; the app retitles it per active source.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(not(feature = "store"))]
+mod agent_upgrade;
 mod app;
 mod connection;
 mod discovery;
