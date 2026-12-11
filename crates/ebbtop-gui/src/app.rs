@@ -5553,8 +5553,11 @@ impl App {
             // name, so everything admitted for the old one is stale: bump the
             // selection generation and drop the push state before the session
             // re-binds. Without this, an in-flight push or a mirrored metric
-            // for the old address could apply to the new one.
+            // for the old address could apply to the new one. The push state
+            // itself is compiled out of Store builds, so only the generation
+            // is unconditional.
             self.selection_generation.fetch_add(1, Ordering::SeqCst);
+            #[cfg(not(feature = "store"))]
             self.agent_upgrade.deselect();
         }
         if let Err(e) = store::save_config(&self.cfg) {
