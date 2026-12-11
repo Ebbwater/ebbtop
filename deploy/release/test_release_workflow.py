@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import yaml
@@ -333,6 +334,30 @@ class StoreTriggerTests(unittest.TestCase):
         self.assertIn("diagnose", options)
         self.assertNotIn("dry_run", options,
                          "the guard never had a --dry-run; the workflow passed one")
+        # The REST get-a-ref endpoint 404s custom refs even when they
+        # exist (verified live on the v0.5.0 ledger refs); the read
+        # fallback resolves them over the git protocol instead.
+        ledger = store_guard.Ledger("gh", "o/r")
+
+        class Proc:
+            returncode = 0
+            stdout = ("0b410a0be2a7ce8756047e234d57ccf8f7680907\t"
+                      "refs/ebbtop-store/intent/v0.5.0\n")
+
+        with mock.patch.object(store_guard.subprocess, "run",
+                               return_value=Proc()):
+            self.assertEqual(
+                ledger._ls_remote_sha("refs/ebbtop-store/intent/v0.5.0"),
+                "0b410a0be2a7ce8756047e234d57ccf8f7680907")
+
+        class EmptyProc:
+            returncode = 0
+            stdout = ""
+
+        with mock.patch.object(store_guard.subprocess, "run",
+                               return_value=EmptyProc()):
+            self.assertEqual(
+                ledger._ls_remote_sha("refs/ebbtop-store/intent/v0.5.0"), "")
 
     def test_the_diagnostic_is_explicit_and_withholds_the_mutation(self) -> None:
         """`dry_run=true` runs the SAME decision path with no write and no mutate."""

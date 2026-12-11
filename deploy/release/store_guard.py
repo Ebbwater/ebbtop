@@ -137,12 +137,43 @@ class Ledger:
         return f"{self.namespace}/{kind}/{tag}"
 
     # -- reads ------------------------------------------------------------
+    def _ls_remote_sha(self, ref: str) -> str:
+        """Resolve a ref over the git protocol, or '' when it is absent.
+
+        The REST get-a-ref endpoint only serves heads and tags: for a
+        custom ref under refs/ebbtop-store/ it answers 404 even when
+        the ref exists (verified against the live v0.5.0 refs, which
+        `git ls-remote` lists while the REST read misses them). The
+        git protocol has no such restriction, and the workflow runs
+        inside a checkout whose origin is this repository.
+        """
+        try:
+            proc = subprocess.run(
+                ["git", "ls-remote", "origin", ref],
+                check=False, capture_output=True, text=True,
+                env=self.env if self.env is not None else dict(os.environ),
+            )
+        except OSError:
+            return ""
+        if proc.returncode != 0:
+            return ""
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == ref:
+                return parts[0]
+        return ""
+
     def read(self, kind: str, tag: str) -> dict | None:
         """Return the stored document, or None when the ref does not exist."""
         ref = self.ref(kind, tag)
         status, payload = self._get(f"repos/{self.repo}/git/ref/{ref}")
         if status == 404:
-            return None
+            # Absent, or a custom ref the REST endpoint cannot see:
+            # only the git protocol can tell those apart.
+            commit_sha = self._ls_remote_sha(ref)
+            if not commit_sha:
+                return None
+            payload = {"object": {"sha": commit_sha}}
         _found = payload if isinstance(payload, dict) else {}
         commit_sha = str((_found.get("object") or {}).get("sha") or "")
         if not commit_sha:
