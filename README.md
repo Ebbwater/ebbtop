@@ -521,7 +521,8 @@ reputation problem. The package is built and certified by the `store-package`
 and `wack-gate` jobs. **The listing is live**:
 [EbbTop in the Microsoft Store](https://apps.microsoft.com/detail/9PJJXH1SBQ23),
 free, in en-US, zh-CN and zh-TW. The Store currently serves
-`EbbTop-0.4.4-x64.msix` (`0.4.4.0`), published 2026-12-07. The listing can
+`EbbTop-0.4.4-x64.msix` (`0.4.4.0`), published 2026-12-07 (public catalog
+readback, 2026-12-10). The listing can
 trail the GitHub release: the 0.4.4 notes record that the Store still served
 0.4.1 when 0.4.4 was cut, so read the version the Store shows instead of
 assuming it matches the latest GitHub release. See
@@ -531,10 +532,11 @@ and [docs/SIGNING.md](docs/SIGNING.md) for what each artifact carries.
 **Automatic Store publishing is on.** A `v*` tag hands the
 unsigned MSIX to Store product `9PJJXH1SBQ23`. The `store-publish`
 environment carries the credential secrets and `STORE_PUBLISH_ENABLED=true`
-is set; the automatic path published `0.4.4` on 2026-12-07. From the next
-tag, the same workflow also sets the listing What's new text and re-uploads
-the listing images from this repository before committing the submission
-(see [docs/SIGNING.md](docs/SIGNING.md)).
+is set; the automatic path published `0.4.4` on 2026-12-07. The same
+workflow's mutating path also sets the listing What's new text and
+re-uploads the listing images from this repository before committing the
+submission (see [docs/SIGNING.md](docs/SIGNING.md)); the `v0.5.0` tag was
+the first aimed at that path.
 
 Publishing runs in its own workflow, `.github/workflows/store-publish.yml`,
 triggered when `windows-build` finishes for a release tag, so a Store problem

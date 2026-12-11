@@ -15,10 +15,11 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
-Status: the Store catalog reported `EbbTop-0.4.4` on 2026-12-08
-(`Ebbwater.EbbTop_0.4.4.0_x64__46f4w9xy8kqdr`). This pack prepares
-copy for **0.5.0**. Read the live listing and recheck the served version
-before reusing a block:
+Status: the Store catalog reported `EbbTop-0.4.4` on 2026-12-10
+(`Ebbwater.EbbTop_0.4.4.0_x64__46f4w9xy8kqdr`, unchanged since the
+2026-12-08 readback; the 0.5.0 submission had not been committed yet).
+This pack prepares copy for **0.5.0**. Read the live listing and recheck
+the served version before reusing a block:
 
 ```sh
 curl -s 'https://displaycatalog.mp.microsoft.com/v7.0/products/9PJJXH1SBQ23?market=US&languages=en-us&fieldsTemplate=Details' \
