@@ -17,12 +17,16 @@
 //! * the archive is refused unless the member set is exactly the Linux
 //!   package with the members the bootstrap wrapper accepts, no member is a
 //!   path, no member is a link or a directory or a base-256 size, the tar
-//!   framin g (end-of-archive record plus zero padding) is complete, the gzip
-//!   stream ends cleanly, its own `SHA256SUMS` verifies the four payload
-//!   members, and its `BUILD` `version=` equals the header;
-//! * `updates/` and the staging directory must be private to the agent's uid
-//!   (not group- or other-writable, and a failed permission change is a
-//!   refusal, not a note);
+//!   framing (end-of-archive record plus at most 64 KiB of zero padding) is
+//!   complete, the gzip stream ends cleanly, its own `SHA256SUMS` verifies the
+//!   four payload members, and its `BUILD` `version=` equals the header;
+//! * custody is fail-closed over the whole chain: `updates/`, the staging
+//!   directory and every ancestor up to and including the state directory must
+//!   be owned by the agent's uid and must not be group- or other-writable, and
+//!   a failed permission change is a refusal, not a note;
+//! * admission survives cancellation: the request lock travels into the
+//!   blocking stage, the prune and the deferred unit start, so it is released
+//!   only once the staged tree is owned by the started unit or removed;
 //! * the swap is **not** reimplemented here. One transient user unit runs
 //!   the packaged `install-agent.sh --update --prebuilt`, which already
 //!   stages, version-checks, probes the binary on loopback, probes the unit,
@@ -68,6 +72,11 @@ pub const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 /// Cap on the expanded archive, so a gzip bomb cannot fill memory or the
 /// state directory before the member set is checked.
 pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+/// Zero padding allowed after the two end-of-archive records. A real release
+/// pads the archive to a 10240-byte record (a few KiB); everything past this
+/// cap is reframing work nobody asked for, so the padding is bounded rather
+/// than merely "zero".
+pub const MAX_FRAMING_PADDING: u64 = 64 * 1024;
 
 /// Exactly the members `deploy/bootstrap/ebbtop-install.sh` and
 /// `deploy/install-agent.sh` accept for the Linux package.
@@ -530,9 +539,10 @@ async fn run_inner(
         .ok_or(Refusal::BadHeader)?;
 
     // 5. Admission is a refusal, never a queue: a second request while the
-    //    first holds the lock is 409 immediately, and the lock is carried to
-    //    the deferred start so it is released exactly when the transaction
-    //    ends (or when a dropped request drops it).
+    //    first holds the lock is 409 immediately. The guard is not tied to
+    //    this future alone: it travels into every blocking step below and
+    //    into the deferred start, so cancelling the request cannot release
+    //    admission while filesystem work or cleanup is still in flight.
     let lock = state
         .upgrade_lock
         .clone()
@@ -576,7 +586,9 @@ async fn run_inner(
         Err(r) => return Err(r),
     }
 
-    // 9. One owned buffer: the body, and nothing else, is the archive.
+    // 9. One owned buffer: the body, and nothing else, is the archive. The
+    //    guard is still held here. Cancelling during the read drops it with
+    //    nothing created, so a later request is admitted.
     let archive = read_body(body).await?;
     if sha256_hex(&archive) != sha256 {
         return Err(Refusal::Archive("sha256 mismatch"));
@@ -584,28 +596,52 @@ async fn run_inner(
 
     // 10. Verify that buffer and stage the six members from it. Blocking work:
     //     gzip, tar, sha256 and writes must not stall the metrics runtime. The
-    //     staged tree is guarded, so a dropped request leaves nothing behind.
-    let updates = cfg.updates_dir();
-    let staging = updates.join(format!("staging-{to_version}-{sha256}"));
-    let tree = {
-        let (staging, version) = (staging.clone(), to_version.clone());
-        let (updates, archive) = (updates.clone(), archive);
-        match tokio::task::spawn_blocking(move || stage(&archive, &updates, &staging, &version))
-            .await
+    //     admission guard travels *into* the blocking task with the bytes, so
+    //     cancelling this future cannot release admission while the staging
+    //     tree is being created: the task finishes, the armed tree is dropped
+    //     (which removes it), and only then is the lock released.
+    let state_dir = cfg.state_dir.clone();
+    let staging = state_dir
+        .join(UPDATES_DIR)
+        .join(format!("staging-{to_version}-{sha256}"));
+    let mut admitted: Admitted = {
+        let (state_dir, staging, version) =
+            (state_dir.clone(), staging.clone(), to_version.clone());
+        match tokio::task::spawn_blocking(move || {
+            match stage(&archive, &state_dir, &staging, &version) {
+                Ok(tree) => Ok(Admitted::new(tree, lock)),
+                Err(r) => Err(r),
+            }
+        })
+        .await
         {
-            Ok(Ok(tree)) => tree,
+            Ok(Ok(admitted)) => admitted,
             Ok(Err(r)) => return Err(r),
+            // The blocking task did not return: it dropped the tree and the
+            // guard on its way out, so nothing is left to hand over.
             Err(_) => return Err(Refusal::Staging),
         }
     };
 
-    // 11. Prune older staged packages, never the tree the unit will run.
+    // 11. Prune older staged packages, never the tree the unit will run. Same
+    //     admission rule: the guard goes into the blocking task and comes back
+    //     with the tree it protects.
     {
-        let (updates, protect) = (updates.clone(), staging.clone());
-        let _ = tokio::task::spawn_blocking(move || prune(&updates, &protect, MAX_UPDATE_ENTRIES))
-            .await;
+        let (updates, protect) = (state_dir.join(UPDATES_DIR), staging.clone());
+        admitted = match tokio::task::spawn_blocking(move || {
+            let _ = prune(&updates, &protect, MAX_UPDATE_ENTRIES);
+            admitted
+        })
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(_) => return Err(Refusal::Staging),
+        };
     }
 
+    // 12. The tree and its admission guard travel into the deferred start, so
+    //     the lock is released only once the unit owns that tree or the tree
+    //     has been removed.
     Ok(AcceptedReply {
         accepted: Accepted {
             from_version: state.agent_version.clone(),
@@ -615,9 +651,7 @@ async fn run_inner(
         },
         start: Some(StartPlan {
             cfg: cfg.clone(),
-            installer: staging.join("install-agent.sh"),
-            tree,
-            _lock: lock,
+            admitted,
         }),
     })
 }
@@ -644,9 +678,30 @@ pub async fn read_body(body: Body) -> Result<Vec<u8>, Refusal> {
 /// dropped response cleans up exactly like a dropped request.
 struct StartPlan {
     cfg: UpgradeConfig,
-    installer: PathBuf,
+    /// The staged tree and the admission lock, as one value: the tree is
+    /// removed before the lock is released, on every path.
+    admitted: Admitted,
+}
+
+/// The staged tree together with the admission lock that protects it.
+///
+/// The field order is the guarantee, so do not reorder it: dropping this value
+/// removes the staged tree first and releases admission second. The lock is
+/// therefore never free while the tree exists outside a started unit.
+struct Admitted {
     tree: StagedTree,
     _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Admitted {
+    fn new(tree: StagedTree, lock: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self { tree, _lock: lock }
+    }
+
+    /// The staged `install-agent.sh` the transient unit execs.
+    fn installer(&self) -> PathBuf {
+        self.tree.dir.join("install-agent.sh")
+    }
 }
 
 /// The response body: the JSON chunk, then the unit start, then the end.
@@ -668,18 +723,18 @@ impl Stream for HandoffStream {
         }
 
         // Second poll: the transport has taken the JSON chunk, so the unit may
-        // now start. The blocking child process runs off the async runtime.
+        // now start. The blocking child process runs off the async runtime,
+        // and it owns the staged tree and the admission lock while it runs:
+        // a dropped body cannot release admission before the start resolves.
         if let Some(plan) = this.start.take() {
             this.pending = Some(tokio::task::spawn_blocking(move || {
-                let StartPlan {
-                    cfg,
-                    installer,
-                    mut tree,
-                    _lock,
-                } = plan;
+                let StartPlan { cfg, mut admitted } = plan;
+                let installer = admitted.installer();
                 match start_unit(&cfg, &installer) {
                     Ok(()) => {
-                        tree.disarm();
+                        // The unit owns the tree now; the lock drops after
+                        // this, which is the boundary the contract names.
+                        admitted.tree.disarm();
                         Ok(())
                     }
                     Err(r) => {
@@ -689,6 +744,7 @@ impl Stream for HandoffStream {
                             r.reason(),
                             r.code()
                         ));
+                        // The tree is removed, then the lock released.
                         Err(r)
                     }
                 }
@@ -752,31 +808,110 @@ impl Drop for StagedTree {
     }
 }
 
+/// Test-only pause inside [`stage`], so a request can be cancelled while the
+/// blocking stage is genuinely in progress (the staging directory exists, the
+/// members are not written yet). It is armed for one staging path and consumed
+/// by the first `stage` that matches it, so unrelated tests never block.
+#[cfg(test)]
+mod stage_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    pub struct StageGate {
+        entered: Mutex<bool>,
+        release: Mutex<bool>,
+        released: Condvar,
+        notify: Notify,
+    }
+
+    impl StageGate {
+        /// Blocking side: report that the stage is in flight and wait.
+        fn pause(&self) {
+            *self.entered.lock().unwrap() = true;
+            self.notify.notify_waiters();
+            let mut released = self.release.lock().unwrap();
+            while !*released {
+                released = self.released.wait(released).unwrap();
+            }
+        }
+
+        /// Async side: resolve once the blocking stage has reached the gate.
+        pub async fn entered(&self) {
+            loop {
+                if *self.entered.lock().unwrap() {
+                    return;
+                }
+                self.notify.notified().await;
+            }
+        }
+
+        /// Let the paused stage continue.
+        pub fn release(&self) {
+            *self.release.lock().unwrap() = true;
+            self.released.notify_all();
+        }
+    }
+
+    static GATE: Mutex<Option<(PathBuf, Arc<StageGate>)>> = Mutex::new(None);
+
+    /// Arm the gate for `staging`; the next `stage` into that path pauses.
+    pub fn arm(staging: &Path) -> Arc<StageGate> {
+        let gate = Arc::new(StageGate::default());
+        *GATE.lock().unwrap() = Some((staging.to_path_buf(), gate.clone()));
+        gate
+    }
+
+    pub(super) fn pause(staging: &Path) {
+        let gate = {
+            let mut armed = GATE.lock().unwrap();
+            match armed.as_ref() {
+                Some((path, _)) if path == staging => armed.take().map(|(_, gate)| gate),
+                _ => None,
+            }
+        };
+        if let Some(gate) = gate {
+            gate.pause();
+        }
+    }
+}
+
 /// Verify the pushed bytes and write the six members into `staging`.
 ///
 /// Order matters: a path member is reported as such, then the framing, then
 /// the member set, then the archive's own `SHA256SUMS`, then `BUILD`. Nothing
-/// is written until every check passes.
+/// is written until every check passes, and the tree is armed as soon as it
+/// exists so a later refusal (custody included) leaves nothing behind.
 pub fn stage(
     archive: &[u8],
-    updates: &Path,
+    state_dir: &Path,
     staging: &Path,
     version: &str,
 ) -> Result<StagedTree, Refusal> {
     let members = parse_members(archive)?;
     verify_members(&members, version)?;
 
-    ensure_private_dir(updates)?;
+    let updates = state_dir.join(UPDATES_DIR);
+    ensure_private_dir(&updates)?;
+    // Check the chain above the staging directory before this request touches
+    // anything inside it. `check_private_dir` just made `updates/` 0700, so it
+    // carries the agent's uid and can serve as the reference.
+    check_custody(&updates, state_dir)?;
     if staging.exists() {
         std::fs::remove_dir_all(staging).map_err(|_| Refusal::Staging)?;
     }
     create_private_dir(staging)?;
-    // `staging` was created by this process, so its owner is the agent's uid.
-    // If `updates/` has a different owner it is not ours, and the tree is
-    // refused rather than written into a directory somebody else controls.
-    same_owner(updates, staging)?;
-
     let tree = StagedTree::armed(staging.to_path_buf());
+    // And check the tree itself: `staging`, `updates/` and every directory up
+    // to and including the state directory must be owned by this process and
+    // must not be group- or other-writable. The tree is armed above, so a
+    // refusal here removes it again.
+    check_custody(staging, state_dir)?;
+    #[cfg(test)]
+    stage_gate::pause(staging);
+
     for m in &members {
         write_member(staging, m)?;
     }
@@ -848,7 +983,8 @@ fn parse_members(archive: &[u8]) -> Result<Vec<Member>, Refusal> {
 
 /// The end-of-archive record is two zero records; a real release pads the
 /// archive with further zeros to a 10240-byte record. Anything else after the
-/// record, and a gzip stream that does not end cleanly, is a refusal.
+/// record, more zero padding than [`MAX_FRAMING_PADDING`], and a gzip stream
+/// that does not end cleanly, is a refusal.
 fn finish_framing(r: &mut impl Read, members: Vec<Member>) -> Result<Vec<Member>, Refusal> {
     let mut second = [0u8; 512];
     r.read_exact(&mut second)
@@ -856,11 +992,20 @@ fn finish_framing(r: &mut impl Read, members: Vec<Member>) -> Result<Vec<Member>
     if second.iter().any(|b| *b != 0) {
         return Err(Refusal::Archive("framing"));
     }
+    // The two records above are the record; what follows is padding, and it is
+    // capped. Without the cap a body could spend the whole 16 MiB budget on a
+    // zero tail that no release ever writes.
+    let mut padding: u64 = 0;
     let mut rest = [0u8; 512];
     loop {
         match r.read(&mut rest) {
             Ok(0) => break,
-            Ok(n) if rest[..n].iter().all(|b| *b == 0) => {}
+            Ok(n) if rest[..n].iter().all(|b| *b == 0) => {
+                padding = padding.saturating_add(n as u64);
+                if padding > MAX_FRAMING_PADDING {
+                    return Err(Refusal::Archive("framing"));
+                }
+            }
             // Trailing bytes after the end-of-archive record, or a gzip
             // trailer/deflate stream that did not finish: both are refusals.
             _ => return Err(Refusal::Archive("framing")),
@@ -1059,22 +1204,44 @@ fn check_private_dir(dir: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Both directories must belong to the same uid. `child` was just created by
-/// this process, so it carries the agent's uid; a `parent` with another owner
-/// is not ours to stage into.
+/// Fail-closed custody for the whole staging chain: every directory from
+/// `staging` up to and including `state_dir` must be a directory owned by the
+/// agent's uid and must not be group- or other-writable. `staging` was just
+/// created by this process, so its uid is the agent's uid.
+///
+/// The state directory is the top of the chain: it roots `updates/`, so an
+/// ancestor above it is not something this endpoint may stage through, while
+/// an unsafe `state_dir` (an overridden state root, a world-writable
+/// intermediate) is exactly the case the manager would resolve by pathname
+/// after this request.
 #[cfg(unix)]
-fn same_owner(parent: &Path, child: &Path) -> Result<(), Refusal> {
+fn check_custody(staging: &Path, state_dir: &Path) -> Result<(), Refusal> {
     use std::os::unix::fs::MetadataExt;
-    let a = std::fs::metadata(parent).map_err(|_| Refusal::Staging)?;
-    let b = std::fs::metadata(child).map_err(|_| Refusal::Staging)?;
-    if a.uid() != b.uid() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !staging.starts_with(state_dir) {
         return Err(Refusal::Staging);
     }
-    Ok(())
+    let owner = std::fs::metadata(staging)
+        .map_err(|_| Refusal::Staging)?
+        .uid();
+    let mut current = Some(staging);
+    while let Some(dir) = current {
+        let md = std::fs::metadata(dir).map_err(|_| Refusal::Staging)?;
+        if !md.is_dir() || md.uid() != owner || md.permissions().mode() & 0o022 != 0 {
+            return Err(Refusal::Staging);
+        }
+        if dir == state_dir {
+            return Ok(());
+        }
+        current = dir.parent();
+    }
+    // The state directory was never reached: this is not the agent's tree.
+    Err(Refusal::Staging)
 }
 
 #[cfg(not(unix))]
-fn same_owner(_parent: &Path, _child: &Path) -> Result<(), Refusal> {
+fn check_custody(_staging: &Path, _state_dir: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
@@ -1318,6 +1485,7 @@ pub fn prune(dir: &Path, protect: &Path, keep: usize) -> std::io::Result<Vec<Str
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::time::Duration;
 
     // ------------------------------------------------------------ tar and gzip
 
@@ -1435,14 +1603,23 @@ mod tests {
     }
 
     fn tmp() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
+        let dir = tempfile::tempdir().unwrap();
+        // The agent's state directory is private to its user. A temp dir under
+        // a group-writable parent can inherit a group ACL here, so pin 0700:
+        // this is the chain custody is checked against.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
     }
 
     /// Stage `bytes` into a fresh `updates/` under `dir`, as production does.
     fn stage_into(dir: &Path, bytes: &[u8], version: &str) -> Result<StagedTree, Refusal> {
         let updates = dir.join(UPDATES_DIR);
         let staging = updates.join(format!("staging-{version}"));
-        stage(bytes, &updates, &staging, version)
+        stage(bytes, dir, &staging, version)
     }
 
     /// A directory of fake tools; every invocation appends one line per argv
@@ -1869,7 +2046,7 @@ mod tests {
         pkg.members.retain(|(n, _)| n != "THIRD-PARTY-NOTICES");
         let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            stage(&pkg.bytes(), &updates, &updates.join("s2"), "0.5.9").err(),
+            stage(&pkg.bytes(), dir.path(), &updates.join("s2"), "0.5.9").err(),
             Some(Refusal::Archive("member set"))
         );
     }
@@ -1916,7 +2093,7 @@ mod tests {
         );
         let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            stage(&pkg.bytes(), &updates, &updates.join("s2"), "0.5.9").err(),
+            stage(&pkg.bytes(), dir.path(), &updates.join("s2"), "0.5.9").err(),
             Some(Refusal::Archive("inner sums"))
         );
     }
@@ -1937,7 +2114,7 @@ mod tests {
             .rebuild_sums();
         let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            stage(&pkg.bytes(), &updates, &updates.join("s2"), "0.5.9").err(),
+            stage(&pkg.bytes(), dir.path(), &updates.join("s2"), "0.5.9").err(),
             Some(Refusal::Archive("BUILD version"))
         );
     }
@@ -1965,7 +2142,7 @@ mod tests {
         tar[0] ^= 0xff; // break the first header's checksum
         let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            stage(&gzip(&tar), dir.path(), &updates.join("s"), "0.5.9").err(),
             Some(Refusal::Archive("unreadable archive"))
         );
     }
@@ -1981,7 +2158,7 @@ mod tests {
         tar.truncate(tar.len() - 1024);
         let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            stage(&gzip(&tar), dir.path(), &updates.join("s"), "0.5.9").err(),
             Some(Refusal::Archive("framing"))
         );
 
@@ -1989,7 +2166,7 @@ mod tests {
         let mut tar = Pkg::new("0.5.9").tar();
         tar.truncate(tar.len() - 512);
         assert_eq!(
-            stage(&gzip(&tar), &updates, &updates.join("s2"), "0.5.9").err(),
+            stage(&gzip(&tar), dir.path(), &updates.join("s2"), "0.5.9").err(),
             Some(Refusal::Archive("framing"))
         );
     }
@@ -2005,14 +2182,57 @@ mod tests {
         let padded = tar.len().div_ceil(10240) * 10240;
         tar.extend(std::iter::repeat_n(0u8, padded - tar.len()));
         assert!(tar.len() > 1024);
-        stage(&gzip(&tar), &updates, &updates.join("padded"), "0.5.9").unwrap();
+        stage(&gzip(&tar), dir.path(), &updates.join("padded"), "0.5.9").unwrap();
 
         // Anything non-zero after the record is trailing garbage.
         let mut tar = Pkg::new("0.5.9").tar();
         tar.extend_from_slice(&header("smuggled", 6, 0o644, b'0'));
         tar.extend_from_slice(b"secret");
         assert_eq!(
-            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            stage(&gzip(&tar), dir.path(), &updates.join("s"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
+        );
+    }
+
+    /// A2: the zero padding after the end-of-archive record is capped, not
+    /// merely zero. 64 KiB is framing; one byte more is a refusal. The real
+    /// release's 10240-byte-record padding stays accepted.
+    #[test]
+    fn the_framing_padding_after_the_record_is_capped() {
+        let dir = tmp();
+        let updates = dir.path().join(UPDATES_DIR);
+
+        // The published shape first: a few KiB of padding to a 10240 record.
+        let mut tar = Pkg::new("0.5.9").tar();
+        let padded = tar.len().div_ceil(10240) * 10240;
+        let published_padding = padded - tar.len();
+        tar.extend(std::iter::repeat_n(0u8, published_padding));
+        assert!(published_padding <= MAX_FRAMING_PADDING as usize);
+        stage(&gzip(&tar), dir.path(), &updates.join("pub"), "0.5.9").unwrap();
+
+        // Exactly the cap is still framing.
+        let mut tar = Pkg::new("0.5.9").tar();
+        tar.extend(std::iter::repeat_n(0u8, MAX_FRAMING_PADDING as usize));
+        stage(&gzip(&tar), dir.path(), &updates.join("cap"), "0.5.9").unwrap();
+
+        // One zero byte past the cap is not.
+        let mut tar = Pkg::new("0.5.9").tar();
+        tar.extend(std::iter::repeat_n(0u8, MAX_FRAMING_PADDING as usize + 1));
+        assert_eq!(
+            stage(&gzip(&tar), dir.path(), &updates.join("over"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
+        );
+        assert!(
+            !updates.join("over").exists(),
+            "a refused archive leaves no staging tree"
+        );
+
+        // And a body-sized zero tail (the shape the cap exists for) is refused
+        // by the cap, not by the 16 MiB body limit.
+        let mut tar = Pkg::new("0.5.9").tar();
+        tar.extend(std::iter::repeat_n(0u8, 4 * 1024 * 1024));
+        assert_eq!(
+            stage(&gzip(&tar), dir.path(), &updates.join("tail"), "0.5.9").err(),
             Some(Refusal::Archive("framing"))
         );
     }
@@ -2034,7 +2254,7 @@ mod tests {
         let sum: u64 = block.iter().map(|x| *x as u64).sum();
         tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
         assert_eq!(
-            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            stage(&gzip(&tar), dir.path(), &updates.join("s"), "0.5.9").err(),
             Some(Refusal::Archive("framing"))
         );
     }
@@ -2048,7 +2268,7 @@ mod tests {
         let full = Pkg::new("0.5.9").bytes();
         let truncated = &full[..full.len() - 6];
         assert_eq!(
-            stage(truncated, &updates, &updates.join("s"), "0.5.9").err(),
+            stage(truncated, dir.path(), &updates.join("s"), "0.5.9").err(),
             Some(Refusal::Archive("framing"))
         );
 
@@ -2056,7 +2276,7 @@ mod tests {
         let mut with_tail = full.clone();
         with_tail.extend_from_slice(b"garbage after the member");
         assert_eq!(
-            stage(&with_tail, &updates, &updates.join("s2"), "0.5.9").err(),
+            stage(&with_tail, dir.path(), &updates.join("s2"), "0.5.9").err(),
             Some(Refusal::Archive("framing"))
         );
     }
@@ -2092,7 +2312,7 @@ mod tests {
             // somebody else's directory into shape.
             std::fs::set_permissions(&updates, std::fs::Permissions::from_mode(0o777)).unwrap();
             assert_eq!(
-                stage(&pkg, &updates, &updates.join("s"), "0.5.9").err(),
+                stage(&pkg, dir.path(), &updates.join("s"), "0.5.9").err(),
                 Some(Refusal::Staging)
             );
             std::fs::set_permissions(&updates, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2102,18 +2322,24 @@ mod tests {
         // the admission lock means no live unit can be using it.
         std::fs::create_dir_all(updates.join("s")).unwrap();
         std::fs::write(updates.join("s").join("stale"), b"x").unwrap();
-        let tree = stage(&pkg, &updates, &updates.join("s"), "0.5.9").unwrap();
+        let tree = stage(&pkg, dir.path(), &updates.join("s"), "0.5.9").unwrap();
         assert!(
             !updates.join("s").join("stale").exists(),
             "stale tree replaced"
         );
         assert!(updates.join("s").join("install-agent.sh").exists());
         drop(tree);
-        // And a updates/ path that is a file cannot be staged into.
-        let file_updates = dir.path().join("not-a-dir");
-        std::fs::write(&file_updates, b"x").unwrap();
+        // And an `updates/` path that is a file cannot be staged into.
+        let blocked = tmp();
+        std::fs::write(blocked.path().join(UPDATES_DIR), b"x").unwrap();
         assert_eq!(
-            stage(&pkg, &file_updates, &file_updates.join("s"), "0.5.9").err(),
+            stage(
+                &pkg,
+                blocked.path(),
+                &blocked.path().join(UPDATES_DIR).join("s"),
+                "0.5.9"
+            )
+            .err(),
             Some(Refusal::Staging)
         );
     }
@@ -2125,14 +2351,263 @@ mod tests {
         let updates = dir.path().join(UPDATES_DIR);
         let staging = updates.join("staging-0.5.9");
 
-        let tree = stage(&pkg.bytes(), &updates, &staging, "0.5.9").unwrap();
+        let tree = stage(&pkg.bytes(), dir.path(), &staging, "0.5.9").unwrap();
         drop(tree);
         assert!(!staging.exists(), "a dropped request leaves no staged tree");
 
-        let mut tree = stage(&pkg.bytes(), &updates, &staging, "0.5.9").unwrap();
+        let mut tree = stage(&pkg.bytes(), dir.path(), &staging, "0.5.9").unwrap();
         tree.disarm();
         drop(tree);
         assert!(staging.exists(), "the unit owns the tree after a start");
+    }
+
+    /// A2: custody runs over the whole chain, not the last two components. A
+    /// world-writable ancestor refuses and leaves nothing behind; a clean
+    /// chain (state directory, `updates/`, staging) accepts.
+    #[test]
+    fn custody_covers_every_ancestor_up_to_the_state_directory() {
+        let root = tmp();
+        let state = root.path().join("state");
+        let staging = state.join(UPDATES_DIR).join("staging-0.5.9");
+        let bytes = Pkg::new("0.5.9").bytes();
+        std::fs::create_dir_all(&state).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let chmod = |p: &Path, mode: u32| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+
+            // The state directory is the top of the chain and is in it.
+            chmod(&state, 0o777);
+            assert_eq!(
+                stage(&bytes, &state, &staging, "0.5.9").err(),
+                Some(Refusal::Staging),
+                "a world-writable state directory is not ours to stage through"
+            );
+            assert!(
+                !staging.exists(),
+                "the chain is refused before the staging path is touched"
+            );
+
+            // Group-writable is the same refusal.
+            chmod(&state, 0o770);
+            assert_eq!(
+                stage(&bytes, &state, &staging, "0.5.9").err(),
+                Some(Refusal::Staging)
+            );
+
+            // A clean chain accepts.
+            chmod(&state, 0o700);
+        }
+
+        let tree = stage(&bytes, &state, &staging, "0.5.9").unwrap();
+        assert!(staging.join("install-agent.sh").exists());
+        drop(tree);
+        assert!(!staging.exists());
+
+        // A staging path outside the state directory is not this tree at all.
+        let outside = root.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(
+            stage(&bytes, &state, &outside.join("staging"), "0.5.9").err(),
+            Some(Refusal::Staging)
+        );
+    }
+
+    // ------------------------------------------------------------- admission
+
+    const TEST_TOKEN: &str = "operator-token-for-admission-tests";
+
+    /// `systemctl` and `systemd-run` fakes: a reachable, new-enough manager, an
+    /// idle upgrade unit, and a `systemd-run` that accepts the job.
+    fn admission_tools(dir: &Path) -> PathBuf {
+        fake_tool(
+            dir,
+            "systemctl",
+            "#!/bin/sh\ncase \"$*\" in\n  *--property=Version*) printf '259.9\\n'; exit 0 ;;\nesac\nprintf 'LoadState=not-found\\nActiveState=inactive\\n'\nexit 0\n",
+        );
+        fake_tool(dir, "systemd-run", "#!/bin/sh\nexit 0\n")
+    }
+
+    fn admission_state(dir: &Path, tools: PathBuf) -> crate::state::AppState {
+        let mut state = crate::state::AppState::with_pairing_dir(dir);
+        state.auth_token = Some(TEST_TOKEN.to_string());
+        state.upgrade = cfg_for(dir, Some(tools));
+        state
+    }
+
+    fn request_headers(sha: &str, version: &str) -> HeaderMap {
+        use axum::http::HeaderName;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {TEST_TOKEN}").parse().unwrap(),
+        );
+        for (name, value) in [(HEADER_VERSION, version), (HEADER_SHA256, sha)] {
+            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
+            headers.insert(name, value.parse().unwrap());
+        }
+        headers
+    }
+
+    fn staged_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir.join(UPDATES_DIR))
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A3: cancelling while the body is still being read. Nothing has been
+    /// created yet, so admission must simply be free again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_cancelled_while_reading_the_body_leaves_no_tree_and_no_lock() {
+        let dir = tmp();
+        let state = admission_state(dir.path(), admission_tools(dir.path()));
+        let bytes = Pkg::new("0.5.9").bytes();
+        let sha = sha256_hex(&bytes);
+        let headers = request_headers(&sha, "0.5.9");
+
+        // A body that has started and never finishes: the request parks inside
+        // `read_body`.
+        let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::io::Error>(
+            Bytes::from_static(b"partial body"),
+        )])
+        .chain(futures_util::stream::pending());
+        let mut request = Box::pin(run(&state, &headers, Body::from_stream(stream)));
+
+        // Drive it until it holds admission and is waiting on the body.
+        let mut waited = Duration::ZERO;
+        loop {
+            tokio::select! {
+                _ = &mut request => panic!("the request finished instead of waiting for its body"),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            if state.upgrade_lock.clone().try_lock_owned().is_err() {
+                break;
+            }
+            assert!(
+                waited < Duration::from_secs(10),
+                "the request never took admission"
+            );
+            waited += Duration::from_millis(5);
+        }
+
+        // Cancel it mid-read.
+        drop(request);
+        assert!(
+            state.upgrade_lock.clone().try_lock_owned().is_ok(),
+            "a cancelled body read must not keep admission"
+        );
+        assert!(staged_entries(dir.path()).is_empty(), "nothing was staged");
+
+        // The next independent request is admitted and stages normally.
+        let reply = run(&state, &headers, Body::from(bytes)).await.unwrap();
+        assert_eq!(staged_entries(dir.path()).len(), 1);
+        drop(reply);
+        assert!(staged_entries(dir.path()).is_empty());
+    }
+
+    /// A3: cancelling while the blocking stage is in flight. The guard travels
+    /// with the blocking task, so admission stays held until the tree the task
+    /// created has been removed; then a later request is admitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_cancelled_during_the_stage_holds_admission_until_the_tree_is_gone() {
+        let dir = tmp();
+        let state = admission_state(dir.path(), admission_tools(dir.path()));
+        let bytes = Pkg::new("0.5.9").bytes();
+        let sha = sha256_hex(&bytes);
+        let headers = request_headers(&sha, "0.5.9");
+        let staging = dir
+            .path()
+            .join(UPDATES_DIR)
+            .join(format!("staging-0.5.9-{sha}"));
+        let gate = stage_gate::arm(&staging);
+
+        let mut request = Box::pin(run(&state, &headers, Body::from(bytes.clone())));
+        tokio::select! {
+            _ = &mut request => panic!("the request finished instead of staging"),
+            _ = gate.entered() => {}
+        }
+        // The stage is genuinely in progress: the tree exists on disk.
+        assert!(staging.exists(), "the stage really is in flight");
+        drop(request);
+
+        // The cancelled request still owns admission: the blocking stage holds
+        // the lock, so a second request is refused, never queued.
+        let second = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(&state, &headers, Body::from(bytes.clone())),
+        )
+        .await
+        .expect("a second request is answered, never queued");
+        // Release the paused stage before asserting, so a failing assertion can
+        // never leave the blocking pool parked.
+        gate.release();
+        assert_eq!(
+            second.err(),
+            Some(Refusal::Busy),
+            "a cancelled stage must not release admission"
+        );
+        // Wait for the blocking stage to end. The tree is removed before the
+        // lock is released, so a free lock means the tree is already gone.
+        let mut waited = Duration::ZERO;
+        while state.upgrade_lock.clone().try_lock_owned().is_err() {
+            assert!(
+                waited < Duration::from_secs(10),
+                "admission was never released after the cancelled stage"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waited += Duration::from_millis(5);
+        }
+        assert!(
+            !staging.exists(),
+            "a cancelled stage leaves no staging tree"
+        );
+
+        // A later independent request is admitted, stages, and hands up.
+        let reply = run(&state, &headers, Body::from(bytes)).await.unwrap();
+        assert!(staging.exists(), "the later request is admitted");
+        drop(reply);
+        assert!(!staging.exists());
+    }
+
+    /// A3: cancelling between the stage and the start, i.e. dropping the
+    /// accepted reply before its body is polled. The staged tree is removed
+    /// and admission released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_response_cancelled_between_the_stage_and_the_start_leaves_no_tree_and_no_lock() {
+        let dir = tmp();
+        let state = admission_state(dir.path(), admission_tools(dir.path()));
+        let bytes = Pkg::new("0.5.9").bytes();
+        let sha = sha256_hex(&bytes);
+        let headers = request_headers(&sha, "0.5.9");
+        let staging = dir
+            .path()
+            .join(UPDATES_DIR)
+            .join(format!("staging-0.5.9-{sha}"));
+
+        let reply = run(&state, &headers, Body::from(bytes)).await.unwrap();
+        assert!(staging.exists(), "the accepted request staged its tree");
+        assert!(
+            state.upgrade_lock.clone().try_lock_owned().is_err(),
+            "admission is carried by the reply until the unit owns the tree"
+        );
+
+        // Cancel between stage and start: the reply is dropped unpolled.
+        drop(reply);
+        assert!(
+            !staging.exists(),
+            "a cancelled response removes the staged tree"
+        );
+        assert!(
+            state.upgrade_lock.clone().try_lock_owned().is_ok(),
+            "and releases admission"
+        );
     }
 
     // ------------------------------------------------------------------ body
@@ -2209,16 +2684,14 @@ mod tests {
         let pkg = Pkg::new("0.5.9");
         let updates = dir.path().join(UPDATES_DIR);
         let staging = updates.join("staging-0.5.9");
-        let tree = stage(&pkg.bytes(), &updates, &staging, "0.5.9").unwrap();
+        let tree = stage(&pkg.bytes(), dir.path(), &staging, "0.5.9").unwrap();
         let lock = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
 
         let mut stream = HandoffStream {
             chunk: Some(Bytes::from_static(b"{\"to_version\":\"0.5.9\"}")),
             start: Some(StartPlan {
                 cfg,
-                installer: staging.join("install-agent.sh"),
-                tree,
-                _lock: lock,
+                admitted: Admitted::new(tree, lock),
             }),
             pending: None,
         };
@@ -2241,15 +2714,13 @@ mod tests {
         // Dropping the response before the handoff leaves nothing behind.
         let pkg = Pkg::new("0.5.8");
         let staging2 = updates.join("staging-0.5.8");
-        let tree = stage(&pkg.bytes(), &updates, &staging2, "0.5.8").unwrap();
+        let tree = stage(&pkg.bytes(), dir.path(), &staging2, "0.5.8").unwrap();
         let lock = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
         let stream = HandoffStream {
             chunk: Some(Bytes::from_static(b"{}")),
             start: Some(StartPlan {
                 cfg: cfg_for(dir.path(), None),
-                installer: staging2.join("install-agent.sh"),
-                tree,
-                _lock: lock,
+                admitted: Admitted::new(tree, lock),
             }),
             pending: None,
         };

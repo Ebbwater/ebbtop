@@ -251,6 +251,14 @@ fn write_exec(path: &Path, body: &str) {
 
 async fn start_with(opts: Opts) -> Harness {
     let dir = tempfile::tempdir().unwrap();
+    // The agent's state directory is private to its user; a temp dir under a
+    // group-writable parent can inherit a group ACL, so pin 0700. Custody runs
+    // over this directory, and a group-writable one is refused on purpose.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let tools = dir.path().join("bin");
     std::fs::create_dir_all(&tools).unwrap();
     let run_log = dir.path().join("systemd-run.argv");
@@ -1299,6 +1307,55 @@ async fn an_archive_without_the_end_of_archive_record_is_422_framing() {
     assert!(updates_entries(&h).is_empty());
 }
 
+/// A2: the zero padding after the end-of-archive record is bounded. The
+/// published shape still passes over the real route; one byte past the cap is
+/// `422 framing` and stages nothing.
+#[tokio::test]
+async fn padding_beyond_the_framing_cap_is_422_and_published_padding_is_accepted() {
+    let h = start().await;
+
+    // The published shape: GNU tar pads to a 10240-byte record.
+    let mut tar = Pkg::new(TARGET, 0).tar();
+    let padded = tar.len().div_ceil(10240) * 10240;
+    tar.extend(std::iter::repeat_n(0u8, padded - tar.len()));
+    let pkg = gzip(&tar);
+    let (status, body) = post(
+        &h,
+        Some(&bearer()),
+        Some(TARGET),
+        Some(&sha256_hex(&pkg)),
+        &pkg,
+    )
+    .await;
+    assert_eq!(status, 202, "body: {body}");
+    assert_eq!(blocks(&h.run_log).len(), 1, "exactly one unit");
+
+    // One zero byte past the cap is not framing.
+    let mut tar = Pkg::new(TARGET, 0).tar();
+    tar.extend(std::iter::repeat_n(
+        0u8,
+        upgrade::MAX_FRAMING_PADDING as usize + 1,
+    ));
+    let pkg = gzip(&tar);
+    let staged_before = updates_entries(&h);
+    let (status, body) = post(
+        &h,
+        Some(&bearer()),
+        Some(TARGET),
+        Some(&sha256_hex(&pkg)),
+        &pkg,
+    )
+    .await;
+    assert_eq!(status, 422, "body: {body}");
+    assert!(body.contains("archive refused: framing"), "{body}");
+    assert_eq!(blocks(&h.run_log).len(), 1, "no second unit");
+    assert_eq!(
+        updates_entries(&h),
+        staged_before,
+        "a refused archive stages nothing"
+    );
+}
+
 // ----------------------------------------------------------- body handling
 
 #[tokio::test]
@@ -1399,9 +1456,14 @@ fn a_real_release_tarball_verifies_and_stages() {
         .expect("set EBBTOP_REAL_PKG_VERSION to the version inside that archive");
     let bytes = std::fs::read(&pkg).unwrap_or_else(|e| panic!("{pkg} unreadable: {e}"));
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let updates = dir.path().join("updates");
     let staging = updates.join("staging");
-    let mut tree = upgrade::stage(&bytes, &updates, &staging, &version)
+    let mut tree = upgrade::stage(&bytes, dir.path(), &staging, &version)
         .unwrap_or_else(|e| panic!("{pkg} refused: {e:?}"));
     for member in upgrade::PKG_MEMBERS {
         let path = staging.join(member);
