@@ -138,6 +138,12 @@ open the desktop app on Windows or macOS to watch it.
 
 12. **`Process.io_read_bps` / `io_write_bps` (proto fields 9 and 10, optional).** Per-process block-layer read/write bytes per second over the last IO window, served by the Linux agent at a 5s cadence and held between passes. Absent means unavailable (first sample, counter reset, unreadable counter, or an older agent), never zero; the client renders an em dash and sums only reported rows into workload roll-ups. These are block-layer bytes, not device throughput and not syscall bytes (the `io_rate` module doc states the difference).
 
+13. **Metrics `arch` (JSON, optional).** The host architecture the agent was built for (`std::env::consts::ARCH`, e.g. `x86_64`, `aarch64`). An agent older than 0.5.1 sends no field, so a client decodes `None` and does not guess; the pushed upgrade uses it to pick a per-platform agent package, and falls back to the notice without it.
+
+14. **`POST /agent-upgrade` (HTTP, operator token only, opt-in).** The pushed agent upgrade. `EBBTOP_ALLOW_REMOTE_UPGRADE=1` in `agent.env` enables it; unset, empty, `0` and every other value keep it off with `403 remote upgrade disabled`, and fresh installs never write it. `Authorization: Bearer <operator token>` is compared in constant time against the token in `agent.env`/`ebbtop.token`, and the presented value must also be absent from `clients.json`: a credential deliberately configured in both stores is refused with `403 read-only token scope` rather than inheriting operator scope, and a pairing store that exists but cannot be read fails closed the same way. A bearer that matches nothing is `403 operator token required`. Headers `X-Ebbtop-Target-Version` (stable `MAJOR[.MINOR[.PATCH]]`, optional leading `v`) and `X-Ebbtop-Sha256` (64 hex). The body is the release tarball byte for byte, capped at 16 MiB; a body read error below the cap is `400`, more than the cap is `413`. The archive is verified from one owned buffer: member set exactly `BUILD SHA256SUMS ebbtop-agent ebbtop-agent.service install-agent.sh THIRD-PARTY-NOTICES`, names only (no path, link, directory, PAX/GNU extension or base-256 size), the end-of-archive record present with at most 64 KiB of zero padding and no trailing bytes, the archive's own `SHA256SUMS` covering exactly the four payload members, `BUILD` `version=` equal to the header, and the expanded size at most 64 MiB. Anything else is `422 archive refused: <member set | path member | inner sums | BUILD version | expanded size | framing | sha256 mismatch>`. A target that is not newer than the running agent is `409` before the body is written, and a second request is `409` while any upgrade unit is active or the supervisor state cannot be established; requests are refused, never queued. The staged package lives under `$EBBTOP_STATE_DIR/updates/staging-<version>-<sha256>/` (0700, owned by the agent's uid, every ancestor up to the state directory checked the same way) and the unit is started by the response body after the JSON chunk has been handed to the transport:
+   `systemd-run --user --unit=ebbtop-agent-upgrade --collect <staging>/install-agent.sh --update --prebuilt`.
+   The reply is `202 Accepted` with `{from_version,to_version,sha256,unit}`; the clean end of that body means the unit started, and an error end means it did not, which the client reads as the retryable failure disposition. An unsupported platform or a user manager that refuses transient units is `501`, an operational start failure is `500`. Every outcome journals one line built from fixed strings and an allowlisted diagnostic code; child output and the token never reach a line.
+
 P3a consumes **no protobuf tags**: both new channels are JSON control-plane traffic (discovery datagram, `/pair` request/response), which is where this repo puts host-level facts. `Processes` field 4 remains free for the next additive change.
 
 New proto fields are additive. The client decodes a legacy agent too, with empty user/state/cgroup and no process timestamp.
@@ -145,6 +151,7 @@ New proto fields are additive. The client decodes a legacy agent too, with empty
 ### Contract
 
 - Endpoint: `ws://<agent-host>:45976/ws?token=<token>`. Port 45976; check with `ss -tlnp`.
+- Pushed upgrade (0.5.1): `POST http://<agent-host>:45976/agent-upgrade` with `Authorization: Bearer <operator token>`, `X-Ebbtop-Target-Version` and `X-Ebbtop-Sha256`, body = the release tarball. Off unless `EBBTOP_ALLOW_REMOTE_UPGRADE=1` on that host. Precedence: platform `501`, flag `403`, headers `400`, not-newer or busy `409`, archive `422`, operational start `500`, accepted `202` whose body completion carries the start result. Stable `vX.Y.Z` targets only. Full contract and refusal reasons: "Agent extensions" item 14.
 - Token: 32 random bytes hex, in `~/services/ebbtop-agent/agent.env` and `ebbtop.token` (mode 600). Client keeps one token per host in the OS credential store (service `ebbtop`, user = source name). `EBBTOP_TOKEN` env overrides for tests. The compare is constant time; the token never reaches a log line.
 - No token configured: the agent serves read-only only (never `kill:`), and refuses to start on any bind address except loopback — so a bare `cargo run` on `127.0.0.1` still works for a dev session, while a tokenless agent can never answer on a network. Every shipped install path mints a token, so installs are unaffected. (The binary's default port is upstream's 3000 and its in-binary cache TTL defaults differ from the values above; the packaged unit fixes the port and the installer's `agent.env` sets the TTLs the table documents — the contract above is what an installed agent speaks.)
 - Request/response, one in flight: `get_metrics` gives JSON with `sampled_at_ms`; `get_processes` gives protobuf (each row carries `cgroup`, field 8, for client-side workload grouping); `get_disks` gives JSON; `get_container_labels` gives JSON for workloads whose cgroup fallback is a `libpod-<id>` scope (agent extension 11, cached 30 s agent-side and polled every 30 ticks); Phase 2 `kill:<pid>:<start_time_ms>:<TERM|INT>` (on demand, queued between ticks on the same connection) gives a small JSON reply. Frames over 768 bytes are gzipped binary.
@@ -269,13 +276,30 @@ It mirrors the packaged installer's `--uninstall` semantics (stop and disable th
 
 #### Upgrading the agent
 
-The desktop client updates itself; the agent does not. Re-running
-`ebbtop-install.sh` is the upgrade. Use the named `--update` form so the
+The desktop client updates itself. The agent is upgraded either by an operator
+command or, from 0.5.1, by the client when the host opts in. Re-running
+`ebbtop-install.sh` is the operator upgrade. Use the named `--update` form so the
 release is staged and proved before anything is swapped:
 
 ```sh
 curl -fsSL https://github.com/Ebbwater/ebbtop/releases/latest/download/ebbtop-install.sh | bash -s -- --update
 ```
+
+From 0.5.1 the client can push the same upgrade to a Linux host: with
+`EBBTOP_ALLOW_REMOTE_UPGRADE=1` in that host's `agent.env` and the operator
+token stored for it, Settings > Connection offers `Upgrade agent`, and the
+client downloads the release tarball for that host, verifies it against the
+release `SHA256SUMS`, and posts it to `POST /agent-upgrade`. The agent verifies
+the same bytes, stages them, and starts one transient user unit running the
+packaged installer, so staging, probing, the swap and the rollback are the same
+code an operator command runs. The client reports the new version, a restart on
+the previous version, `unsupported` (endpoint missing, flag off, read-only token,
+or a manager that refuses transient units) or a failure, and a `202` whose body
+ends with an error is a failure. Until a host speaks the endpoint, the notice
+and the pinned command below are the way to bring it up; a push is never sent to
+a host that predates it. Only stable `vX.Y.Z` targets are admitted, both ends
+refuse a prerelease, and a macOS host answers `501` and falls back to the
+notice.
 
 A desktop client upgraded from a build that wrote a single `url` into
 `config.json` keeps that host as a source, but its saved token is no longer found, because
@@ -288,14 +312,21 @@ do not pair again, which can add a duplicate source. See
 `--update` is idempotent: when the installed binary is already the verified
 candidate it reports `already at version` and changes nothing. Add
 `--version v0.3.3` to pin the release to upgrade to; `--archive <path>` works
-offline. The upgrade preserves `~/services/ebbtop-agent/agent.env` and the
+offline. Every `--update` run ends with one machine-readable line on stdout:
+`result=rejected-before-swap`, `result=installed version=<v>`,
+`result=restored version=<v>` or `result=failed reason=<r>`; every post-swap
+step restores the previous binary and unit when it fails, and a weekly reminder
+that cannot be installed is reported as a warning rather than claimed. The
+upgrade preserves `~/services/ebbtop-agent/agent.env` and the
 token byte for byte, so the bind address, pairing state and enrolled clients
-survive. Nobody upgrades the agent without an operator running that command:
-the client shows the configured host's agent version in the status bar, on the
-source's row in Settings > Sources, and in Settings > Connection, and raises a
-dismissible notice with the exact command when the agent is older than the
-client. An agent that reports no version (an older build) or a string this
-client cannot read shows as `unknown` and never raises the notice.
+survive. An agent is never upgraded without either an operator running that
+command or the host opting in to the pushed route: the client shows the
+configured host's agent version in the status bar, on the source's row in
+Settings > Sources, and in Settings > Connection, compares it with the newest
+release it has seen, and raises a dismissible notice with the exact pinned
+command when the host is behind. An agent that reports no version (an older
+build) or a string this client cannot read shows as `unknown` and never raises
+the notice.
 
 The staged binary must report the version in the package's `BUILD` and answer
 an authenticated loopback probe before the live binary is replaced. The

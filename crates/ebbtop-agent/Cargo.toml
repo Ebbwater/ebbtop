@@ -1,6 +1,9 @@
 [package]
 name = "ebbtop-agent"
-version = "0.5.0"
+# Inherit the workspace version: a pinned copy here once drifted from the
+# release tag, which would ship a binary whose --version disagrees with BUILD
+# and the installer's own candidate probe refuses it.
+version.workspace = true
 authors = ["Ebbwater"]
 description = "EbbTop agent daemon. Serves host metrics over WebSocket (tailnet-only)."
 edition = "2024"
