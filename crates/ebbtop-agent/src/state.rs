@@ -83,6 +83,12 @@ pub struct AppState {
     /// unauthenticated by design, so a wrong-guess flood must not become a
     /// fsync storm on the state directory.
     pub pair_rate: Arc<std::sync::Mutex<crate::pairing::PairRateLimit>>,
+    /// ebbtop 0.5.1: the pushed-upgrade endpoint's gate, tools, state
+    /// directory and journal. Off unless `EBBTOP_ALLOW_REMOTE_UPGRADE=1`.
+    pub upgrade: crate::upgrade::UpgradeConfig,
+    /// Serialises `/agent-upgrade` requests so two pushes cannot both stage
+    /// and both start a unit.
+    pub upgrade_lock: Arc<tokio::sync::Mutex<()>>,
     // GPU negative cache (probe once). gpu_checked=true after first attempt; gpu_present reflects result.
     pub gpu_checked: Arc<AtomicBool>,
     pub gpu_present: Arc<AtomicBool>,
@@ -208,10 +214,15 @@ impl AppState {
     /// Test/embedding constructor: identical state, explicit pairing
     /// directory instead of the `EBBTOP_STATE_DIR` resolution.
     pub fn with_pairing_dir(dir: impl Into<std::path::PathBuf>) -> Self {
+        let dir = dir.into();
         let sys = System::new();
         let components = Components::new_with_refreshed_list();
         let disks = Disks::new_with_refreshed_list();
         let networks = Networks::new_with_refreshed_list();
+        // Resolved before the struct literal: `dir` moves into the pairing
+        // store, and the pushed-upgrade endpoint roots `updates/` at the same
+        // state directory.
+        let upgrade = crate::upgrade::UpgradeConfig::from_env(dir.clone());
 
         Self {
             sys: Arc::new(Mutex::new(sys)),
@@ -233,6 +244,8 @@ impl AppState {
             pairing: Arc::new(crate::pairing::PairingStore::new(dir)),
             pair_lock: Arc::new(tokio::sync::Mutex::new(())),
             pair_rate: Arc::new(std::sync::Mutex::new(crate::pairing::PairRateLimit::new())),
+            upgrade,
+            upgrade_lock: Arc::new(tokio::sync::Mutex::new(())),
             gpu_checked: Arc::new(AtomicBool::new(false)),
             gpu_present: Arc::new(AtomicBool::new(false)),
             cache_metrics: Arc::new(Mutex::new(CacheEntry::new())),
@@ -279,6 +292,61 @@ impl AppState {
     }
 }
 
+/// The operator-only credential decision for the pushed-upgrade endpoint.
+///
+/// `AppState::authenticate` gives the operator match priority and never
+/// consults the pairing store, which is right for the WebSocket gate but
+/// wrong for a route that can replace the agent binary: a credential that is
+/// deliberately configured in **both** stores would inherit full scope.
+/// This decision refuses that overlap instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorAuth {
+    /// The operator token, and not a credential held in `clients.json`.
+    Operator,
+    /// A `/pair` credential, or an operator token that is also one. Either
+    /// way the endpoint refuses: a paired identity is read-only.
+    ReadOnly,
+    /// Matched neither store (including an agent with no operator token, where
+    /// no operator credential can exist at all).
+    Missing,
+}
+
+impl AppState {
+    /// Decide whether `presented` may use the pushed-upgrade endpoint.
+    ///
+    /// The rule is the operator token **and** absence from `clients.json`:
+    ///
+    /// * operator token, not paired -> [`OperatorAuth::Operator`];
+    /// * present in `clients.json` (paired only, or paired *and* operator)
+    ///   -> [`OperatorAuth::ReadOnly`];
+    /// * anything else -> [`OperatorAuth::Missing`].
+    ///
+    /// The token is compared with the same constant-time helper the rest of
+    /// the agent uses, and is never logged or echoed.
+    pub fn authenticate_operator(&self, presented: Option<&str>) -> OperatorAuth {
+        let Some(t) = presented.filter(|t| !t.is_empty()) else {
+            return OperatorAuth::Missing;
+        };
+        // One read, and a store that cannot be read fails closed: the whole
+        // point of this decision is to prove the token is not paired, which an
+        // unreadable store cannot do. Two reads would leave a window in which
+        // the second one fails and the caller silently falls back to empty.
+        let paired = match self.pairing.authenticate_checked(t) {
+            Ok(scope) => scope.is_some(),
+            Err(crate::pairing::StoreUnreadable) => return OperatorAuth::ReadOnly,
+        };
+        let operator = self
+            .auth_token
+            .as_deref()
+            .is_some_and(|expected| secret::constant_time_eq(t, expected));
+        match (operator, paired) {
+            (true, false) => OperatorAuth::Operator,
+            (_, true) => OperatorAuth::ReadOnly,
+            (false, false) => OperatorAuth::Missing,
+        }
+    }
+}
+
 /// What an authenticated connection may ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthScope {
@@ -309,6 +377,77 @@ impl AuthScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_client_store_fails_closed_for_the_upgrade_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_pairing_dir(dir.path());
+        st.auth_token = Some("operator-token".into());
+        // The store exists but cannot be parsed, so the endpoint cannot prove
+        // the operator token is not also a paired one.
+        std::fs::write(dir.path().join(crate::pairing::CLIENTS_FILE), b"{not json").unwrap();
+        assert_eq!(
+            st.authenticate_operator(Some("operator-token")),
+            OperatorAuth::ReadOnly
+        );
+    }
+
+    /// A credential deliberately configured in both stores must not reach
+    /// operator scope for the pushed-upgrade endpoint, while the ordinary
+    /// WebSocket gate keeps its documented operator priority.
+    #[test]
+    fn a_credential_in_both_stores_is_refused_as_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_pairing_dir(dir.path());
+        let rec = st.pairing.issue(Some("laptop")).unwrap();
+        // The same credential is now the operator token and a paired one.
+        st.auth_token = Some(rec.token.clone());
+
+        assert_eq!(
+            st.authenticate_operator(Some(&rec.token)),
+            OperatorAuth::ReadOnly
+        );
+        // The general gate is unchanged: the operator match still wins there.
+        assert_eq!(st.authenticate(Some(&rec.token)), Some(AuthScope::Full));
+    }
+
+    #[test]
+    fn the_operator_credential_must_be_absent_from_the_pairing_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_pairing_dir(dir.path());
+        st.auth_token = Some("manual".into());
+
+        // The operator token, on its own: admitted.
+        assert_eq!(
+            st.authenticate_operator(Some("manual")),
+            OperatorAuth::Operator
+        );
+        // A paired credential: read-only, never operator.
+        let rec = st.pairing.issue(Some("laptop")).unwrap();
+        assert_eq!(
+            st.authenticate_operator(Some(&rec.token)),
+            OperatorAuth::ReadOnly
+        );
+        // A prefix, a suffix and an unknown token match nothing.
+        assert_eq!(
+            st.authenticate_operator(Some("manua")),
+            OperatorAuth::Missing
+        );
+        assert_eq!(
+            st.authenticate_operator(Some("manualx")),
+            OperatorAuth::Missing
+        );
+        assert_eq!(st.authenticate_operator(Some("")), OperatorAuth::Missing);
+        assert_eq!(st.authenticate_operator(None), OperatorAuth::Missing);
+
+        // An agent with no operator token has no operator credential at all.
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::with_pairing_dir(dir.path());
+        assert_eq!(
+            st.authenticate_operator(Some("manual")),
+            OperatorAuth::Missing
+        );
+    }
 
     #[test]
     fn manual_token_is_full_scope_and_unchanged() {

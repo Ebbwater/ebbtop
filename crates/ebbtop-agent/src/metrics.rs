@@ -464,6 +464,9 @@ pub async fn collect_fast_metrics(state: &AppState) -> Metrics {
         cpu_model: cpu_model(),
         agent_version: state.agent_version.clone(),
         boot_nonce: state.boot_nonce.clone(),
+        // 0.5.1: the client picks the release asset for this host's platform
+        // and architecture; an older agent sends no field at all.
+        arch: Some(std::env::consts::ARCH.to_string()),
     };
     {
         let mut cache = state.cache_metrics.lock().await;

@@ -34,6 +34,10 @@ pub const ALLOWED_KEYS: &[&str] = &[
     "EBBTOP_BIND",
     "EBBTOP_TOKEN",
     "EBBTOP_STATE_DIR",
+    // 0.5.1: the pushed-upgrade opt-in. Listed here because the macOS agent
+    // reads `agent.env` through this parser, and an unknown key refuses the
+    // whole file; on Linux systemd reads the same file directly.
+    "EBBTOP_ALLOW_REMOTE_UPGRADE",
     "EBBTOP_AGENT_DISCOVERY",
     "EBBTOP_DISCOVERY_PORT",
     "EBBTOP_AGENT_GPU",
