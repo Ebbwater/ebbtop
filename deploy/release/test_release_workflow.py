@@ -272,6 +272,25 @@ class StoreTriggerTests(unittest.TestCase):
         self.assertIn("--status-output", self.text)
         self.assertIn("--mutate-cmd", self.text)
 
+    def test_the_checkout_uses_tag_scripts_except_on_recovery_dispatch(self) -> None:
+        """Automatic runs submit with the tag's scripts; recovery runs the fix.
+
+        A guard defect found by a tag run (the v0.5.0 Published deadlock)
+        cannot be recovered by re-dispatching the tag's own buggy guard, so a
+        manual dispatch deliberately checks out its own ref's scripts. The
+        receipt bindings are untouched: tag, commit and MSIX digest still
+        come from the release run, never from the dispatch.
+        """
+        job = self.doc["jobs"]["store-publish"]
+        checkout = [s for s in job["steps"]
+                    if str(s.get("uses", "")).startswith("actions/checkout")]
+        self.assertEqual(len(checkout), 1)
+        ref = " ".join(str(checkout[0]["with"]["ref"]).split())
+        self.assertEqual(
+            ref,
+            "${{ github.event_name == 'workflow_dispatch' && github.ref "
+            "|| steps.target.outputs.sha }}")
+
     def test_the_job_raises_the_scopes_the_ledger_needs(self) -> None:
         """The durable ledger is a git ref: writing it needs contents: write.
 
