@@ -1611,6 +1611,80 @@ def case_store_unrecorded_submission(run: Run) -> Result:
                   f"mutations={len(mutations)}", proc.stderr.strip()[:200])
 
 
+def case_store_published_previous_submits(run: Run) -> Result:
+    """Published is the previous submission's closed state, not an open one.
+
+    A normal new release always reads this way: Partner Center reports the
+    last submission Published (the state the publisher requires before it
+    opens a draft) and the catalog still serves that older version. The
+    guard must claim intent and submit, or no release after the ledger
+    existed can ever publish.
+    """
+    seeded = seed_public_release(run)
+    status = ("CHECK_STATUS ACCEPTED Published\n"
+              "CHECK_CATALOG PENDING_CERTIFICATION  catalog serves 0.4.4.0, "
+              "0.4.4.0, not yet 0.5.0\n")
+    proc = run.python(run.scripts / "store_guard.py",
+                      *_store_args(run, seeded["receipt"], status),
+                      **_store_env(run))
+    state = run.state()
+    intent = _ledger(state).get(f"refs/ebbtop-store/intent/{TAG}")
+    mutations = [c for c in run.read_calls() if "MUTATION" in c]
+    decision = json.loads((run.tmp / "decision.json").read_text())
+    ok = (proc.returncode == 0 and decision["decision"] == "SUBMIT"
+          and intent and len(mutations) == 1)
+    return Result("store-published-previous-submits", ok,
+                  "Published with the catalog not yet serving this release "
+                  "claims intent and submits once",
+                  f"exit {proc.returncode} decision={decision['decision']} "
+                  f"intent={'yes' if intent else 'no'} "
+                  f"mutations={len(mutations)}", proc.stderr.strip()[:200])
+
+
+def case_store_published_this_release_stops(run: Run) -> Result:
+    seeded = seed_public_release(run)
+    status = ("CHECK_STATUS ACCEPTED Published\n"
+              "CHECK_CATALOG LIVE 0.5.0\n")
+    proc = run.python(run.scripts / "store_guard.py",
+                      *_store_args(run, seeded["receipt"], status),
+                      **_store_env(run))
+    state = run.state()
+    intent = _ledger(state).get(f"refs/ebbtop-store/intent/{TAG}")
+    mutations = [c for c in run.read_calls() if "MUTATION" in c]
+    decision = json.loads((run.tmp / "decision.json").read_text())
+    ok = (proc.returncode == 2
+          and decision["decision"] == "STOP_UNRECORDED_SUBMISSION"
+          and not intent and not mutations)
+    return Result("store-published-this-release-stops", ok,
+                  "Published while the catalog already serves this release "
+                  "stops with no intent claimed and no mutation",
+                  f"exit {proc.returncode} decision={decision['decision']} "
+                  f"intent={'yes' if intent else 'no'} "
+                  f"mutations={len(mutations)}", proc.stderr.strip()[:200])
+
+
+def case_store_published_no_catalog_stops(run: Run) -> Result:
+    seeded = seed_public_release(run)
+    proc = run.python(run.scripts / "store_guard.py",
+                      *_store_args(run, seeded["receipt"],
+                                   "CHECK_STATUS ACCEPTED Published\n"),
+                      **_store_env(run))
+    state = run.state()
+    intent = _ledger(state).get(f"refs/ebbtop-store/intent/{TAG}")
+    mutations = [c for c in run.read_calls() if "MUTATION" in c]
+    decision = json.loads((run.tmp / "decision.json").read_text())
+    ok = (proc.returncode == 2
+          and decision["decision"] == "STOP_UNREADABLE_STATUS"
+          and not intent and not mutations)
+    return Result("store-published-no-catalog-stops", ok,
+                  "Published with no catalog line stops unreadable: the "
+                  "evidence that separates it from an unrecorded submission "
+                  "of this release is missing",
+                  f"exit {proc.returncode} decision={decision['decision']} "
+                  f"intent={'yes' if intent else 'no'} "
+                  f"mutations={len(mutations)}", proc.stderr.strip()[:200])
+
+
 def case_store_failed(run: Run) -> Result:
     seeded = seed_public_release(run)
     proc = run.python(run.scripts / "store_guard.py",
@@ -2053,6 +2127,12 @@ CASES: list[Case] = [
          "stops"),
     Case("store-accepted-with-receipt", case_store_accepted_with_receipt, "no-op"),
     Case("store-accepted-without-receipt", case_store_unrecorded_submission, "stops"),
+    Case("store-published-previous-submits", case_store_published_previous_submits,
+         "one mutation"),
+    Case("store-published-this-release-stops",
+         case_store_published_this_release_stops, "stops"),
+    Case("store-published-no-catalog-stops",
+         case_store_published_no_catalog_stops, "stops"),
     Case("store-failed-without-receipt", case_store_failed, "stops"),
     Case("store-receipt-not-verified", case_store_receipt_unverified, "refused"),
     Case("store-receipt-wrong-tag", case_store_receipt_wrong_tag, "refused"),
