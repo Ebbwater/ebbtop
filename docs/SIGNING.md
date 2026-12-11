@@ -198,12 +198,15 @@ curl -s 'https://displaycatalog.mp.microsoft.com/v7.0/products/9PJJXH1SBQ23?mark
   | python3 -c "import json,sys; p=json.load(sys.stdin)['Product']; print(p['DisplaySkuAvailabilities'][0]['Sku']['Properties']['Packages'][0]['PackageFullName'])"
 ```
 
-That prints `Ebbwater.EbbTop_0.3.2.0_x64__46f4w9xy8kqdr` while 0.3.2 is the
-live package, and a later submission moves it.
+That prints the installed identity of whichever package is live (it printed
+`Ebbwater.EbbTop_0.3.2.0_x64__46f4w9xy8kqdr` while 0.3.2 was live), and a
+later submission moves it.
 
-`v0.4.1` is the next Partner Center submission of the MSIX, and the Store keeps
-serving 0.3.2 until that submission passes certification. The copy for that
-submission is [store-listing.md](store-listing.md).
+The public catalog readback on 2026-12-10 serves `0.4.4.0`
+(`Ebbwater.EbbTop_0.4.4.0_x64__46f4w9xy8kqdr`); `0.5.0` is the next
+submission, and the Store keeps serving 0.4.4 until that submission passes
+certification. The copy for that submission is
+[store-listing.md](store-listing.md).
 
 ### Certification result for 0.4.0
 
