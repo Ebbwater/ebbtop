@@ -15,7 +15,9 @@ its mapping.
 from __future__ import annotations
 
 import argparse
+import email.utils
 import hashlib
+import io
 import json
 import os
 import re
@@ -23,6 +25,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -503,8 +508,12 @@ def _run_cli(
     an exit code alone cannot distinguish a bad credential from a bad flag.
     """
     try:
+        # UTF-8 explicitly: the locale codepage on a Windows runner
+        # (cp1252) cannot decode the zh listing text the CLI returns,
+        # and undefined bytes corrupt the capture instead of failing it.
         result = subprocess.run(
-            cmd, check=False, capture_output=True, text=True, timeout=timeout
+            cmd, check=False, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout
         )
     except subprocess.TimeoutExpired as e:
         detail = f" after {timeout}s" if timeout is not None else ""
@@ -586,7 +595,7 @@ def _planned_commands(
         [cli, "publish", str(msix), "-id", product_id, "--noCommit"],
         [cli, "submission", "get", product_id],
         [cli, "submission", "update", product_id, REDACTED],
-        [cli, "publish", str(msix), "-id", product_id, "--noCommit"],
+        ["<image-bundle-upload>", REDACTED],
         [cli, "submission", "get", product_id],
         [cli, "submission", "publish", product_id],
         [cli, "submission", "status", product_id],
@@ -727,7 +736,7 @@ def _queue_listing_images(base_listing: dict, language: str, tag: str, art_index
     Existing slots win: an entry whose file name (or the name with its
     `<language>_` or `<ImageType>_` prefix stripped, the two forms the
     CLI bundle preparation writes) matches a repo art file is repointed
-    at that file's tag-pinned raw URL. The CLI's publish bundle
+    at that file's tag-pinned raw URL. The wrapper's bundle
     preparation then downloads PendingUpload http images into the
     upload ZIP under `<language>/<ImageType>_<name>` and rewrites the
     file name to match. Entries with no repo file are left alone, and
@@ -827,14 +836,95 @@ def _first_difference(left: str, right: str) -> int:
     return min(len(left), len(right))
 
 
+def _download_image(url: str) -> bytes:
+    """Fetch one PendingUpload http image for the bundle ZIP."""
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return response.read()
+
+
+def _upload_bundle(url: str, data: bytes) -> None:
+    """PUT the bundle ZIP to the submission's SAS FileUploadUrl.
+
+    Mirrors the CLI's AzureBlobManager (BlockBlob PUT, application/zip).
+    The URL carries a signature: it is never printed, and a failure
+    reports only the HTTP status.
+    """
+    request = urllib.request.Request(
+        url.replace("+", "%2B"), data=data, method="PUT",
+        headers={
+            "Content-Type": "application/zip",
+            "x-ms-blob-type": "BlockBlob",
+            "x-ms-version": "2023-11-03",
+            "x-ms-date": email.utils.formatdate(usegmt=True),
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            response.read()
+    except urllib.error.HTTPError as error:
+        raise PublishError(
+            f"image bundle upload failed with HTTP {error.code}") from error
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise PublishError(
+            f"image bundle upload failed ({type(error).__name__})") from error
+
+
+def _prepare_image_bundle(draft: dict, msix: Path) -> bytes:
+    """Mirror the CLI's PrepareBundle on the patched draft, in memory.
+
+    Downloads each PendingUpload http image, rewrites its FileName to
+    the ZIP path `<language>/<ImageType>_<leaf>` (the CLI's naming),
+    and returns a ZIP holding the package at the root plus the images
+    under those paths. The caller updates the submission with the
+    rewritten names and PUTs this ZIP to FileUploadUrl, exactly as
+    PublishAsync does after its own PrepareBundle. A second
+    `publish --noCommit` cannot do this step: PublishAsync deletes
+    the pending submission before creating its own, which discards
+    the patched draft wholesale (observed live on v0.5.0: the
+    readback came back as the live listing's old ReleaseNotes).
+    """
+    listings = _ci_get(draft, "Listings") or {}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(msix, arcname=msix.name)
+        for language, listing in listings.items():
+            base = _ci_get(listing, "BaseListing") or {}
+            if not isinstance(base, dict):
+                continue
+            for image in _ci_get(base, "Images") or []:
+                if not isinstance(image, dict):
+                    continue
+                if str(_ci_get(image, "FileStatus") or "").lower() \
+                        != "pendingupload":
+                    continue
+                name = str(_ci_get(image, "FileName") or "")
+                if not name.lower().startswith("http"):
+                    continue
+                leaf = name.replace("\\", "/").rsplit("/", 1)[-1]
+                leaf = leaf.split("?", 1)[0]
+                image_type = str(_ci_get(image, "ImageType") or "")
+                arcname = f"{language}/{image_type}_{leaf}"
+                try:
+                    data = _download_image(name)
+                except Exception as error:
+                    raise PublishError(
+                        f"downloading listing image {image_type} for "
+                        f"{language} failed ({type(error).__name__}); "
+                        "refusing to commit") from error
+                archive.writestr(arcname, data)
+                _ci_set(image, "FileName", arcname)
+    return buffer.getvalue()
+
+
 def verify_patched_submission(submission: dict, blocks: dict, price_id: str) -> None:
     """Readback gate after the update and bundle upload, before any commit.
 
     Fails closed if the pricing moved, any language's ReleaseNotes do
     not match the listing source (after newline normalization), or any
-    image in the three listings is still PendingUpload (the bundle
-    preparation did not consume it, so committing would ship without
-    that image). A mismatch reports both lengths and the first
+    image is still PendingUpload without a bundle-local file name (the
+    bundle preparation did not consume it, so committing would ship
+    without that image; a bundled PendingUpload carries its
+    `<language>/<ImageType>_<name>` ZIP path). A mismatch reports both lengths and the first
     differing position: the text is public listing copy, and the next
     person reconciling a refused draft needs that evidence in the log
     instead of a bare refusal.
@@ -859,12 +949,16 @@ def verify_patched_submission(submission: dict, blocks: dict, price_id: str) -> 
                 f"difference at {_first_difference(expected, actual)})"
             )
         for image in _ci_get(base, "Images") or []:
-            if isinstance(image, dict) and str(
-                _ci_get(image, "FileStatus") or ""
-            ).lower() == "pendingupload":
+            if not isinstance(image, dict):
+                continue
+            if str(_ci_get(image, "FileStatus") or "").lower() \
+                    != "pendingupload":
+                continue
+            file_name = str(_ci_get(image, "FileName") or "")
+            if not file_name.replace("\\", "/").startswith(f"{language}/"):
                 raise PublishError(
-                    f"readback: {language} listing still has a PendingUpload "
-                    f"image ({_ci_get(image, 'FileName')}); refusing to commit"
+                    f"readback: {language} listing still has an unbundled "
+                    f"PendingUpload image ({file_name}); refusing to commit"
                 )
 
 
@@ -1050,13 +1144,18 @@ def publish(
 
     # Draft flow (Microsoft's documented release-notes pattern): publish
     # with --noCommit so the package lands in a draft, patch the draft's
-    # listings from the listing doc, let a second --noCommit publish run
-    # the CLI bundle preparation that downloads PendingUpload http images
-    # into the upload ZIP, verify the readback, and only then commit with
-    # `submission publish`. Any failure before the commit leaves an
-    # uncommitted draft behind; nothing half-committed reaches Microsoft.
-    # `msstore publish` polls only until a commit leaves CommitStarted
-    # and never waits for certification.
+    # listings from the listing doc, prepare the image bundle on the
+    # patched draft (download the PendingUpload http images into a ZIP
+    # with the package, rewrite their names to the ZIP paths, update,
+    # PUT the ZIP), verify the readback, and only then commit with
+    # `submission publish`. There is deliberately no second --noCommit
+    # publish: PublishAsync deletes the pending submission before
+    # creating its own, which discards the patched draft (observed live
+    # on v0.5.0, where the readback returned the live listing's old
+    # ReleaseNotes). Any failure before the commit leaves an
+    # uncommitted draft behind; nothing half-committed reaches
+    # Microsoft. `msstore publish` polls only until a commit leaves
+    # CommitStarted and never waits for certification.
     publish_argv = [*_cli_argv(cli), "publish", str(msix), "-id", product_id, "--noCommit"]
     _run_cli(publish_argv, "publish draft", creds=creds)
     draft = parse_submission_json(
@@ -1068,6 +1167,9 @@ def publish(
     )
     price_id = _preservable_price_id(draft)
     images_queued = patch_submission(draft, blocks, tag, art_root or REPO_ROOT)
+    bundle: bytes | None = None
+    if images_queued:
+        bundle = _prepare_image_bundle(draft, msix)
     payload = json.dumps(draft, separators=(",", ":"), ensure_ascii=False)
     if len(payload) > MAX_SUBMISSION_JSON_CHARS:
         raise PublishError(
@@ -1080,11 +1182,13 @@ def publish(
         "submission update",
         creds=creds,
     )
-    if images_queued:
-        # Second draft publish: bundle preparation downloads the
-        # PendingUpload http images, rewrites their file names to
-        # <language>/<ImageType>_<name>, and uploads the ZIP.
-        _run_cli(publish_argv, "publish draft with listing images", creds=creds)
+    if bundle is not None:
+        upload_url = _ci_get(draft, "FileUploadUrl")
+        if not upload_url:
+            raise PublishError(
+                "submission carries no FileUploadUrl for the image bundle; "
+                "refusing to commit")
+        _upload_bundle(str(upload_url), bundle)
     readback = parse_submission_json(
         _run_cli(
             [*_cli_argv(cli), "submission", "get", product_id],

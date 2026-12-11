@@ -375,13 +375,19 @@ A separate workflow's conclusion cannot affect it:
    `docs/store-listing.md`, and each listing image whose file name matches
    a repo art file (existing slots keep their type/id; poster, hero and box
    slots are added when a listing has none), repointed at the tag-pinned
-   raw URL with `FileStatus` `PendingUpload`. A second `--noCommit`
-   publish runs the CLI's bundle preparation, which downloads those http
-   images into the upload ZIP under `<language>/<ImageType>_<name>`. The
+   raw URL with `FileStatus` `PendingUpload`. The wrapper then prepares
+   the bundle itself — downloading those http images into a ZIP with the
+   package under `<language>/<ImageType>_<name>`, rewriting the names,
+   updating the submission, and PUTting the ZIP to its `FileUploadUrl`.
+   (A second `--noCommit` publish cannot do this step: the CLI's
+   `PublishAsync` deletes the pending submission before creating its
+   own, discarding the patched draft; observed live on v0.5.0, where the
+   readback returned the live listing's old ReleaseNotes.) The
    wrapper then re-reads the draft and refuses to commit unless the
    pricing is unchanged, every ReleaseNotes block matches the doc
    (after newline normalization: Partner Center may return CRLF and a
-   trailing newline), and no image is still `PendingUpload`. Only then does
+   trailing newline), and every PendingUpload image carries its bundled
+   ZIP path. Only then does
    `submission publish` commit. Any failure before that point leaves an
    uncommitted draft and fails the publish job only; the draft can be
    finished or deleted in Partner Center by hand. A submission whose
