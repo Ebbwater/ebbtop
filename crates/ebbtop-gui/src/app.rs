@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use ebbtop_core::client::{self, ClientConfig};
@@ -16,6 +16,8 @@ use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc;
 
+#[cfg(not(feature = "store"))]
+use crate::agent_upgrade;
 use crate::connection::{self as setup, CredentialWrite, ProbeResult, Probes, TestedInput};
 use crate::discovery::{self, PairAction, PairOutcome, Pairing};
 use crate::l10n::{self, Key, Locale};
@@ -369,6 +371,62 @@ impl LinkedTable {
     const NONE: Self = Self { viewport: 0.0 };
 }
 
+/// The identity of one client session: which session started it, and the
+/// selection generation it was admitted under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionTag {
+    session: u64,
+    generation: u64,
+}
+
+/// Where one client session publishes its events: the shared state, plus the
+/// two counters that say whether this session is still the current one.
+///
+/// The generation is checked **inside** the state lock. The callback's cheap
+/// pre-check can pass for host A, then a source switch can bump the generation
+/// and reset the shared state while the callback waits for the lock; checking
+/// again after the lock is held is what stops that late frame from becoming
+/// the new host's version, arch or nonce.
+struct SessionSink {
+    shared: Arc<Mutex<State>>,
+    session_seq: Arc<AtomicU64>,
+    selection_generation: Arc<AtomicU64>,
+    tag: SessionTag,
+}
+
+impl Clone for SessionSink {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            session_seq: self.session_seq.clone(),
+            selection_generation: self.selection_generation.clone(),
+            tag: self.tag,
+        }
+    }
+}
+
+impl SessionSink {
+    /// True while this session and its selection generation are current.
+    fn is_current(&self) -> bool {
+        self.session_seq.load(Ordering::SeqCst) == self.tag.session
+            && self.selection_generation.load(Ordering::SeqCst) == self.tag.generation
+    }
+
+    /// Apply one event, only if this session is still the current one. Returns
+    /// true when the event was published.
+    fn publish(&self, ev: client::Event, now_ms: u64) -> bool {
+        let Ok(mut st) = self.shared.lock() else {
+            return false;
+        };
+        // Re-checked under the lock: the pre-check raced with the switch.
+        if !self.is_current() {
+            return false;
+        }
+        st.apply(ev, now_ms);
+        true
+    }
+}
+
 pub struct App {
     cfg: Config,
     shared: Arc<Mutex<State>>,
@@ -459,9 +517,51 @@ pub struct App {
     /// UI forever. Settings/onboarding call use_active_source after the
     /// lock is dropped, so they are unaffected.
     pending_source: Option<usize>,
+    /// Selection generation: bumped every time the active source is chosen.
+    /// Every mirrored metric and every pushed-upgrade reply is tagged with the
+    /// identity and generation it was admitted under, so an observation made
+    /// for the previous host can never be read or acted on for the new one.
+    /// Shared with the session task so the metrics callback can re-check the
+    /// generation inside the state lock (see [`SessionSink`]).
+    selection_generation: Arc<AtomicU64>,
+    /// Bumped by every `start_client`. A client task whose session has been
+    /// replaced drops its events instead of writing them into the new host's
+    /// shared state, closing the late-frame race on a source switch.
+    session_seq: Arc<AtomicU64>,
     /// Agent version from the latest metrics frame. Mirrored here so Settings
     /// can render it while draw() holds the shared-state lock for the frame.
     agent_version_seen: Option<String>,
+    /// The host's architecture from the latest metrics frame (the additive
+    /// `arch` field, 0.5.1). `None` from an agent that predates it, and then no
+    /// pushed upgrade is attempted for that host.
+    agent_arch_seen: Option<String>,
+    /// The host's per-boot nonce from the latest metrics frame. After a push,
+    /// a changed nonce with the old version is a restart on the previous
+    /// version, not a slow upgrade.
+    agent_boot_nonce_seen: Option<String>,
+    /// Closes the notice's loop: one log line per host that reaches the target.
+    agent_notice_watch: version::NoticeWatch,
+    /// Newest release tag the updater fetched (`CheckOutcome::Available` /
+    /// `UpToDate`), normalized to `vX.Y.Z`. Hosts are compared against this,
+    /// never against this build. Absent from Store builds: there is no
+    /// updater there, so the target is this build's own version.
+    #[cfg(not(feature = "store"))]
+    agent_target: Option<String>,
+    /// The pushed upgrade: the five client states from the spec.
+    #[cfg(not(feature = "store"))]
+    agent_upgrade: agent_upgrade::AgentUpgrade,
+    /// In-flight pushed upgrade worker (verified download, then POST), tagged
+    /// with the selection that admitted it: a reply for a host the operator
+    /// has since left is never applied to the selected host.
+    #[cfg(not(feature = "store"))]
+    upgrade_rx: Option<(
+        agent_upgrade::Selection,
+        std::sync::mpsc::Receiver<Result<agent_upgrade::Reply, String>>,
+    )>,
+    /// A 202 arrived: the agent is about to stop, so the session has to be
+    /// dropped and reopened. Applied after the frame releases the lock.
+    #[cfg(not(feature = "store"))]
+    upgrade_reconnect: bool,
     /// Background release check (spec section 1) + update dialog state.
     /// Absent from Store builds (see `crates/ebbtop-gui/Cargo.toml`).
     #[cfg(not(feature = "store"))]
@@ -699,7 +799,20 @@ impl App {
             kill_tx: None,
             kill_note: None,
             pending_source: None,
+            selection_generation: Arc::new(AtomicU64::new(0)),
+            session_seq: Arc::new(AtomicU64::new(0)),
             agent_version_seen: None,
+            agent_arch_seen: None,
+            agent_boot_nonce_seen: None,
+            agent_notice_watch: version::NoticeWatch::default(),
+            #[cfg(not(feature = "store"))]
+            agent_target: None,
+            #[cfg(not(feature = "store"))]
+            agent_upgrade: agent_upgrade::AgentUpgrade::default(),
+            #[cfg(not(feature = "store"))]
+            upgrade_rx: None,
+            #[cfg(not(feature = "store"))]
+            upgrade_reconnect: false,
             #[cfg(not(feature = "store"))]
             update,
             #[cfg(not(feature = "store"))]
@@ -754,10 +867,56 @@ impl App {
         }
     }
 
+    /// Point every mirrored observation and the push state at the host that is
+    /// selected now.
+    ///
+    /// C2: the mirrored version/arch/nonce, the catch-up watch and the push
+    /// state all describe one host. They are cleared and re-bound whenever a
+    /// session starts, so the Settings frame after a picker switch can never
+    /// render host A's version/arch while B is selected, and no push can be
+    /// planned for B from A's data.
+    fn bind_observations(&mut self) {
+        self.agent_version_seen = None;
+        self.agent_arch_seen = None;
+        self.agent_boot_nonce_seen = None;
+        self.agent_notice_watch = version::NoticeWatch::default();
+        #[cfg(not(feature = "store"))]
+        {
+            let selected = self
+                .cfg
+                .active_source()
+                .map(|s| (s.name.clone(), s.url.clone()));
+            match selected {
+                Some((name, url)) => self.agent_upgrade.select(
+                    agent_upgrade::SourceId::new(&name, &url),
+                    self.selection_generation.load(Ordering::SeqCst),
+                ),
+                None => self.agent_upgrade.deselect(),
+            }
+        }
+    }
+
     fn start_client(&mut self, ctx: &egui::Context) {
+        self.bind_observations();
         if let Some(t) = self.task.take() {
             t.abort();
         }
+        // Every session gets its own sequence number. An in-flight event from
+        // the previous session is dropped instead of being applied to the new
+        // host's shared state, so a late metrics frame cannot cross a switch.
+        let session = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // The selection generation this session is bound to. `start_client`
+        // runs after `use_active_source` bumped it, so the pair identifies the
+        // host observations belong to.
+        let sink = SessionSink {
+            shared: self.shared.clone(),
+            session_seq: self.session_seq.clone(),
+            selection_generation: self.selection_generation.clone(),
+            tag: SessionTag {
+                session,
+                generation: self.selection_generation.load(Ordering::SeqCst),
+            },
+        };
         let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         *st = State::default();
         // Seed the session's scope from the stored one: the pane explains a
@@ -817,6 +976,12 @@ impl App {
             let _guard = AbortOnDrop(logger);
             store::append_log(&format!("start url={}", cc.url));
             client::run_with_kill(cc, Some(kill_rx), move |ev| {
+                // A replaced session (or a switch to a new selection
+                // generation) stops applying here: its frames belong to the
+                // host that was selected when it started.
+                if !sink.is_current() {
+                    return;
+                }
                 if let client::Event::Disconnected { reason, retry_in } = &ev {
                     store::append_log(&format!(
                         "disconnected reason={reason} retry_ms={}",
@@ -829,13 +994,280 @@ impl App {
                         r.pid, r.signal, r.ok
                     ));
                 }
-                if let Ok(mut s) = shared.lock() {
-                    s.apply(ev, client::now_ms());
-                }
+                // The generation is re-checked under the lock: this is the
+                // callback boundary the C2 race crossed.
+                sink.publish(ev, client::now_ms());
                 ctx.request_repaint();
             })
             .await
         }));
+    }
+
+    /// The version every host is compared against: the newest release tag the
+    /// updater fetched this session (`CheckOutcome::Available`/`UpToDate`),
+    /// else this build.
+    ///
+    /// The fallback is this build's version on purpose. Before the first check
+    /// of a session the client knows no other target, and a Store build has no
+    /// updater at all, so its target is its own version — exactly the behaviour
+    /// before 0.5.1.
+    fn agent_target(&self) -> String {
+        #[cfg(not(feature = "store"))]
+        if let Some(target) = &self.agent_target {
+            return target.clone();
+        }
+        version::current_version().to_string()
+    }
+
+    /// Mirror the updater's status into the target. Called every frame; the
+    /// target only changes when a check lands, and a later failed check leaves
+    /// the last known target in place rather than dropping back to this build.
+    #[cfg(not(feature = "store"))]
+    fn absorb_update_status(&mut self) {
+        let status = self.update.status().clone();
+        if let UpdateStatus::Available { version, .. } | UpdateStatus::UpToDate { version } = status
+            && let Some(label) = version::agent_version_label(Some(&version))
+        {
+            self.agent_target = Some(label);
+        }
+    }
+
+    /// Drain the pushed-upgrade worker and watch a host that accepted one.
+    ///
+    /// Runs before the frame's shared state is drawn, so every state change is
+    /// reflected in the same frame; it only reads the mirrored metrics fields,
+    /// never the lock the caller holds. Every reply is checked against the
+    /// selection that admitted it (C2): a reply for a host the operator has
+    /// left is never applied to the host selected now, and a refusal stays
+    /// attached to the host that sent it.
+    #[cfg(not(feature = "store"))]
+    fn poll_agent_upgrade(&mut self) {
+        let agent = self.agent_version_seen.clone();
+        let nonce = self.agent_boot_nonce_seen.clone();
+        if self
+            .agent_upgrade
+            .observe(agent.as_deref(), nonce.as_deref(), client::now_ms())
+        {
+            self.log_agent_upgrade();
+        }
+        let msg = match self.upgrade_rx.as_ref() {
+            Some((_, rx)) => match rx.try_recv() {
+                Ok(m) => Some(m),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("agent upgrade thread ended".to_string()))
+                }
+            },
+            None => None,
+        };
+        let Some(msg) = msg else { return };
+        let Some((selection, _)) = self.upgrade_rx.take() else {
+            return;
+        };
+        let current = self.agent_upgrade.selection() == Some(&selection);
+        match msg {
+            Ok(reply) if current => {
+                let accepted = reply == agent_upgrade::Reply::Accepted;
+                self.agent_upgrade.replied(reply, client::now_ms());
+                if accepted {
+                    // The agent stops its own service once the unit runs: drop
+                    // the session on purpose and let the existing backoff bring
+                    // it back when the new agent is up.
+                    self.upgrade_reconnect = true;
+                }
+                self.log_agent_upgrade();
+            }
+            Ok(agent_upgrade::Reply::Unsupported { reason }) => {
+                // The operator moved to another host while this push was in
+                // flight. The refusal is a fact about the (host, generation)
+                // that answered, so it is kept for exactly that selection and
+                // never suppresses another host or a later epoch of this one.
+                store::append_log(&format!(
+                    "agent upgrade refusal kept for {}: {reason}",
+                    selection.source.name()
+                ));
+                self.agent_upgrade.record_refusal(selection, reason);
+            }
+            Ok(_) => store::append_log(&format!(
+                "agent upgrade reply from {} ignored after a source switch",
+                selection.source.name()
+            )),
+            Err(e) => {
+                if current {
+                    // Transport, the release sums/hash check, or the worker.
+                    self.agent_upgrade.fail(e);
+                    self.log_agent_upgrade();
+                } else {
+                    store::append_log(&format!(
+                        "agent upgrade failure from {} ignored after a source switch: {e}",
+                        selection.source.name()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// One canonical English log line per state transition (log lines are
+    /// never localized; the panes localize what they draw).
+    #[cfg(not(feature = "store"))]
+    fn log_agent_upgrade(&self) {
+        use agent_upgrade::Phase;
+        match self.agent_upgrade.phase() {
+            Phase::Idle | Phase::InFlight { .. } => {}
+            Phase::Upgrading { from, target, .. } => store::append_log(&format!(
+                "agent upgrade accepted from={from} target={target}"
+            )),
+            Phase::Confirmed { from, to } => {
+                store::append_log(&format!("agent upgrade confirmed {from} -> {to}"))
+            }
+            Phase::RestartedOnPrevious { from, target } => store::append_log(&format!(
+                "agent upgrade restarted on previous version from={from} target={target}"
+            )),
+            Phase::Unsupported { reason } => {
+                store::append_log(&format!("agent upgrade unsupported: {reason}"))
+            }
+            Phase::Failed { reason } => {
+                store::append_log(&format!("agent upgrade failed: {reason}"))
+            }
+        }
+    }
+
+    /// The operator clicked Send: decide, then download-and-post on a worker
+    /// thread. Nothing is sent when the plan refuses, and nothing is sent twice
+    /// for a host that already answered `unsupported`.
+    ///
+    /// The plan is built from the mirrored metrics of the *selected* host and
+    /// the attempt is admitted under that host's selection (C2), so a switch
+    /// cannot dispatch to B on A's version/arch: `bind_observations` has
+    /// already cleared A's mirrored values, and the plan refuses for a host
+    /// that reports nothing.
+    #[cfg(not(feature = "store"))]
+    fn begin_agent_upgrade(&mut self) {
+        let Some((name, source_url)) = self
+            .cfg
+            .active_source()
+            .map(|s| (s.name.clone(), s.url.clone()))
+        else {
+            self.agent_upgrade.fail("no source configured");
+            return;
+        };
+        let selection = agent_upgrade::Selection {
+            source: agent_upgrade::SourceId::new(&name, &source_url),
+            generation: self.selection_generation.load(Ordering::SeqCst),
+        };
+        if self.agent_upgrade.selection() != Some(&selection) {
+            self.agent_upgrade
+                .select(selection.source.clone(), selection.generation);
+        }
+        let target = self.agent_target();
+        let agent = self.agent_version_seen.clone();
+        let arch = self.agent_arch_seen.clone();
+        let asset = match agent_upgrade::plan(agent.as_deref(), &target, arch.as_deref()) {
+            agent_upgrade::Plan::Push { asset } => asset,
+            agent_upgrade::Plan::Notice { reason } => {
+                store::append_log(&format!("agent upgrade not attempted: {reason}"));
+                return;
+            }
+        };
+        let Some(token) = self.token.clone().filter(|t| !t.is_empty()) else {
+            self.agent_upgrade.fail("no stored credential");
+            return;
+        };
+        // The labelled build, for the log line and the "confirmed" text.
+        let from = version::agent_version_label(agent.as_deref())
+            .unwrap_or_else(|| agent.clone().unwrap_or_default());
+        // The restart baseline is the nonce observed for this host now, at
+        // admission, not one read when the reply lands.
+        if !self
+            .agent_upgrade
+            .begin(&from, &target, self.agent_boot_nonce_seen.as_deref())
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        match agent_upgrade::start(source_url, token, target.clone(), asset, tx) {
+            Ok(()) => {
+                self.upgrade_rx = Some((selection, rx));
+                store::append_log(&format!(
+                    "agent upgrade started from={from} target={target} asset={asset}"
+                ));
+            }
+            Err(e) => {
+                self.agent_upgrade.fail(e.clone());
+                store::append_log(&format!("agent upgrade failed to start: {e}"));
+            }
+        }
+    }
+
+    /// The pushed-upgrade controls under the notice: the one button, the plan's
+    /// refusal when there is none, and the state the host is in. Desktop builds
+    /// only — the Store package has no downloader, so it keeps the notice.
+    #[cfg(not(feature = "store"))]
+    fn agent_upgrade_controls(&mut self, ui: &mut Ui) {
+        let loc = self.loc();
+        let target = self.agent_target();
+        let agent = self.agent_version_seen.clone();
+        let arch = self.agent_arch_seen.clone();
+        let plan = agent_upgrade::plan(agent.as_deref(), &target, arch.as_deref());
+        ui.horizontal_wrapped(|ui| {
+            match &plan {
+                agent_upgrade::Plan::Push { .. } => {
+                    let can = self.agent_upgrade.can_push() && self.token.is_some();
+                    if ui
+                        .add_enabled(can, egui::Button::new(l10n::text(loc, Key::BtnSendPackage)))
+                        .clicked()
+                    {
+                        self.begin_agent_upgrade();
+                    }
+                }
+                agent_upgrade::Plan::Notice { reason } => {
+                    ui.label(
+                        RichText::new(l10n::fmt(loc, Key::UpgradeNotPossible, &[reason]))
+                            .small()
+                            .color(w::dim()),
+                    );
+                }
+            }
+            if let Some((text, color)) = self.agent_upgrade_state_text(loc) {
+                ui.label(RichText::new(text).small().color(color));
+            }
+        });
+    }
+
+    /// The five states, as one line and its colour. `None` while idle: the
+    /// notice alone is the surface until an operator does something.
+    #[cfg(not(feature = "store"))]
+    fn agent_upgrade_state_text(&self, loc: Locale) -> Option<(String, egui::Color32)> {
+        use agent_upgrade::Phase;
+        match self.agent_upgrade.phase() {
+            Phase::Idle => None,
+            Phase::InFlight { .. } => {
+                Some((l10n::text(loc, Key::UpgradeInFlight).to_string(), w::dim()))
+            }
+            Phase::Upgrading { .. } => {
+                Some((l10n::text(loc, Key::UpgradeRunning).to_string(), w::warn()))
+            }
+            Phase::Confirmed { from, to } => {
+                Some((l10n::fmt(loc, Key::UpgradeConfirmed, &[from, to]), w::ok()))
+            }
+            // A restart that kept the previous version: the installer's own
+            // account is in the upgrade unit's journal, never on the wire.
+            Phase::RestartedOnPrevious { .. } => Some((
+                l10n::fmt(
+                    loc,
+                    Key::UpgradeRestartedOnPrevious,
+                    &[version::INSTALLER_JOURNAL_COMMAND],
+                ),
+                w::bad(),
+            )),
+            Phase::Unsupported { reason } => Some((
+                l10n::fmt(loc, Key::UpgradeUnsupported, &[reason]),
+                w::warn(),
+            )),
+            Phase::Failed { reason } => {
+                Some((l10n::fmt(loc, Key::UpgradeFailed, &[reason]), w::bad()))
+            }
+        }
     }
 
     pub fn draw(&mut self, ui: &mut Ui) {
@@ -904,6 +1336,12 @@ impl App {
                 self.update_open = true;
                 self.update.mark_notified();
             }
+            // The newest tag the updater fetched is the target every host is
+            // compared against (Slice A). Kept after a later failed check: a
+            // transient network failure must not drop the target back to this
+            // build.
+            self.absorb_update_status();
+            self.poll_agent_upgrade();
         }
         let now = client::now_ms();
         let shared = self.shared.clone();
@@ -913,6 +1351,21 @@ impl App {
         // wire. Mirror it for Settings and decide on the dismissible notice.
         let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.clone());
         self.agent_version_seen = agent_ver;
+        // 0.5.1: the push needs the host's architecture and, to tell a restart
+        // from a slow upgrade, its per-boot nonce. Both are additive fields a
+        // legacy agent simply does not report.
+        self.agent_arch_seen = st.metrics.as_ref().and_then(|m| m.arch.clone());
+        self.agent_boot_nonce_seen = st.metrics.as_ref().and_then(|m| m.boot_nonce.clone());
+        // Close the notice's loop: one log line on the frame a host that was
+        // behind reaches the release target.
+        let agent_now = self.agent_version_seen.clone();
+        let target_now = self.agent_target();
+        if let Some(line) = self
+            .agent_notice_watch
+            .observe(agent_now.as_deref(), &target_now)
+        {
+            store::append_log(&line);
+        }
 
         // The window's top bar: its own lifted palette fill, a wordmark at
         // the leading edge, and a full-width rule on the bottom edge.
@@ -1087,6 +1540,17 @@ impl App {
                 // offset by id_salt, so no cross-table sync is applied here.
             });
         drop(st);
+        // A pushed upgrade was accepted: the agent is about to stop its own
+        // service, so the session is dropped on purpose here and reopened with
+        // the client's existing backoff (0.5 s doubling to 4 s) until the new
+        // agent answers. Deferred to here because the reconnect resets the
+        // shared state, which this frame held locked.
+        #[cfg(not(feature = "store"))]
+        if self.upgrade_reconnect {
+            self.upgrade_reconnect = false;
+            store::append_log("agent upgrade accepted; reconnecting");
+            self.start_client(ui.ctx());
+        }
         // Apply a status-bar picker choice now that the lock is released.
         if let Some(i) = self.pending_source.take() {
             self.cfg.active = i;
@@ -1326,10 +1790,15 @@ impl App {
         // word, never as a version and never as outdated.
         let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.as_deref());
         let agent_parsed = version::agent_version_label(agent_ver);
+        // Slice A: the host is compared with the newest release tag the updater
+        // fetched, not with this build. A client that is itself behind the
+        // release must still flag a host that is further behind, and a host
+        // already at the target stays quiet even though the client is older.
+        let agent_target = self.agent_target();
         let agent_outdated = version::should_show_agent_notice(
             agent_ver,
             &self.cfg.agent_update_dismissed,
-            version::current_version(),
+            &agent_target,
         );
         // A small WARN-coloured "!" makes the bar chip an indicator, not just
         // a version readout. The command itself is in Settings > Connection.
@@ -1443,8 +1912,9 @@ impl App {
                         Key::AgentOutdated,
                         &[
                             &agent_parsed.clone().unwrap_or_default(),
-                            version::current_version(),
-                            version::AGENT_UPGRADE_COMMAND,
+                            &agent_target,
+                            &version::agent_upgrade_command(&agent_target),
+                            version::AGENT_UPGRADE_JOURNAL_COMMAND,
                         ],
                     ));
                 }
@@ -3241,6 +3711,10 @@ impl App {
     /// Token, URL field and client follow `cfg.active`. Call after any
     /// source switch, removal, or onboarding completion.
     fn use_active_source(&mut self, ctx: &egui::Context) {
+        // A new selection generation: anything admitted for the previous host
+        // (an in-flight push, a reply, a mirrored metric) is now stale, and
+        // `start_client` re-binds the state to the host chosen here.
+        self.selection_generation.fetch_add(1, Ordering::SeqCst);
         let (token, src) = match self.cfg.active_source() {
             Some(s) => store::load_token_for(&s.name),
             None => (None, TokenSource::Missing),
@@ -4861,26 +5335,39 @@ impl App {
         } else {
             ui.label(RichText::new(l10n::text(loc, Key::NoSourcesAddUnder)).color(w::warn()));
         }
-        // Issue 17: a configured host whose agent is older than this client
-        // raises a dismissible notice naming the exact upgrade command. No
-        // automatic action: the operator copies and runs it deliberately.
+        // Slice A: a configured host whose agent is behind the newest release
+        // raises a dismissible notice naming that target, the pinned upgrade
+        // command for it (with a copy button) and the journal command that says
+        // what happened if it stays behind. No automatic action: the operator
+        // copies and runs it deliberately.
+        let agent_target = self.agent_target();
         let outdated = version::should_show_agent_notice(
             self.agent_version_seen.as_deref(),
             &self.cfg.agent_update_dismissed,
-            version::current_version(),
+            &agent_target,
         );
         if outdated {
+            let command = version::agent_upgrade_command(&agent_target);
             let text = l10n::fmt(
                 loc,
                 Key::AgentOutdated,
                 &[
-                    &self.agent_version_seen.clone().unwrap_or_default(),
-                    version::current_version(),
-                    version::AGENT_UPGRADE_COMMAND,
+                    &version::agent_version_label(self.agent_version_seen.as_deref())
+                        .unwrap_or_default(),
+                    &agent_target,
+                    &command,
+                    version::AGENT_UPGRADE_JOURNAL_COMMAND,
                 ],
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(text).small().color(w::warn()));
+                if ui
+                    .small_button(l10n::text(loc, Key::BtnCopy))
+                    .on_hover_text(l10n::text(loc, Key::HoverCopyCommand))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(command.clone());
+                }
                 if ui.small_button(l10n::text(loc, Key::BtnDismiss)).clicked() {
                     // Keyed by the normalized version so the same build is not
                     // re-announced after a restart, whichever way its raw
@@ -4895,6 +5382,10 @@ impl App {
                     ));
                 }
             });
+            // Slice B (client half): the one-click push, desktop builds only.
+            // The Store package has no downloader, so it keeps the notice.
+            #[cfg(not(feature = "store"))]
+            self.agent_upgrade_controls(ui);
             ui.add_space(4.0);
         }
         // Connection-time guidance for the token this tab can overwrite: the
@@ -5058,6 +5549,16 @@ impl App {
         }
         if url_changed {
             self.forget_probe_green(&old_url);
+            // An edited address is a different endpoint under the same source
+            // name, so everything admitted for the old one is stale: bump the
+            // selection generation and drop the push state before the session
+            // re-binds. Without this, an in-flight push or a mirrored metric
+            // for the old address could apply to the new one. The push state
+            // itself is compiled out of Store builds, so only the generation
+            // is unconditional.
+            self.selection_generation.fetch_add(1, Ordering::SeqCst);
+            #[cfg(not(feature = "store"))]
+            self.agent_upgrade.deselect();
         }
         if let Err(e) = store::save_config(&self.cfg) {
             self.settings_msg = Some(l10n::fmt(loc, Key::ConfigNotSaved, &[&e.to_string()]));
@@ -5492,6 +5993,7 @@ mod tests {
                         cpu_model: Some("Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz".into()),
                         agent_version: Some("0.2.8".into()),
                         boot_nonce: Some("00112233445566778899aabbccddeeff".into()),
+                        arch: Some("x86_64".into()),
                     },
                     recv_ms: t + 3,
                 },
@@ -7447,6 +7949,713 @@ mod tests {
         assert_eq!(app.cfg.agent_update_dismissed, "v0.2.8");
     }
 
+    // ------------------------------------------- pushed upgrade (0.5.1) ---
+
+    /// A host that reports `agent_version`/`arch` as a 0.5.1 host would (the
+    /// first release with the upgrade endpoint), and an updater that has
+    /// fetched `target`.
+    #[cfg(not(feature = "store"))]
+    fn pushable_app(target: &str) -> App {
+        let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        // Bind the mirrored state and the push machine to the selected source,
+        // exactly as `start_client` does on a real session start.
+        app.bind_observations();
+        fake_state(&app, client::now_ms());
+        app.update.test_set_status(UpdateStatus::UpToDate {
+            version: target.into(),
+        });
+        app.absorb_update_status();
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            let m = s.metrics.as_mut().unwrap();
+            m.agent_version = Some("0.5.1".into());
+            m.arch = Some("x86_64".into());
+            m.boot_nonce = Some("nonce-a".into());
+        }
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        app
+    }
+
+    /// Slice A: the target comes from the release the updater fetched, and the
+    /// notice names it and pins the command to it.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn the_notice_names_the_release_target_and_pins_the_command() {
+        let mut app = pushable_app("v0.5.2");
+        assert_eq!(app.agent_target(), "v0.5.2");
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("behind EbbTop v0.5.2"),
+            "target not named: {all}"
+        );
+        assert!(
+            all.contains("--version v0.5.2"),
+            "the copied command is not pinned to the target: {all}"
+        );
+        assert!(
+            all.contains("journalctl --user -u ebbtop-agent.service"),
+            "the notice does not keep the journal command: {all}"
+        );
+        // The push is offered for this host: 0.5.1, x86_64, behind the target.
+        assert!(
+            all.contains("Send package to host"),
+            "no push control: {all}"
+        );
+        // A target that is only this build still compares against this build.
+        let mut bare = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
+        assert_eq!(bare.agent_target(), version::current_version());
+        bare.absorb_update_status();
+        assert_eq!(bare.agent_target(), version::current_version());
+    }
+
+    /// The two directions of the target-vs-client comparison, drawn: a host at
+    /// the target is quiet even though this build is older, and a host behind a
+    /// newer target is flagged even though it is ahead of this build.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn the_notice_follows_the_release_target_not_the_client() {
+        // This build is 0.5.0; the release is 0.5.1; the host runs 0.5.1.
+        let mut app = pushable_app("v0.5.1");
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            s.metrics.as_mut().unwrap().agent_version = Some("0.5.1".into());
+        }
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            !all.contains("behind EbbTop"),
+            "a host at the target raised the notice: {all}"
+        );
+        // A host ahead of this client but behind the release: flagged too.
+        let mut app = pushable_app("v0.6.0");
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("behind EbbTop v0.6.0"),
+            "a host behind the target was not flagged: {all}"
+        );
+    }
+
+    /// Admit a push on the selected host without the network phase, so a test
+    /// can drive the state machine (the real `begin_agent_upgrade` spawns the
+    /// verified-download thread).
+    #[cfg(not(feature = "store"))]
+    fn admit(app: &mut App, from: &str, target: &str) -> bool {
+        app.agent_upgrade.begin(from, target, Some("nonce-a"))
+    }
+
+    /// Each of the five client states, drawn from the real state machine.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn each_pushed_upgrade_state_is_reported() {
+        let now = client::now_ms();
+        // in-flight
+        let mut app = pushable_app("v0.5.2");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("sending the verified package"),
+            "in-flight state missing: {all}"
+        );
+
+        // upgrading (202 accepted)
+        let mut app = pushable_app("v0.5.2");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), now);
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("upgrading; watching the host for 180 s"),
+            "upgrading state missing: {all}"
+        );
+
+        // confirmed
+        let mut app = pushable_app("v0.5.2");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), now);
+        assert!(
+            app.agent_upgrade
+                .observe(Some("0.5.2"), Some("nonce-b"), now + 4_000)
+        );
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("agent 0.5.1 -> 0.5.2 confirmed"),
+            "confirmed state missing: {all}"
+        );
+
+        // restarted on the previous version: nonce changed, old build
+        let mut app = pushable_app("v0.5.2");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), now);
+        assert!(
+            app.agent_upgrade
+                .observe(Some("0.5.1"), Some("nonce-b"), now + 4_000)
+        );
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains(
+                "the host restarted on the previous version; the installer's account is in journalctl --user -u ebbtop-agent-upgrade"
+            ),
+            "restarted-on-previous state missing: {all}"
+        );
+
+        // unsupported: a named refusal that must not be retried
+        let mut app = pushable_app("v0.5.2");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(403, "read-only token scope"), now);
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("refused a pushed upgrade: read-only token scope"),
+            "unsupported state missing: {all}"
+        );
+        assert!(
+            !app.agent_upgrade.can_push(),
+            "an unsupported host must stay refused for the session"
+        );
+
+        // failed: a local failure (hash) with its reason
+        let mut app = pushable_app("v0.5.2");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .fail("hash mismatch for ebbtop-agent-linux-x86_64.tar.gz");
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("pushed upgrade failed: hash mismatch"),
+            "failed state missing: {all}"
+        );
+    }
+
+    /// The card's no-retry rule, at the surface: after a 404 the operator's
+    /// Send neither starts a worker nor reaches the agent again.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_404_leaves_one_attempt_for_the_session() {
+        let mut app = pushable_app("v0.5.2");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(404, ""), client::now_ms());
+        assert!(app.upgrade_rx.is_none());
+        // Clicking Send now must not spawn anything: the host has no route.
+        app.begin_agent_upgrade();
+        assert!(
+            app.upgrade_rx.is_none(),
+            "a 404 started a second request in the same session"
+        );
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("refused a pushed upgrade: agent has no upgrade endpoint"),
+            "the refusal is not reported: {all}"
+        );
+    }
+
+    /// Item 4 at the surface: a user-manager refusal (`501`) lands in the same
+    /// sticky unsupported state as `403`/`404`, while `500` stays retryable.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_manager_501_is_sticky_and_a_500_is_retryable_at_the_surface() {
+        let mut app = pushable_app("v0.5.2");
+        let selection = app.agent_upgrade.selection().cloned().unwrap();
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.upgrade_rx = Some((selection, rx));
+        tx.send(Ok(agent_upgrade::classify(501, "unsupported manager")))
+            .unwrap();
+        app.poll_agent_upgrade();
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("refused a pushed upgrade: unsupported manager"),
+            "the manager refusal is not reported: {all}"
+        );
+        assert!(
+            !app.agent_upgrade.can_push(),
+            "501 must be sticky for the session"
+        );
+
+        let mut app = pushable_app("v0.5.2");
+        let selection = app.agent_upgrade.selection().cloned().unwrap();
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.upgrade_rx = Some((selection, rx));
+        tx.send(Ok(agent_upgrade::classify(
+            500,
+            "upgrade unit did not start",
+        )))
+        .unwrap();
+        app.poll_agent_upgrade();
+        assert!(
+            app.agent_upgrade.can_push(),
+            "500 is an operational failure and stays retryable"
+        );
+    }
+
+    /// The state half of a picker switch: bump the selection generation,
+    /// re-bind every mirrored observation and the push machine to the newly
+    /// selected host, and reset the shared session state exactly as
+    /// `start_client` does. `use_active_source` adds only the network spawn,
+    /// which a headless test cannot make.
+    #[cfg(not(feature = "store"))]
+    fn switch_for_test(app: &mut App, idx: usize) {
+        app.cfg.active = idx;
+        app.selection_generation.fetch_add(1, Ordering::SeqCst);
+        app.bind_observations();
+        *app.shared.lock().unwrap() = State::default();
+    }
+
+    /// Overwrite the shared metrics frame a source would report.
+    #[cfg(not(feature = "store"))]
+    fn set_host_metrics(app: &App, version: &str, arch: Option<&str>, nonce: Option<&str>) {
+        let shared = app.shared();
+        let mut s = shared.lock().unwrap();
+        let m = s.metrics.as_mut().expect("fake_state seeded metrics");
+        m.agent_version = Some(version.into());
+        m.arch = arch.map(str::to_string);
+        m.boot_nonce = nonce.map(str::to_string);
+    }
+
+    /// C2, A -> B during a pending push: A's late `202` must not reconnect B,
+    /// move B's state, or leave a reply attached to B.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_pending_push_on_a_never_reconnects_b_after_a_switch() {
+        let mut app = pushable_app("v0.5.2");
+        app.cfg.active = 0; // host-lab is A
+        app.bind_observations();
+        set_host_metrics(&app, "0.5.1", Some("x86_64"), Some("nonce-a"));
+        let _ = render(&mut app, 1200.0, 1000.0);
+        let selection = app
+            .agent_upgrade
+            .selection()
+            .cloned()
+            .expect("A is selected");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.upgrade_rx = Some((selection, rx));
+        // The operator switches to B while A's push is in flight.
+        switch_for_test(&mut app, 1);
+        // A's accepted reply lands late.
+        tx.send(Ok(agent_upgrade::Reply::Accepted)).unwrap();
+        app.poll_agent_upgrade();
+        assert!(
+            !app.upgrade_reconnect,
+            "A's reply reconnected the host selected now"
+        );
+        assert_eq!(
+            app.agent_upgrade.phase(),
+            &agent_upgrade::Phase::Idle,
+            "A's reply moved B's state"
+        );
+        assert!(app.agent_upgrade.can_push());
+        assert!(app.upgrade_rx.is_none(), "the stale reply was not retired");
+    }
+
+    /// C2, B -> A during a pending push: the same rule in the other direction.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_pending_push_on_b_never_reconnects_a_after_a_switch() {
+        let mut app = pushable_app("v0.5.2"); // active is B ("lab")
+        let selection = app
+            .agent_upgrade
+            .selection()
+            .cloned()
+            .expect("B is selected");
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.upgrade_rx = Some((selection, rx));
+        switch_for_test(&mut app, 0);
+        tx.send(Ok(agent_upgrade::Reply::Accepted)).unwrap();
+        app.poll_agent_upgrade();
+        assert!(!app.upgrade_reconnect, "B's reply reconnected A");
+        assert_eq!(app.agent_upgrade.phase(), &agent_upgrade::Phase::Idle);
+        assert!(app.agent_upgrade.can_push());
+    }
+
+    /// C2: B's metrics never confirm or roll back A. After a switch the push
+    /// phase is idle, so even a frame that names A's old version under a new
+    /// nonce is not read as A's restart on the previous version.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn the_new_hosts_metrics_never_confirm_or_restart_the_old_host() {
+        let mut app = pushable_app("v0.5.2");
+        app.cfg.active = 0;
+        app.bind_observations();
+        set_host_metrics(&app, "0.5.1", Some("x86_64"), Some("nonce-a"));
+        let _ = render(&mut app, 1200.0, 1000.0);
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), client::now_ms());
+        switch_for_test(&mut app, 1);
+        // B reports A's old version under a changed nonce: not a restart.
+        app.agent_version_seen = Some("0.5.1".into());
+        app.agent_boot_nonce_seen = Some("nonce-b".into());
+        app.poll_agent_upgrade();
+        assert_eq!(
+            app.agent_upgrade.phase(),
+            &agent_upgrade::Phase::Idle,
+            "B's metrics restarted A on the previous version"
+        );
+        // B reports the target: not A's confirmation either.
+        app.agent_version_seen = Some("0.5.2".into());
+        app.poll_agent_upgrade();
+        assert_eq!(
+            app.agent_upgrade.phase(),
+            &agent_upgrade::Phase::Idle,
+            "B's metrics confirmed A"
+        );
+    }
+
+    /// One metrics frame carrying the fields the pushed upgrade mirrors
+    /// (version, arch, boot nonce), built through the real wire decode.
+    #[cfg(not(feature = "store"))]
+    fn metrics_event(version: &str, nonce: &str, recv_ms: u64) -> Event {
+        let m: Metrics = serde_json::from_value(serde_json::json!({
+            "sampled_at_ms": recv_ms,
+            "cpu_total": 0.0,
+            "cpu_per_core": [],
+            "mem_total": 0,
+            "mem_used": 0,
+            "swap_total": 0,
+            "swap_used": 0,
+            "hostname": "host-a",
+            "agent_version": version,
+            "boot_nonce": nonce,
+            "arch": "x86_64",
+        }))
+        .expect("metrics fixture");
+        Event::Metrics { m, recv_ms }
+    }
+
+    /// C2 residual at the production callback boundary. A frame delivered by a
+    /// task that started under an older selection generation is ignored, even
+    /// when it passed the cheap pre-check and waits for the state lock across
+    /// the switch. It therefore cannot confirm, restart-on-previous or price
+    /// the host selected now.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_metrics_callback_from_a_stale_generation_is_ignored() {
+        let mut app = pushable_app("v0.5.2");
+        app.cfg.active = 0;
+        app.bind_observations();
+        set_host_metrics(&app, "0.5.1", Some("x86_64"), Some("nonce-a"));
+        let _ = render(&mut app, 1200.0, 1000.0);
+        let shared = app.shared();
+        let stale = SessionSink {
+            shared: shared.clone(),
+            session_seq: app.session_seq.clone(),
+            selection_generation: app.selection_generation.clone(),
+            tag: SessionTag {
+                session: app.session_seq.load(Ordering::SeqCst),
+                generation: app.selection_generation.load(Ordering::SeqCst),
+            },
+        };
+        assert!(stale.is_current(), "the frame's session is not current");
+
+        // The interleaving the review found: the callback passes its cheap
+        // check, then the switch resets the shared state and bumps the
+        // generation while the callback waits for the lock.
+        let mut guard = shared.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker = {
+            let sink = stale.clone();
+            std::thread::spawn(move || {
+                assert!(sink.is_current(), "the frame never passed the pre-check");
+                started_tx.send(()).unwrap();
+                sink.publish(metrics_event("0.5.2", "nonce-a2", 2), 2)
+            })
+        };
+        started_rx.recv().unwrap();
+        *guard = State::default();
+        app.cfg.active = 1;
+        app.selection_generation.fetch_add(1, Ordering::SeqCst);
+        app.bind_observations();
+        drop(guard);
+        assert!(
+            !worker.join().unwrap(),
+            "a stale-generation frame was published after the switch"
+        );
+        assert!(
+            shared.lock().unwrap().metrics.is_none(),
+            "a stale-generation frame became the new host's metrics"
+        );
+
+        // The new host is mid-upgrade; the dropped frame had claimed the
+        // target version, so a frame that leaked through would confirm it.
+        // Its nonce matches the admission baseline, so this is a slow upgrade,
+        // not a restart.
+        let current = SessionSink {
+            shared: shared.clone(),
+            session_seq: app.session_seq.clone(),
+            selection_generation: app.selection_generation.clone(),
+            tag: SessionTag {
+                session: app.session_seq.load(Ordering::SeqCst),
+                generation: app.selection_generation.load(Ordering::SeqCst),
+            },
+        };
+        assert!(current.publish(metrics_event("0.5.1", "nonce-a", 2), 2));
+        let _ = render(&mut app, 1200.0, 1000.0);
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        app.agent_upgrade
+            .replied(agent_upgrade::classify(202, ""), client::now_ms());
+        let _ = render(&mut app, 1200.0, 1000.0);
+        assert_eq!(
+            app.agent_version_seen.as_deref(),
+            Some("0.5.1"),
+            "a stale frame priced the selected host"
+        );
+        assert!(
+            matches!(
+                app.agent_upgrade.phase(),
+                agent_upgrade::Phase::Upgrading { .. }
+            ),
+            "a stale frame confirmed or restarted the selected host: {:?}",
+            app.agent_upgrade.phase()
+        );
+
+        // The current generation's callback is published normally: this is
+        // the control that the guard is a generation check, not a blanket
+        // refusal.
+        assert!(current.publish(metrics_event("0.5.2", "nonce-b2", 3), 3));
+        let _ = render(&mut app, 1200.0, 1000.0);
+        assert_eq!(app.agent_version_seen.as_deref(), Some("0.5.2"));
+        assert!(
+            matches!(
+                app.agent_upgrade.phase(),
+                agent_upgrade::Phase::Confirmed { .. }
+            ),
+            "the current generation's frame did not confirm: {:?}",
+            app.agent_upgrade.phase()
+        );
+    }
+
+    /// C2: A's late `404` is kept for exactly A's selection and never
+    /// suppresses B. A re-selection of the same source is a new generation, so
+    /// the earlier refusal does not suppress that fresh attempt either.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_late_404_from_the_old_host_does_not_suppress_the_selected_one() {
+        let mut app = pushable_app("v0.5.2");
+        app.cfg.active = 0;
+        app.bind_observations();
+        set_host_metrics(&app, "0.5.1", Some("x86_64"), Some("nonce-a"));
+        let _ = render(&mut app, 1200.0, 1000.0);
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        let selection = app.agent_upgrade.selection().cloned().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.upgrade_rx = Some((selection.clone(), rx));
+        switch_for_test(&mut app, 1);
+        tx.send(Ok(agent_upgrade::Reply::Unsupported {
+            reason: "agent has no upgrade endpoint".into(),
+        }))
+        .unwrap();
+        app.poll_agent_upgrade();
+        assert_eq!(app.agent_upgrade.phase(), &agent_upgrade::Phase::Idle);
+        assert!(
+            app.agent_upgrade.can_push(),
+            "A's 404 suppressed the host selected now"
+        );
+        assert_eq!(
+            app.agent_upgrade.refusal_for(&selection),
+            Some("agent has no upgrade endpoint"),
+            "the refusal was not kept for the selection that sent it"
+        );
+        // Back to A under a new generation: the earlier refusal stays with
+        // the earlier epoch, so this is a fresh, pushable attempt.
+        switch_for_test(&mut app, 0);
+        assert_eq!(
+            app.agent_upgrade.phase(),
+            &agent_upgrade::Phase::Idle,
+            "the earlier generation's 404 survived the re-selection"
+        );
+        assert!(
+            app.agent_upgrade.can_push(),
+            "the earlier generation's 404 suppressed a fresh attempt"
+        );
+        assert_eq!(
+            app.agent_upgrade
+                .refusal_for(app.agent_upgrade.selection().unwrap()),
+            None
+        );
+    }
+
+    /// C2, picker frame: after selecting B, Settings must not show A's
+    /// mirrored version/arch and Send must not dispatch to B on A's data.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn settings_never_shows_or_dispatches_the_previous_hosts_data() {
+        let mut app = pushable_app("v0.5.2");
+        app.cfg.active = 0;
+        app.bind_observations();
+        set_host_metrics(&app, "0.5.1", Some("x86_64"), Some("nonce-a"));
+        let before = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            before.contains("behind EbbTop v0.5.2"),
+            "the old host's notice is missing: {before}"
+        );
+        assert!(
+            before.contains("Send package to host"),
+            "the old host's push control is missing: {before}"
+        );
+        // The frame the picker switches to B. Settings draws after the
+        // switch, so this is exactly what the operator sees next.
+        switch_for_test(&mut app, 1);
+        let after = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            !after.contains("behind EbbTop"),
+            "A's mirrored version survived the switch: {after}"
+        );
+        assert!(
+            !after.contains("Send package to host"),
+            "Send was offered for B on A's data: {after}"
+        );
+        assert!(
+            after.contains("source: lab"),
+            "Settings does not name the newly selected host: {after}"
+        );
+        assert!(
+            !after.contains("0.5.1"),
+            "A's mirrored version is still on screen: {after}"
+        );
+        // And clicking Send in that frame sends nothing.
+        app.begin_agent_upgrade();
+        assert!(
+            app.upgrade_rx.is_none(),
+            "a push was dispatched to B on A's mirrored data"
+        );
+    }
+
+    /// C2 control: an unchanged host still works. A reply admitted for the
+    /// selected host reconnects it and the target version confirms it.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn an_unchanged_host_still_reconnects_and_confirms() {
+        let mut app = pushable_app("v0.5.2");
+        let selection = app.agent_upgrade.selection().cloned().unwrap();
+        assert!(admit(&mut app, "0.5.1", "v0.5.2"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.upgrade_rx = Some((selection, rx));
+        tx.send(Ok(agent_upgrade::Reply::Accepted)).unwrap();
+        app.poll_agent_upgrade();
+        assert!(app.upgrade_reconnect, "a current 202 must reconnect");
+        assert!(matches!(
+            app.agent_upgrade.phase(),
+            agent_upgrade::Phase::Upgrading { .. }
+        ));
+        assert!(app.agent_upgrade.observe(
+            Some("0.5.2"),
+            Some("nonce-b"),
+            client::now_ms() + 4_000
+        ));
+        assert!(matches!(
+            app.agent_upgrade.phase(),
+            agent_upgrade::Phase::Confirmed { .. }
+        ));
+    }
+
+    /// C2: the catch-up watch is part of the observation set, so A's "behind"
+    /// state is dropped when the operator selects B; B's frames cannot log a
+    /// catch-up for A.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_source_switch_drops_the_old_hosts_catch_up_watch() {
+        let mut app = pushable_app("v0.5.2");
+        app.cfg.active = 0;
+        app.bind_observations();
+        set_host_metrics(&app, "0.5.1", Some("x86_64"), Some("nonce-a"));
+        let _ = render(&mut app, 1200.0, 1000.0);
+        assert_eq!(
+            app.agent_notice_watch.waiting_on(),
+            Some("0.5.1"),
+            "A was not being watched while behind"
+        );
+        switch_for_test(&mut app, 1);
+        assert_eq!(
+            app.agent_notice_watch.waiting_on(),
+            None,
+            "A's catch-up state followed the selection"
+        );
+    }
+
+    /// Slice A item 4, proven at the surface: while a host is behind the
+    /// target the notice stands and nothing is logged; the frame it reaches the
+    /// target the notice is gone and exactly one line records the pair.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn the_notice_closes_its_loop_with_one_log_line() {
+        let dir = std::env::temp_dir().join(format!("ebbtop-agent-catchup-{}", std::process::id()));
+        let log = dir.join("ebbtop.log");
+        store::set_test_log(Some(log.clone()));
+        let mut app = pushable_app("v0.5.2");
+        // Behind the target: the notice stands, and the watch is waiting.
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            all.contains("behind EbbTop v0.5.2"),
+            "notice missing: {all}"
+        );
+        // The host catches up on the target release.
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            let m = s.metrics.as_mut().unwrap();
+            m.agent_version = Some("0.5.2".into());
+            m.arch = Some("x86_64".into());
+            m.boot_nonce = Some("nonce-b".into());
+        }
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert!(
+            !all.contains("behind EbbTop"),
+            "the notice survived the catch-up: {all}"
+        );
+        store::set_test_log(None);
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            written.matches("agent 0.5.1 -> 0.5.2").count(),
+            1,
+            "the catch-up line is not logged exactly once:\n{written}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host the push cannot serve keeps the notice and is offered no button:
+    /// an agent from before the endpoint, and a host that reports no arch.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn a_host_without_a_pushable_package_keeps_only_the_notice() {
+        for (agent, arch, needle) in [
+            ("0.4.4", Some("x86_64"), "predates the upgrade endpoint"),
+            ("0.5.1", None, "reports no architecture"),
+            (
+                "0.5.1",
+                Some("aarch64"),
+                "no agent package for linux/aarch64",
+            ),
+        ] {
+            let mut app = pushable_app("v0.5.2");
+            {
+                let shared = app.shared();
+                let mut s = shared.lock().unwrap();
+                let m = s.metrics.as_mut().unwrap();
+                m.agent_version = Some(agent.into());
+                m.arch = arch.map(str::to_string);
+            }
+            let all = joined(&render(&mut app, 1200.0, 1000.0));
+            assert!(
+                !all.contains("Send package to host"),
+                "{agent}/{arch:?}: offered a push that cannot work: {all}"
+            );
+            assert!(
+                all.contains(needle),
+                "{agent}/{arch:?}: the reason is missing: {all}"
+            );
+            assert!(
+                all.contains("behind EbbTop v0.5.2"),
+                "{agent}/{arch:?}: the notice must remain: {all}"
+            );
+        }
+    }
+
     // ------------------------------------------------------------ themes ---
 
     /// A temp dir standing in for `%APPDATA%/ebbtop`, removed on drop.
@@ -9005,6 +10214,7 @@ mod tests {
                         cpu_model: None,
                         agent_version: Some("0.2.8".into()),
                         boot_nonce: Some("00112233445566778899aabbccddeeff".into()),
+                        arch: Some("x86_64".into()),
                     },
                     recv_ms: t + 20,
                 },
@@ -10607,6 +11817,7 @@ mod tests {
                         disk_io: vec![],
                         agent_version: None,
                         boot_nonce: None,
+                        arch: None,
                     },
                     recv_ms: now,
                 },
@@ -11950,6 +13161,44 @@ mod tests {
     /// An upgrade keeps working: a credential stored by an earlier version is
     /// read back on launch, with no Test this session, and a Save that types
     /// nothing must not drop it.
+    #[test]
+    fn editing_the_address_bumps_the_selection_generation_and_drops_the_push() {
+        let (_creds, _dir) = isolated_state("address-bump");
+        let mut app = App::with(
+            two_source_cfg(),
+            Some(seed_token()),
+            TokenSource::Keyring,
+            None,
+        );
+        app.onboard = None;
+        let before = app.selection_generation.load(Ordering::SeqCst);
+        app.url_edit = "ws://10.9.9.9:45976/ws".to_string();
+        app.save_settings(&egui::Context::default());
+        let after = app.selection_generation.load(Ordering::SeqCst);
+        assert!(
+            after > before,
+            "an edited address must start a new selection generation"
+        );
+        let sel = app
+            .agent_upgrade
+            .selection()
+            .expect("the session re-binds to the edited address");
+        assert_eq!(
+            sel.generation, after,
+            "the push state must be bound to the new generation, not the old one"
+        );
+        assert_eq!(
+            sel.source,
+            agent_upgrade::SourceId::new("lab", "ws://10.9.9.9:45976/ws"),
+            "the push state must be bound to the edited address"
+        );
+        assert_eq!(
+            app.agent_upgrade.phase(),
+            &agent_upgrade::Phase::Idle,
+            "no push state survives an address edit"
+        );
+    }
+
     #[test]
     fn an_existing_stored_credential_survives_an_upgrade_and_a_blank_save() {
         let (creds, dir) = isolated_state("upgrade-cred");

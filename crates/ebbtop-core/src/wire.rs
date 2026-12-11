@@ -140,6 +140,12 @@ pub struct Metrics {
     /// discovery responder returns. A change means the agent restarted.
     #[serde(default)]
     pub boot_nonce: Option<String>,
+    /// ebbtop 0.5.1: the architecture the agent runs on
+    /// (`std::env::consts::ARCH`, e.g. "x86_64"). None from an agent that
+    /// predates the field, and the client then shows the upgrade notice
+    /// instead of guessing which agent package a host needs.
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -511,6 +517,29 @@ mod tests {
         assert_eq!(
             m.boot_nonce.as_deref(),
             Some("00112233445566778899aabbccddeeff")
+        );
+    }
+
+    /// 0.5.1: `arch` is the second additive identity field. An older agent
+    /// sends none (None), an older client ignores it, and a 0.5.1 agent
+    /// supplies `std::env::consts::ARCH`. The push refuses to guess when it
+    /// is absent.
+    #[test]
+    fn metrics_arch_is_additive() {
+        assert!(!METRICS.contains("arch"));
+        let legacy = decode_metrics(Frame::Text(METRICS)).unwrap();
+        assert_eq!(legacy.arch, None);
+
+        let explicit = METRICS.replace(r#""gpus":null}"#, r#""gpus":null,"arch":null}"#);
+        assert_eq!(decode_metrics(Frame::Text(&explicit)).unwrap().arch, None);
+
+        let patched = METRICS.replace(r#""gpus":null}"#, r#""gpus":null,"arch":"x86_64"}"#);
+        assert_eq!(
+            decode_metrics(Frame::Text(&patched))
+                .unwrap()
+                .arch
+                .as_deref(),
+            Some("x86_64")
         );
     }
 

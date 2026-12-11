@@ -15,6 +15,24 @@ pub const WINDOWS_ASSET: &str = "ebbtop.exe";
 pub const MACOS_ASSET: &str = "EbbTop.app.zip";
 /// Release asset carrying the checksums every download verifies against.
 pub const SUMS_ASSET: &str = "SHA256SUMS";
+/// Agent package for a Linux x86_64 host. The published set has no Linux
+/// arm64 package, so that host falls back to the operator's notice.
+pub const AGENT_LINUX_X86_64_ASSET: &str = "ebbtop-agent-linux-x86_64.tar.gz";
+
+/// Agent package a client may push to a host, by host platform and
+/// architecture, or `None` when 0.5.1 must not push one.
+///
+/// Only `linux`/`x86_64` is served: the macOS agent is a LaunchAgent with no
+/// transient-unit equivalent, so a pushed upgrade is refused there and the
+/// client falls back to the notice. `arch` is the additive metrics field
+/// (`std::env::consts::ARCH`); an older agent sends none, and the caller then
+/// passes no arch at all rather than guessing one — a wrong architecture is a
+/// package the host cannot run.
+pub fn agent_push_asset(platform: &str, arch: &str) -> Option<&'static str> {
+    let linux = platform.trim().eq_ignore_ascii_case("linux");
+    let x86_64 = arch.trim() == "x86_64";
+    (linux && x86_64).then_some(AGENT_LINUX_X86_64_ASSET)
+}
 
 /// One release artifact: filename plus its download URL, out of a
 /// `/releases/latest` body's `assets` array.
@@ -244,6 +262,54 @@ mod tests {
     fn hash_compare_ignores_case_and_whitespace() {
         assert!(hashes_match("  AB12cd  ", "ab12CD"));
         assert!(!hashes_match("ab12", "ab13"));
+    }
+
+    /// A push picks the agent package by platform *and* architecture: only
+    /// linux/x86_64 has a published package in 0.5.1, and anything else — a
+    /// macOS host, a Linux arm64 host, an architecture spelled differently —
+    /// answers `None` so the caller shows the notice instead of sending a
+    /// package the host cannot run.
+    #[test]
+    fn agent_push_asset_needs_linux_and_x86_64() {
+        assert_eq!(
+            agent_push_asset("linux", "x86_64"),
+            Some(AGENT_LINUX_X86_64_ASSET)
+        );
+        assert_eq!(
+            agent_push_asset("Linux", "x86_64"),
+            Some(AGENT_LINUX_X86_64_ASSET)
+        );
+        // Platform strings the client cannot vouch for, and architectures with
+        // no published package.
+        for (platform, arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("darwin", "aarch64"),
+            ("windows", "x86_64"),
+            ("linux", "aarch64"),
+            ("linux", "arm64"),
+            ("linux", "i686"),
+            ("linux", ""),
+            ("", "x86_64"),
+            ("linux", "x86_64 "),
+        ] {
+            if (platform, arch) == ("linux", "x86_64 ") {
+                // Surrounding whitespace on the arch is tolerated, not guessed
+                // around: it is the same architecture.
+                assert_eq!(
+                    agent_push_asset(platform, arch),
+                    Some(AGENT_LINUX_X86_64_ASSET)
+                );
+                continue;
+            }
+            assert_eq!(
+                agent_push_asset(platform, arch),
+                None,
+                "{platform:?}/{arch:?} must not select an agent package"
+            );
+        }
+        // The published name is the one the release pipeline enforces.
+        assert_eq!(AGENT_LINUX_X86_64_ASSET, "ebbtop-agent-linux-x86_64.tar.gz");
     }
 
     #[test]

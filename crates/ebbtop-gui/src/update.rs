@@ -8,11 +8,11 @@
 //! 60/hour unauthenticated budget did exactly that). A failed check is
 //! a quiet status-bar note + log line; the next check runs at the next
 //! interval. Accepting records the approved version; `download_verified`
-//! streams the asset to `<dest>.tmp`, hash-checks it against `SHA256SUMS`,
-//! and renames on success. Windows apply spawns the installer detached
-//! (the caller then quits); macOS apply unzips the staged bundle
-//! alongside, swaps it in keeping a `.bak` copy, and relaunches with
-//! `open` (the caller then quits).
+//! streams the asset to a privately created temp file next to `<dest>`,
+//! hash-checks it against `SHA256SUMS`, and renames on success. Windows apply
+//! spawns the installer detached (the caller then quits); macOS apply unzips
+//! the staged bundle alongside, swaps it in keeping a `.bak` copy, and
+//! relaunches with `open` (the caller then quits).
 
 // The apply helpers below are Windows/macOS paths, cfg-selected at their call
 // sites in app.rs; on a Linux dev build they are intentionally dead.
@@ -478,12 +478,58 @@ pub fn app_bundle_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {
         .map(|a| a.to_path_buf())
 }
 
-/// Sibling temp path for a verified download: `<dest>.tmp` in the same
-/// directory, so the final rename is atomic.
-fn download_tmp_path(dest: &std::path::Path) -> std::path::PathBuf {
-    let mut tmp = dest.as_os_str().to_owned();
-    tmp.push(".tmp");
-    std::path::PathBuf::from(tmp)
+/// Sibling temp path for a verified download: an exclusively created file in
+/// the destination's own directory, so the final rename is atomic and no other
+/// process can have placed (or raced us to) the name.
+///
+/// C1: the old predictable `<dest>.tmp` let another local user pre-create the
+/// path (or a symlink at it) and have their bytes renamed into `dest`. The
+/// name now carries the pid, a process-wide sequence, and a timestamp, and
+/// `create_new(true)` makes the kernel refuse an existing name outright, so
+/// the file this download writes is a file nobody else can have opened.
+#[cfg(unix)]
+const OWNED_TEMP_MODE: u32 = 0o600;
+
+fn create_owned_temp(
+    dest: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let base = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(
+            ".{base}.{}.{seq}.{nanos}.{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(OWNED_TEMP_MODE);
+        }
+        match opts.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("download temp in {}: {e}", dir.to_string_lossy()));
+            }
+        }
+    }
+    Err("download: could not create a private temporary file".into())
 }
 
 /// URL with any `?query` dropped. Update artifacts are public, but callers
@@ -506,9 +552,10 @@ fn download_client() -> Result<reqwest::blocking::Client, String> {
 /// `asset` line of the `SHA256SUMS` text at `sums_url`, and move it to
 /// `dest` (spec design, section 2).
 ///
-/// Bytes stream to `<dest>.tmp` with cumulative byte counts on `progress`
-/// (a dropped receiver is not an error); the hash is computed over the
-/// stream and compared before anything touches `dest`. Any failure —
+/// Bytes stream to a privately created temp file next to `<dest>` with
+/// cumulative byte counts on `progress` (a dropped receiver is not an error);
+/// the hash is computed over the stream and compared before anything touches
+/// `dest`. Any failure —
 /// sums fetch, missing sums line, transport abort, hash mismatch, rename —
 /// deletes the partial and returns an error that never contains a URL
 /// query (where tokens travel).
@@ -519,11 +566,31 @@ pub fn download_verified(
     dest: &std::path::Path,
     progress: &mpsc::Sender<u64>,
 ) -> Result<(), String> {
-    let tmp = download_tmp_path(dest);
-    let result = download_verified_inner(url, sums_url, asset, &tmp, progress);
+    download_verified_hash(url, sums_url, asset, dest, progress).map(|_| ())
+}
+
+/// Same verified download, returning the hex SHA-256 the bytes actually had.
+///
+/// A caller that must state the digest to somebody else (the pushed agent
+/// upgrade sends it as `X-Ebbtop-Sha256`) gets it from the one place that
+/// verified it, so there is no second hasher and no second read of the file to
+/// disagree with the check that was just made.
+pub fn download_verified_hash(
+    url: &str,
+    sums_url: &str,
+    asset: &str,
+    dest: &std::path::Path,
+    progress: &mpsc::Sender<u64>,
+) -> Result<String, String> {
+    let (tmp, mut file) = create_owned_temp(dest)?;
+    let result = download_verified_inner(url, sums_url, asset, &mut file, progress);
+    // Close before the rename: Windows refuses to replace a file that is still
+    // open, and the partial is removed on error either way.
+    drop(file);
     match result {
-        Ok(()) => {
-            std::fs::rename(&tmp, dest).map_err(|e| format!("download {}: {e}", scrub_url(url)))
+        Ok(digest) => {
+            std::fs::rename(&tmp, dest).map_err(|e| format!("download {}: {e}", scrub_url(url)))?;
+            Ok(digest)
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -532,16 +599,38 @@ pub fn download_verified(
     }
 }
 
+/// Same verified download, but the verified bytes themselves are returned
+/// instead of a path: the caller gets the exact buffer whose SHA-256 matched the
+/// trusted `SHA256SUMS` line, so there is no verify-then-reopen handoff.
+///
+/// This is the pushed agent upgrade's path (C1): the POST body is this vector,
+/// not a pathname another process could have replaced between the check and the
+/// request. It shares [`download_verified_inner`]'s single hasher and the one
+/// `SHA256SUMS` parse in `ebbtop_core::update`; it is not a second downloader.
+pub fn download_verified_buffer(
+    url: &str,
+    sums_url: &str,
+    asset: &str,
+    progress: &mpsc::Sender<u64>,
+) -> Result<(Vec<u8>, String), String> {
+    let mut bytes = Vec::new();
+    let digest = download_verified_inner(url, sums_url, asset, &mut bytes, progress)?;
+    Ok((bytes, digest))
+}
+
+/// One verified-download implementation: the bytes are streamed once, sunk
+/// (to a file or to memory), and hashed in the same pass. Any failure leaves
+/// nothing behind in the sink the caller can use.
 fn download_verified_inner(
     url: &str,
     sums_url: &str,
     asset: &str,
-    tmp: &std::path::Path,
+    sink: &mut dyn std::io::Write,
     progress: &mpsc::Sender<u64>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use ebbtop_core::update::{find_hash_for_asset, hashes_match};
     use sha2::Digest;
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let client = download_client()?;
     let sums = client
@@ -561,8 +650,6 @@ fn download_verified_inner(
         .map_err(|e| format!("download {}: {e}", scrub_url(url)))?
         .error_for_status()
         .map_err(|e| format!("download {}: {e}", scrub_url(url)))?;
-    let mut file =
-        std::fs::File::create(tmp).map_err(|e| format!("download {}: {e}", scrub_url(url)))?;
     let mut hasher = sha2::Sha256::new();
     let mut done: u64 = 0;
     let mut chunk = [0u8; 65536];
@@ -573,15 +660,14 @@ fn download_verified_inner(
         if n == 0 {
             break;
         }
-        file.write_all(&chunk[..n])
+        sink.write_all(&chunk[..n])
             .map_err(|e| format!("download {}: {e}", scrub_url(url)))?;
         hasher.update(&chunk[..n]);
         done += n as u64;
         let _ = progress.send(done);
     }
-    file.flush()
+    sink.flush()
         .map_err(|e| format!("download {}: {e}", scrub_url(url)))?;
-    drop(file);
     let digest = hasher.finalize();
     let mut actual = String::with_capacity(64);
     for b in digest.iter() {
@@ -590,7 +676,7 @@ fn download_verified_inner(
     if !hashes_match(&expected, &actual) {
         return Err(format!("hash mismatch for {asset} from {}", scrub_url(url)));
     }
-    Ok(())
+    Ok(actual)
 }
 
 /// Startup shortcut name managed by `deploy/windows/install.ps1`.
@@ -1590,5 +1676,66 @@ mod tests {
         )
         .expect_err("truncated download must fail");
         assert!(dir_entries(&dir).is_empty(), "partial download removed");
+    }
+
+    /// C1: the bytes handed to the request verifier are the bytes the one
+    /// hasher checked. The buffer path writes nothing to disk, so it cannot be
+    /// a second, unchecked read of a pathname.
+    #[test]
+    fn the_verified_buffer_is_the_hashed_bytes() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/ebbtop.exe".to_string(), FIXTURE_BYTES.to_vec());
+        routes.insert(
+            "/SHA256SUMS".to_string(),
+            format!("{FIXTURE_SHA256}  ebbtop.exe\n").into_bytes(),
+        );
+        let base = loopback_server(routes, None, 2);
+        let (tx, _rx) = mpsc::channel();
+        let (bytes, digest) = download_verified_buffer(
+            &format!("{base}/ebbtop.exe"),
+            &format!("{base}/SHA256SUMS"),
+            "ebbtop.exe",
+            &tx,
+        )
+        .expect("verified buffer");
+        assert_eq!(
+            bytes, FIXTURE_BYTES,
+            "returned buffer differs from the body"
+        );
+        assert_eq!(digest, FIXTURE_SHA256, "digest is not the verified one");
+    }
+
+    /// C1: a planted file at the old predictable `<dest>.tmp` name cannot be
+    /// picked up, truncated, or renamed into the destination: the temp this
+    /// download uses is a fresh exclusively-created name of its own.
+    #[test]
+    fn the_download_temp_never_reuses_a_planted_predictable_path() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/ebbtop.exe".to_string(), FIXTURE_BYTES.to_vec());
+        routes.insert(
+            "/SHA256SUMS".to_string(),
+            format!("{FIXTURE_SHA256}  ebbtop.exe\n").into_bytes(),
+        );
+        let base = loopback_server(routes, None, 2);
+        let dir = scratch_dir("planted");
+        let dest = dir.join("ebbtop.exe");
+        let planted = dir.join("ebbtop.exe.tmp");
+        std::fs::write(&planted, b"ATTACKER-BYTES").expect("plant the old temp path");
+        let (tx, _rx) = mpsc::channel();
+        download_verified(
+            &format!("{base}/ebbtop.exe"),
+            &format!("{base}/SHA256SUMS"),
+            "ebbtop.exe",
+            &dest,
+            &tx,
+        )
+        .expect("good download verifies");
+        assert_eq!(std::fs::read(&dest).expect("dest"), FIXTURE_BYTES);
+        assert_eq!(
+            std::fs::read(&planted).expect("planted file"),
+            b"ATTACKER-BYTES",
+            "the planted path was opened or rewritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
