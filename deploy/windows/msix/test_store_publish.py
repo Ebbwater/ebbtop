@@ -578,7 +578,10 @@ class PublishTests(unittest.TestCase):
             "if sub == 'submission' and action == 'get':\n"
             "    stale = os.environ.get('FAKE_GET_STALE') == '1'\n"
             "    source = fixture if stale or not state.exists() else state\n"
-            "    print(source.read_text(encoding='utf-8'))\n"
+            # Write UTF-8 bytes: a Windows console codepage (cp1252) cannot
+            # encode the zh listing text print() would emit. The wrapper
+            # decodes CLI output as UTF-8, as it does for the real CLI.
+            "    sys.stdout.buffer.write(source.read_bytes() + b'\\n')\n"
             "elif sub == 'submission' and action == 'update':\n"
             "    if len(sys.argv) < 5:\n"
             "        print('update without a JSON argument', file=sys.stderr)\n"
