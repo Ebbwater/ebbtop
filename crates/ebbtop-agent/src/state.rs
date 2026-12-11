@@ -327,16 +327,14 @@ impl AppState {
         let Some(t) = presented.filter(|t| !t.is_empty()) else {
             return OperatorAuth::Missing;
         };
-        // Fail closed when the store exists but cannot be read: the whole point
-        // of this decision is to prove the token is not paired, and an
-        // unreadable store cannot prove it. Reading it as empty would let a
-        // credential configured in both stores inherit operator scope.
-        if self.pairing.clients_unreadable() {
-            return OperatorAuth::ReadOnly;
-        }
-        // Read the paired store once: both "is it paired" and "is the operator
-        // token also paired" come from the same snapshot.
-        let paired = self.pairing.authenticate(t).is_some();
+        // One read, and a store that cannot be read fails closed: the whole
+        // point of this decision is to prove the token is not paired, which an
+        // unreadable store cannot do. Two reads would leave a window in which
+        // the second one fails and the caller silently falls back to empty.
+        let paired = match self.pairing.authenticate_checked(t) {
+            Ok(scope) => scope.is_some(),
+            Err(crate::pairing::StoreUnreadable) => return OperatorAuth::ReadOnly,
+        };
         let operator = self
             .auth_token
             .as_deref()

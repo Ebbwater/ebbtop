@@ -817,10 +817,20 @@ impl Drop for StagedTree {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
                 Err(_) if attempt < 4 => std::thread::sleep(std::time::Duration::from_millis(20)),
                 Err(e) => {
-                    if let Some(parent) = self.dir.parent() {
-                        let _ = std::fs::write(
+                    // The marker is the only durable record that a tree
+                    // survived. If it cannot be written, say so: a silent
+                    // failure here is exactly the state the reviewer rejected.
+                    let recorded = match self.dir.parent() {
+                        Some(parent) => std::fs::write(
                             parent.join(CLEANUP_FAILED_MARKER),
                             self.dir.to_string_lossy().as_bytes(),
+                        )
+                        .is_ok(),
+                        None => false,
+                    };
+                    if !recorded {
+                        eprintln!(
+                            "ebbtop-agent: agent-upgrade: staging cleanup marker could not be written"
                         );
                     }
                     eprintln!("ebbtop-agent: agent-upgrade: staging cleanup failed: {e}");
@@ -922,15 +932,26 @@ pub fn stage(
     // marker. Clear it only once the tree it names is really gone; staging
     // over a tree we could not delete is what this refuses.
     let marker = updates.join(CLEANUP_FAILED_MARKER);
-    if let Ok(text) = std::fs::read_to_string(&marker) {
-        let leftover = std::path::PathBuf::from(text.trim());
-        if leftover.starts_with(state_dir) {
+    match std::fs::read_to_string(&marker) {
+        // No marker: the normal case.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // A marker that exists but cannot be read is not "no marker": we
+        // cannot prove the tree is gone, so refuse.
+        Err(_) => return Err(Refusal::Staging),
+        Ok(text) => {
+            let leftover = std::path::PathBuf::from(text.trim());
+            // A marker naming anything outside the state tree is not ours.
+            if !leftover.starts_with(state_dir) {
+                return Err(Refusal::Staging);
+            }
             let _ = std::fs::remove_dir_all(&leftover);
+            if leftover.exists() {
+                return Err(Refusal::Staging);
+            }
+            // The marker may only go once the tree it names is really gone, and
+            // a marker that cannot be removed is an unknown state.
+            std::fs::remove_file(&marker).map_err(|_| Refusal::Staging)?;
         }
-        if leftover.exists() {
-            return Err(Refusal::Staging);
-        }
-        let _ = std::fs::remove_file(&marker);
     }
     // Check the chain above the staging directory before this request touches
     // anything inside it. `check_private_dir` just made `updates/` 0700, so it
