@@ -77,9 +77,6 @@ pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 /// cap is reframing work nobody asked for, so the padding is bounded rather
 /// than merely "zero".
 pub const MAX_FRAMING_PADDING: u64 = 64 * 1024;
-/// Left in `updates/` when a staged tree could not be removed. The next
-/// admission clears it, or refuses while the tree it names still exists.
-pub const CLEANUP_FAILED_MARKER: &str = ".cleanup-failed";
 
 /// Exactly the members `deploy/bootstrap/ebbtop-install.sh` and
 /// `deploy/install-agent.sh` accept for the Linux package.
@@ -808,31 +805,18 @@ impl Drop for StagedTree {
         if !self.armed {
             return;
         }
-        // Never release admission silently with the tree still on disk: retry
-        // the removal, and if it still fails leave a marker that the next
-        // admission must clear (or refuse) before it stages anything.
+        // Retry, then say so. A tree that survives this is inert: it lives
+        // under `updates/`, carries no authority, and is never executed. The
+        // next admission removes it before staging, and refuses if it cannot,
+        // so nothing is ever staged over it. There is deliberately no marker
+        // file: a path recorded on disk and acted on later is a traversal and
+        // existence-ambiguity surface for no gain.
         for attempt in 0..5u32 {
             match std::fs::remove_dir_all(&self.dir) {
                 Ok(()) => return,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
                 Err(_) if attempt < 4 => std::thread::sleep(std::time::Duration::from_millis(20)),
                 Err(e) => {
-                    // The marker is the only durable record that a tree
-                    // survived. If it cannot be written, say so: a silent
-                    // failure here is exactly the state the reviewer rejected.
-                    let recorded = match self.dir.parent() {
-                        Some(parent) => std::fs::write(
-                            parent.join(CLEANUP_FAILED_MARKER),
-                            self.dir.to_string_lossy().as_bytes(),
-                        )
-                        .is_ok(),
-                        None => false,
-                    };
-                    if !recorded {
-                        eprintln!(
-                            "ebbtop-agent: agent-upgrade: staging cleanup marker could not be written"
-                        );
-                    }
                     eprintln!("ebbtop-agent: agent-upgrade: staging cleanup failed: {e}");
                     return;
                 }
@@ -928,35 +912,13 @@ pub fn stage(
 
     let updates = state_dir.join(UPDATES_DIR);
     ensure_private_dir(&updates)?;
-    // A previous request whose cleanup could not remove its tree left this
-    // marker. Clear it only once the tree it names is really gone; staging
-    // over a tree we could not delete is what this refuses.
-    let marker = updates.join(CLEANUP_FAILED_MARKER);
-    match std::fs::read_to_string(&marker) {
-        // No marker: the normal case.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        // A marker that exists but cannot be read is not "no marker": we
-        // cannot prove the tree is gone, so refuse.
-        Err(_) => return Err(Refusal::Staging),
-        Ok(text) => {
-            let leftover = std::path::PathBuf::from(text.trim());
-            // A marker naming anything outside the state tree is not ours.
-            if !leftover.starts_with(state_dir) {
-                return Err(Refusal::Staging);
-            }
-            let _ = std::fs::remove_dir_all(&leftover);
-            if leftover.exists() {
-                return Err(Refusal::Staging);
-            }
-            // The marker may only go once the tree it names is really gone, and
-            // a marker that cannot be removed is an unknown state.
-            std::fs::remove_file(&marker).map_err(|_| Refusal::Staging)?;
-        }
-    }
     // Check the chain above the staging directory before this request touches
     // anything inside it. `check_private_dir` just made `updates/` 0700, so it
     // carries the agent's uid and can serve as the reference.
     check_custody(&updates, state_dir)?;
+    // A tree left behind by a failed cleanup is this request's to remove: the
+    // staging name is fixed, so a leftover can only be this target's own. If it
+    // cannot be removed, refuse rather than stage over it.
     if staging.exists() {
         std::fs::remove_dir_all(staging).map_err(|_| Refusal::Staging)?;
     }
@@ -2057,45 +2019,38 @@ mod tests {
     // --------------------------------------------------------------- archives
 
     #[test]
-    fn a_leftover_that_could_not_be_removed_refuses_until_it_is_gone() {
+    fn a_leftover_that_cannot_be_removed_refuses_until_it_is_gone() {
         let dir = tmp();
         let pkg = Pkg::new("0.5.9");
-        // What a failed cleanup leaves behind: a marker naming a tree that is
-        // still there. A regular file is the smallest stand-in for a tree that
+        // A tree that survived a failed cleanup is found by its fixed staging
+        // name. A regular file is the smallest stand-in for something
         // `remove_dir_all` cannot delete, which is the case that must refuse.
         let updates = dir.path().join(UPDATES_DIR);
         std::fs::create_dir_all(&updates).unwrap();
         // Production creates this directory 0700; a plain create_dir_all lets
         // it inherit the temp dir's group-writable ACL, which the custody rule
-        // correctly refuses before this test can reach the marker.
+        // correctly refuses before this test reaches the leftover.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&updates, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let leftover = updates.join("staging-old");
+        let leftover = updates.join("staging-0.5.9");
         std::fs::write(&leftover, b"not a directory").unwrap();
-        std::fs::write(
-            updates.join(CLEANUP_FAILED_MARKER),
-            leftover.to_string_lossy().as_bytes(),
-        )
-        .unwrap();
 
         assert!(matches!(
             stage_into(dir.path(), &pkg.bytes(), "0.5.9"),
             Err(Refusal::Staging)
         ));
         assert!(
-            updates.join(CLEANUP_FAILED_MARKER).exists(),
-            "the marker must survive while the tree it names does"
+            leftover.exists(),
+            "a leftover that could not be removed must be left for the operator, not silently dropped"
         );
 
-        // Once it can be removed, the next admission clears the marker and
-        // stages normally.
+        // Once it can be removed, the next admission removes it and stages.
         std::fs::remove_file(&leftover).unwrap();
         let mut tree = stage_into(dir.path(), &pkg.bytes(), "0.5.9").unwrap();
         tree.disarm();
-        assert!(!updates.join(CLEANUP_FAILED_MARKER).exists());
     }
 
     #[test]
