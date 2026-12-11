@@ -12,8 +12,8 @@ use axum::{
     Json, Router,
     body::Body,
     extract::rejection::JsonRejection,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -36,15 +36,12 @@ pub fn router(state: AppState) -> Router {
         .route("/ws", get(ws::ws_handler))
         .route("/healthz", get(healthz))
         .route(PAIR_PATH, post(pair_handler))
-        .route(
-            upgrade::UPGRADE_PATH,
-            // A real release asset is 2,657,408 bytes and axum's default body
-            // limit is 2 MB, so this route raises it to the upgrade cap.
-            // The streaming reader in `upgrade` enforces the same cap itself,
-            // because `Body` is not one of the extractors the default limit
-            // covers.
-            post(agent_upgrade_handler).layer(DefaultBodyLimit::max(upgrade::MAX_ARCHIVE_BYTES)),
-        )
+        // No `DefaultBodyLimit` layer: `Body` is not one of the extractors
+        // that layer applies to, so a limit here would be decorative. The cap
+        // is enforced by `upgrade::read_body`, which reads the body itself and
+        // refuses anything over `upgrade::MAX_ARCHIVE_BYTES` (a real release
+        // asset is 2,657,408 bytes, well over axum's 2 MB extractor default).
+        .route(upgrade::UPGRADE_PATH, post(agent_upgrade_handler))
         .with_state(state)
 }
 
@@ -64,13 +61,30 @@ async fn agent_upgrade_handler(
     body: Body,
 ) -> Response {
     match upgrade::run(&state, &headers, body).await {
-        Ok(accepted) => (StatusCode::ACCEPTED, Json(accepted)).into_response(),
+        Ok(reply) => accepted(reply),
         Err(refusal) => {
             let status =
                 StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             no_store(status, serde_json::json!({ "error": refusal.reason() }))
         }
     }
+}
+
+/// `202` whose JSON is the first body chunk. The transient unit is started by
+/// the body stream once that chunk has been handed to the transport, so the
+/// reply cannot be lost to the installer stopping the agent: the handoff is an
+/// event, not a two-second delay.
+fn accepted(reply: upgrade::AcceptedReply) -> Response {
+    let mut response = Response::new(reply.into_body());
+    *response.status_mut() = StatusCode::ACCEPTED;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// HTTP status for a refused exchange. The messages differ so the operator

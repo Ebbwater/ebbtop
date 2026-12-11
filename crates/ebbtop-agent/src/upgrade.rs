@@ -4,43 +4,54 @@
 //! `SHA256SUMS`, and POSTs it here. This module is the host side of that
 //! push, and it is deliberately narrow:
 //!
-//! * the operator token is the only credential; a `/pair` token is refused;
+//! * the **operator** token is the only credential, and it must also be
+//!   absent from `clients.json`. A `/pair` credential, and a credential
+//!   deliberately configured in both stores, is refused: an enrolled
+//!   read-only identity must never inherit operator scope here;
 //! * the endpoint is off unless `EBBTOP_ALLOW_REMOTE_UPGRADE=1` is in the
 //!   agent's environment (`agent.env` on Linux, `--env-file` on macOS);
-//! * the bytes are written to `<state>/updates/<version>-<sha256>.tar.gz`
-//!   (mode 600) while being hashed, and refused unless the hash matches the
-//!   header, the archive is the Linux package with exactly the members the
-//!   bootstrap wrapper accepts, its own `SHA256SUMS` verifies those members,
-//!   and its `BUILD` `version=` equals the header and is newer than the
-//!   running agent;
+//! * the body is read into **one owned buffer** under the 16 MiB cap. That
+//!   buffer is hashed, compared with the header, parsed and written out; no
+//!   file is closed and reopened by pathname, so the bytes that were verified
+//!   are the bytes that are staged;
+//! * the archive is refused unless the member set is exactly the Linux
+//!   package with the members the bootstrap wrapper accepts, no member is a
+//!   path, no member is a link or a directory or a base-256 size, the tar
+//!   framin g (end-of-archive record plus zero padding) is complete, the gzip
+//!   stream ends cleanly, its own `SHA256SUMS` verifies the four payload
+//!   members, and its `BUILD` `version=` equals the header;
+//! * `updates/` and the staging directory must be private to the agent's uid
+//!   (not group- or other-writable, and a failed permission change is a
+//!   refusal, not a note);
 //! * the swap is **not** reimplemented here. One transient user unit runs
 //!   the packaged `install-agent.sh --update --prebuilt`, which already
 //!   stages, version-checks, probes the binary on loopback, probes the unit,
 //!   swaps, restarts and restores on failure.
 //!
-//! `--on-active=2` makes that a transient *timer*: the HTTP reply flushes
-//! before the agent stops, and the unit lives outside the agent's control
-//! group, so the installer survives the agent being stopped. That nested
-//! invocation was proven on the reference host under the packaged hardening
-//! (`NoNewPrivileges`, `MemoryDenyWriteExecute`, `RestrictSUIDSGID`,
-//! `RestrictRealtime`).
+//! The unit start is tied to the response, not to elapsed time: the response
+//! body emits the JSON, and the `systemd-run` invocation runs once those bytes
+//! have been handed to the transport. A delayed response therefore cannot
+//! outlast a fixed sleep and stop the agent before the client has its `202`.
 //!
 //! Everything here is journalled exactly once per request: the accept line
 //! carries the sha256 and both versions, and every refusal line carries its
-//! status and named reason. No line ever contains the token.
+//! status, its fixed reason and an **allowlisted diagnostic code**. Raw child
+//! output is never journalled, so no path and no token can reach the log.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, header};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 
 use crate::secret;
-use crate::state::{AppState, AuthScope};
+use crate::state::{AppState, OperatorAuth};
 
 /// Path of the pushed-upgrade endpoint, beside `/ws`, `/healthz` and `/pair`.
 pub const UPGRADE_PATH: &str = "/agent-upgrade";
@@ -54,8 +65,8 @@ pub const HEADER_SHA256: &str = "x-ebbtop-sha256";
 /// Cap on the pushed body. The v0.5.0 Linux asset is 2,657,408 bytes, so
 /// axum's 2 MB default would refuse a real package.
 pub const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
-/// Cap on the expanded archive, so a gzip bomb cannot fill the state
-/// directory before the member set is checked.
+/// Cap on the expanded archive, so a gzip bomb cannot fill memory or the
+/// state directory before the member set is checked.
 pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Exactly the members `deploy/bootstrap/ebbtop-install.sh` and
@@ -79,22 +90,22 @@ pub const PKG_SUMMED: [&str; 4] = [
 
 /// The transient unit name. It must not collide with the agent's own unit:
 /// a unit inside the agent's control group would be stopped with the agent.
+/// `--collect` gives the name back once the run is over, so a later upgrade is
+/// not blocked by a leftover unit.
 pub const UNIT: &str = "ebbtop-agent-upgrade";
-/// The timer `systemd-run --on-active` creates beside the service of the
-/// same name; both are probed when deciding whether an upgrade is in flight.
-pub const UNIT_TIMER: &str = "ebbtop-agent-upgrade.timer";
 pub const UNIT_SERVICE: &str = "ebbtop-agent-upgrade.service";
-/// Seconds between `202` and the installer starting. Long enough for the
-/// response to reach the client, short enough for the client's reconnect
-/// window (180 s) to be comfortably met.
-pub const UNIT_DELAY_SECS: u32 = 2;
 
-/// Subdirectory of the agent state directory that holds the pushed archive
-/// (while it is being verified) and the staged package the unit runs.
+/// Oldest systemd whose user manager accepts the argv below (`--collect`
+/// arrived in v236). An older manager cannot take the job at all, so it is an
+/// unsupported capability (`501`), not an operational failure.
+pub const MIN_SYSTEMD_VERSION: u32 = 236;
+
+/// Subdirectory of the agent state directory that holds the staged package
+/// the unit runs.
 pub const UPDATES_DIR: &str = "updates";
-/// Entries kept under `updates/`; older staged packages are pruned. The
-/// pushed archive itself is deleted once its content is staged and verified,
-/// so `updates/` normally holds one staging directory.
+/// Entries kept under `updates/`; older staged packages are pruned. Nothing
+/// else lives there: the archive exists only in memory, so `updates/` normally
+/// holds the current staging directory and at most one previous one.
 pub const MAX_UPDATE_ENTRIES: usize = 2;
 /// Journal lines kept in memory for tests and diagnostics.
 const MAX_EVENTS: usize = 64;
@@ -108,15 +119,81 @@ pub struct Accepted {
     pub unit: String,
 }
 
+/// One named manager diagnostic. The variant is the **allowlist**: child
+/// output selects one of these and nothing else, so a raw stderr line (which
+/// can carry a path or a token) can never reach a reply or the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerDiagnostic {
+    /// `systemd-run`/`systemctl` is not installed, or no user manager answers.
+    NotAvailable,
+    /// The manager does not understand the transient-unit options used here.
+    OptionUnsupported,
+    /// The manager says transient units are not supported on this host.
+    TransientUnsupported,
+    /// The user manager is older than [`MIN_SYSTEMD_VERSION`].
+    SystemdTooOld,
+    /// Policy refused the job (polkit, permissions, a masked unit).
+    PolicyRefused,
+    /// The manager was reachable and accepted the request, but the unit did
+    /// not start, and nothing in the allowlist above explains it.
+    StartFailed,
+}
+
+/// How a refusal is disposed of by the client. `Unsupported` answers `501`
+/// (the client falls back to the notice command); `Operational` answers `500`
+/// (retryable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerClass {
+    Unsupported,
+    Operational,
+}
+
+impl ManagerDiagnostic {
+    /// The stable, allowlisted code that may appear in a reply or a journal.
+    pub fn code(self) -> &'static str {
+        match self {
+            ManagerDiagnostic::NotAvailable => "manager-not-available",
+            ManagerDiagnostic::OptionUnsupported => "manager-option-unsupported",
+            ManagerDiagnostic::TransientUnsupported => "manager-transient-units-unsupported",
+            ManagerDiagnostic::SystemdTooOld => "manager-too-old",
+            ManagerDiagnostic::PolicyRefused => "manager-policy-refused",
+            ManagerDiagnostic::StartFailed => "manager-start-failed",
+        }
+    }
+
+    pub fn class(self) -> ManagerClass {
+        match self {
+            ManagerDiagnostic::NotAvailable
+            | ManagerDiagnostic::OptionUnsupported
+            | ManagerDiagnostic::TransientUnsupported
+            | ManagerDiagnostic::SystemdTooOld
+            | ManagerDiagnostic::PolicyRefused => ManagerClass::Unsupported,
+            ManagerDiagnostic::StartFailed => ManagerClass::Operational,
+        }
+    }
+
+    fn refusal(self) -> Refusal {
+        match self.class() {
+            ManagerClass::Unsupported => Refusal::UnsupportedManager(self),
+            ManagerClass::Operational => Refusal::UnitStart(self),
+        }
+    }
+}
+
 /// One refused push. `status()` and `reason()` are the wire values; the
 /// spec's table names 400, 403, 409, 413, 422, 500 and 501.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// No `Authorization` header, a non-Bearer scheme, or an empty token.
+    /// No `Authorization` header, a non-Bearer scheme, an empty token, or a
+    /// header value outside the stable version domain.
     BadHeader,
+    /// The request body could not be read in full and was still under the
+    /// cap: a broken upload, never an oversized one.
+    BadBody,
     /// `EBBTOP_ALLOW_REMOTE_UPGRADE` is unset or not `1`.
     Disabled,
-    /// The presented token is a `/pair` token (`read_only` scope).
+    /// The presented token is a `/pair` credential, or it is present in both
+    /// stores, which would otherwise inherit operator scope.
     ReadOnly,
     /// The presented token matched nothing.
     NotOperator,
@@ -124,15 +201,20 @@ pub enum Refusal {
     NotNewer,
     /// A transient upgrade unit is already active.
     Busy,
+    /// The supervisor state could not be established, so no second request
+    /// is admitted.
+    StateUnknown,
     /// Body over [`MAX_ARCHIVE_BYTES`].
     TooLarge,
     /// The archive itself was refused: member set, path member, inner sums,
-    /// expanded size, BUILD version, or a body/header sha256 mismatch.
+    /// expanded size, BUILD version, framing, or a sha256 mismatch.
     Archive(&'static str),
-    /// The state directory could not be written.
+    /// The state directory could not be staged privately.
     Staging,
-    /// `systemd-run` refused to start the unit; the message is its stderr.
-    UnitStart(String),
+    /// The user manager cannot take a transient unit at all: `501`.
+    UnsupportedManager(ManagerDiagnostic),
+    /// The manager accepted the job and the unit did not start: `500`.
+    UnitStart(ManagerDiagnostic),
     /// No transient unit exists on this platform (macOS).
     UnsupportedPlatform,
 }
@@ -140,13 +222,13 @@ pub enum Refusal {
 impl Refusal {
     pub fn status(&self) -> u16 {
         match self {
-            Refusal::BadHeader => 400,
+            Refusal::BadHeader | Refusal::BadBody => 400,
             Refusal::Disabled | Refusal::ReadOnly | Refusal::NotOperator => 403,
-            Refusal::NotNewer | Refusal::Busy => 409,
+            Refusal::NotNewer | Refusal::Busy | Refusal::StateUnknown => 409,
             Refusal::TooLarge => 413,
             Refusal::Archive(_) => 422,
             Refusal::Staging | Refusal::UnitStart(_) => 500,
-            Refusal::UnsupportedPlatform => 501,
+            Refusal::UnsupportedManager(_) | Refusal::UnsupportedPlatform => 501,
         }
     }
 
@@ -154,23 +236,58 @@ impl Refusal {
     pub fn reason(&self) -> String {
         match self {
             Refusal::BadHeader => "missing or malformed header".into(),
+            Refusal::BadBody => "incomplete request body".into(),
             Refusal::Disabled => "remote upgrade disabled".into(),
             Refusal::ReadOnly => "read-only token scope".into(),
             Refusal::NotOperator => "operator token required".into(),
             Refusal::NotNewer => "target version is not newer".into(),
             Refusal::Busy => "upgrade already in progress".into(),
+            Refusal::StateUnknown => "upgrade state unknown".into(),
             Refusal::TooLarge => "package too large".into(),
             Refusal::Archive(why) => format!("archive refused: {why}"),
             Refusal::Staging => "staging failed".into(),
+            Refusal::UnsupportedManager(_) => "unsupported manager".into(),
             Refusal::UnitStart(_) => "upgrade unit did not start".into(),
             Refusal::UnsupportedPlatform => "unsupported platform".into(),
         }
     }
+
+    /// The allowlisted code that may appear in the journal.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refusal::BadHeader => "bad-header",
+            Refusal::BadBody => "body-incomplete",
+            Refusal::Disabled => "disabled",
+            Refusal::ReadOnly => "read-only-scope",
+            Refusal::NotOperator => "not-operator",
+            Refusal::NotNewer => "not-newer",
+            Refusal::Busy => "busy",
+            Refusal::StateUnknown => "state-unknown",
+            Refusal::TooLarge => "too-large",
+            Refusal::Archive(why) => why,
+            Refusal::Staging => "staging",
+            Refusal::UnsupportedManager(d) | Refusal::UnitStart(d) => d.code(),
+            Refusal::UnsupportedPlatform => "platform",
+        }
+    }
+}
+
+/// The supervisor state, as far as the user manager will say. `Unknown` is a
+/// refusal condition, never "inactive": a probe that cannot run must not admit
+/// a second upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitState {
+    Inactive,
+    Active,
+    Unknown,
+    /// An operator masked the unit: policy, not a state we can schedule
+    /// through.
+    Masked,
 }
 
 /// What the endpoint needs to know, resolved once at startup (and replaced
-/// wholesale in tests). The token is not part of it: the endpoint uses the
-/// same `AppState::authenticate` the WebSocket path uses.
+/// wholesale in tests). The token is not part of it: the endpoint uses
+/// [`AppState::authenticate_operator`].
 #[derive(Debug, Clone)]
 pub struct UpgradeConfig {
     /// `EBBTOP_ALLOW_REMOTE_UPGRADE=1`. Anything else, including unset, is off.
@@ -205,7 +322,8 @@ impl UpgradeConfig {
 
     /// Journal one line. Under systemd stdout/stderr is the journal; the
     /// in-memory copy is what the tests assert on. A line never carries a
-    /// token, and every line here is one request outcome.
+    /// token, a path or raw child output: only fixed strings and an
+    /// allowlisted code.
     pub fn journal(&self, line: &str) {
         eprintln!("ebbtop-agent: agent-upgrade: {line}");
         if let Ok(mut events) = self.events.lock() {
@@ -232,34 +350,30 @@ pub fn gate_enabled(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// `X-Ebbtop-Target-Version` → the version string used in the file name and
-/// compared with `BUILD`. A leading `v` is accepted (the release tag carries
-/// one); the value must be dotted numeric so it cannot escape the `updates/`
-/// directory as a path component.
+/// `X-Ebbtop-Target-Version` → the version used in the staging name and
+/// compared with `BUILD`.
+///
+/// The admitted domain is the stable domain both ends enforce: an optional
+/// leading `v`, then **two to four** dot-separated components of one to nine
+/// ASCII digits, no pre-release and no build metadata, whole value at most 32
+/// bytes. Missing components count as zero when comparing, which is exactly
+/// the client's `version::stable_components` rule. Pre-releases cannot reach
+/// this endpoint at all (the client refuses them before dispatch, and here
+/// they are `400`).
 pub fn normalize_version(raw: &str) -> Option<String> {
     let s = raw.trim();
     let s = s.strip_prefix('v').unwrap_or(s);
     if s.is_empty() || s.len() > 32 {
         return None;
     }
-    let mut digits = 0usize;
-    for (i, c) in s.char_indices() {
-        match c {
-            '0'..='9' => digits += 1,
-            '.' => {
-                if digits == 0 || digits > 9 {
-                    return None;
-                }
-                digits = 0;
-            }
-            _ => return None,
-        }
-        // Guard the last component too: handled after the loop.
-        if i > 32 {
+    let mut parts = 0usize;
+    for part in s.split('.') {
+        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
+        parts += 1;
     }
-    if digits == 0 || digits > 9 {
+    if !(2..=4).contains(&parts) {
         return None;
     }
     Some(s.to_string())
@@ -267,7 +381,7 @@ pub fn normalize_version(raw: &str) -> Option<String> {
 
 /// `X-Ebbtop-Sha256` → lowercase hex, exactly 64 characters. Uppercase is
 /// refused rather than folded: `sha256sum` emits lowercase, and two spellings
-/// of one digest would be two file names for one archive.
+/// of one digest would be two staging names for one archive.
 pub fn normalize_sha256(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -280,7 +394,7 @@ pub fn normalize_sha256(raw: &str) -> Option<String> {
 fn version_parts(v: &str) -> Option<Vec<u64>> {
     let mut out = Vec::new();
     for part in v.split('.') {
-        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.is_empty() || part.len() > 18 || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         out.push(part.parse::<u64>().ok()?);
@@ -288,8 +402,9 @@ fn version_parts(v: &str) -> Option<Vec<u64>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Is `target` strictly newer than `running`? An unparseable side is never
-/// "newer", so a malformed header can never cause a downgrade.
+/// Is `target` strictly newer than `running`? Missing components count as
+/// zero, so `0.3` equals `0.3.0`. An unparseable side is never "newer", so a
+/// malformed header can never cause a downgrade.
 pub fn is_newer(target: &str, running: &str) -> bool {
     match (version_parts(target), version_parts(running)) {
         (Some(mut t), Some(mut r)) => {
@@ -311,33 +426,69 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 // --------------------------------------------------------------- HTTP entry
 
-/// Handle one `POST /agent-upgrade`. Journals exactly one line per request.
-pub async fn run(state: &AppState, headers: &HeaderMap, body: Body) -> Result<Accepted, Refusal> {
+/// One accepted push, plus the unit start that follows the reply.
+pub struct AcceptedReply {
+    accepted: Accepted,
+    start: Option<StartPlan>,
+}
+
+impl AcceptedReply {
+    pub fn accepted(&self) -> &Accepted {
+        &self.accepted
+    }
+
+    /// The response body: one JSON chunk, then the unit start once those bytes
+    /// have been handed to the transport, then the end of the body.
+    ///
+    /// If the start then fails, the body ends with an error instead of a clean
+    /// end, so a client on a chunked connection sees a transport failure (the
+    /// `500` disposition) rather than a silent `202`; the journal carries the
+    /// allowlisted code either way.
+    pub fn into_body(self) -> Body {
+        let json = serde_json::to_vec(&self.accepted).unwrap_or_else(|_| b"{}".to_vec());
+        Body::from_stream(HandoffStream {
+            chunk: Some(Bytes::from(json)),
+            start: self.start,
+            pending: None,
+        })
+    }
+}
+
+/// Handle one `POST /agent-upgrade`. Journals exactly one line per request,
+/// plus one line if the deferred start fails after the reply.
+pub async fn run(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<AcceptedReply, Refusal> {
     let outcome = run_inner(state, headers, body).await;
     match &outcome {
-        Ok(a) => state.upgrade.journal(&format!(
-            "accepted sha256={} from={} to={} unit={}",
-            a.sha256, a.from_version, a.to_version, a.unit
-        )),
+        Ok(reply) => {
+            let a = reply.accepted();
+            state.upgrade.journal(&format!(
+                "accepted sha256={} from={} to={} unit={}",
+                a.sha256, a.from_version, a.to_version, a.unit
+            ))
+        }
         Err(r) => state.upgrade.journal(&journal_line(r)),
     }
     outcome
 }
 
 fn journal_line(r: &Refusal) -> String {
-    match r {
-        Refusal::UnitStart(detail) if !detail.is_empty() => {
-            format!("refused {}: {} ({detail})", r.status(), r.reason())
-        }
-        _ => format!("refused {}: {}", r.status(), r.reason()),
-    }
+    format!("refused {}: {} code={}", r.status(), r.reason(), r.code())
 }
 
-async fn run_inner(state: &AppState, headers: &HeaderMap, body: Body) -> Result<Accepted, Refusal> {
+async fn run_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<AcceptedReply, Refusal> {
     let cfg = &state.upgrade;
 
-    // 1. Operator credential only. The token is compared by the same
-    //    constant-time helper the WebSocket gate uses and is never logged.
+    // 1. Operator credential only, and only one that is not also a paired
+    //    credential. The token is compared by the same constant-time helper
+    //    the WebSocket gate uses and is never logged.
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
@@ -349,13 +500,14 @@ async fn run_inner(state: &AppState, headers: &HeaderMap, body: Body) -> Result<
     if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
         return Err(Refusal::BadHeader);
     }
-    match state.authenticate(Some(token)) {
-        Some(AuthScope::Full) => {}
-        Some(AuthScope::ReadOnly) => return Err(Refusal::ReadOnly),
-        None => return Err(Refusal::NotOperator),
+    match state.authenticate_operator(Some(token)) {
+        OperatorAuth::Operator => {}
+        OperatorAuth::ReadOnly => return Err(Refusal::ReadOnly),
+        OperatorAuth::Missing => return Err(Refusal::NotOperator),
     }
 
-    // 2. Platform: a transient user unit is Linux-only.
+    // 2. Platform: a transient user unit is Linux-only. Pinned precedence:
+    //    platform (501) before the opt-in flag (403).
     if !cfg.platform_supported {
         return Err(Refusal::UnsupportedPlatform);
     }
@@ -365,7 +517,7 @@ async fn run_inner(state: &AppState, headers: &HeaderMap, body: Body) -> Result<
         return Err(Refusal::Disabled);
     }
 
-    // 4. Headers.
+    // 4. Headers, inside the stable domain the client also enforces.
     let to_version = headers
         .get(HEADER_VERSION)
         .and_then(|v| v.to_str().ok())
@@ -377,132 +529,193 @@ async fn run_inner(state: &AppState, headers: &HeaderMap, body: Body) -> Result<
         .and_then(normalize_sha256)
         .ok_or(Refusal::BadHeader)?;
 
-    // 5. One upgrade at a time, in this process and on this host.
-    let _guard = state.upgrade_lock.lock().await;
-    {
-        let probe = cfg.clone();
-        let active = tokio::task::spawn_blocking(move || unit_active(&probe))
-            .await
-            .unwrap_or(false);
-        if active {
-            return Err(Refusal::Busy);
+    // 5. Admission is a refusal, never a queue: a second request while the
+    //    first holds the lock is 409 immediately, and the lock is carried to
+    //    the deferred start so it is released exactly when the transaction
+    //    ends (or when a dropped request drops it).
+    let lock = state
+        .upgrade_lock
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| Refusal::Busy)?;
+
+    // 6. Supervisor state: active is busy, unknown is busy (fail closed). Only
+    //    a state we could actually read as inactive admits the request.
+    let probe = cfg.clone();
+    let state_now = tokio::task::spawn_blocking(move || unit_state(&probe))
+        .await
+        .unwrap_or(UnitState::Unknown);
+    match state_now {
+        UnitState::Inactive => {}
+        UnitState::Active => return Err(Refusal::Busy),
+        UnitState::Unknown => return Err(Refusal::StateUnknown),
+        // A masked unit is an administrator's policy decision, so it is
+        // unsupported here (501) rather than a queueing or staging problem.
+        UnitState::Masked => {
+            return Err(Refusal::UnsupportedManager(
+                ManagerDiagnostic::PolicyRefused,
+            ));
         }
     }
 
-    // 6. No downgrade, and no same-version push: refused before a byte of the
-    //    body is written.
+    // 7. No downgrade, and no same-version push: refused before the manager is
+    //    touched and before a byte of the body is read.
     if !is_newer(&to_version, &state.agent_version) {
         return Err(Refusal::NotNewer);
     }
 
-    // 7. Stream the body to a 0600 file, hashing while writing.
-    let dir = cfg.updates_dir();
-    create_private_dir(&dir).map_err(|_| Refusal::Staging)?;
-    // A client that disconnects mid-upload leaves a partial archive and no
-    // handler to remove it. Sweep every archive here, before writing: none of
-    // them can be an input to a running unit (the installer runs from a
-    // staging directory), and the push in flight re-creates the current one.
-    sweep_archives(&dir);
-    let archive = dir.join(format!("{to_version}-{sha256}.tar.gz"));
-    receive(body, &archive, &sha256).await?;
-
-    // 8. Verify the archive and stage it. Blocking work: gzip, tar, sha256
-    //    and writes must not stall the metrics runtime.
-    let staging = dir.join(format!("staging-{to_version}-{sha256}"));
-    let running = state.agent_version.clone();
-    let verified = {
-        let (archive, staging, to_version) = (archive.clone(), staging.clone(), to_version.clone());
-        tokio::task::spawn_blocking(move || verify_and_extract(&archive, &staging, &to_version))
-            .await
-    };
-    let verified = match verified {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(r)) => Err(r),
-        Err(_) => Err(Refusal::Staging),
-    };
-    if let Err(r) = verified {
-        let _ = std::fs::remove_file(&archive);
-        return Err(r);
-    }
-
-    // 9. The archive has done its job: the installer runs from the staged
-    //    directory. Prune older entries, then start exactly one unit.
-    let _ = std::fs::remove_file(&archive);
+    // 8. Manager class: a host that cannot take a transient unit answers 501
+    //    (the client falls back to the notice) and an operational manager
+    //    fault answers 500, both before the body is read.
+    let probe = cfg.clone();
+    match tokio::task::spawn_blocking(move || probe_manager(&probe))
+        .await
+        .unwrap_or(Err(Refusal::UnitStart(ManagerDiagnostic::StartFailed)))
     {
-        let (dir, staging) = (dir.clone(), staging.clone());
-        let _ =
-            tokio::task::spawn_blocking(move || prune(&dir, &staging, MAX_UPDATE_ENTRIES)).await;
-    }
-    let installer = staging.join("install-agent.sh");
-    let started = {
-        let cfg = cfg.clone();
-        tokio::task::spawn_blocking(move || start_unit(&cfg, &installer)).await
-    };
-    match started {
-        Ok(Ok(())) => {}
-        Ok(Err(r)) => return Err(r),
-        Err(_) => return Err(Refusal::UnitStart(String::new())),
+        Ok(()) => {}
+        Err(r) => return Err(r),
     }
 
-    Ok(Accepted {
-        from_version: running,
-        to_version,
-        sha256,
-        unit: UNIT.to_string(),
+    // 9. One owned buffer: the body, and nothing else, is the archive.
+    let archive = read_body(body).await?;
+    if sha256_hex(&archive) != sha256 {
+        return Err(Refusal::Archive("sha256 mismatch"));
+    }
+
+    // 10. Verify that buffer and stage the six members from it. Blocking work:
+    //     gzip, tar, sha256 and writes must not stall the metrics runtime. The
+    //     staged tree is guarded, so a dropped request leaves nothing behind.
+    let updates = cfg.updates_dir();
+    let staging = updates.join(format!("staging-{to_version}-{sha256}"));
+    let tree = {
+        let (staging, version) = (staging.clone(), to_version.clone());
+        let (updates, archive) = (updates.clone(), archive);
+        match tokio::task::spawn_blocking(move || stage(&archive, &updates, &staging, &version))
+            .await
+        {
+            Ok(Ok(tree)) => tree,
+            Ok(Err(r)) => return Err(r),
+            Err(_) => return Err(Refusal::Staging),
+        }
+    };
+
+    // 11. Prune older staged packages, never the tree the unit will run.
+    {
+        let (updates, protect) = (updates.clone(), staging.clone());
+        let _ = tokio::task::spawn_blocking(move || prune(&updates, &protect, MAX_UPDATE_ENTRIES))
+            .await;
+    }
+
+    Ok(AcceptedReply {
+        accepted: Accepted {
+            from_version: state.agent_version.clone(),
+            to_version,
+            sha256,
+            unit: UNIT.to_string(),
+        },
+        start: Some(StartPlan {
+            cfg: cfg.clone(),
+            installer: staging.join("install-agent.sh"),
+            tree,
+            _lock: lock,
+        }),
     })
 }
 
-/// Stream `body` into `dest` (mode 600), hashing as it goes. The file is
-/// removed on every refusal so a refused push leaves nothing behind.
-pub async fn receive(body: Body, dest: &Path, expect_sha256: &str) -> Result<(), Refusal> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-    }
-    let mut file = match opts.open(dest).await {
-        Ok(f) => f,
-        Err(_) => return Err(Refusal::Staging),
-    };
-
-    let mut hasher = Sha256::new();
-    let mut written: u64 = 0;
+/// Read `body` into one owned buffer, enforcing [`MAX_ARCHIVE_BYTES`]. A body
+/// that breaks while still under the cap is a broken upload (`400`), never
+/// `413`: only the cap produces "package too large".
+pub async fn read_body(body: Body) -> Result<Vec<u8>, Refusal> {
+    let mut buf: Vec<u8> = Vec::new();
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
-        // The route raises axum's default body limit; a body that is still
-        // too large (or a broken upload) ends here with 413.
-        let Ok(chunk) = chunk else {
-            let _ = tokio::fs::remove_file(dest).await;
-            return Err(Refusal::TooLarge);
-        };
-        written += chunk.len() as u64;
-        if written > MAX_ARCHIVE_BYTES as u64 {
-            drop(file);
-            let _ = tokio::fs::remove_file(dest).await;
+        let chunk = chunk.map_err(|_| Refusal::BadBody)?;
+        if buf.len() + chunk.len() > MAX_ARCHIVE_BYTES {
             return Err(Refusal::TooLarge);
         }
-        hasher.update(&chunk);
-        if file.write_all(&chunk).await.is_err() {
-            drop(file);
-            let _ = tokio::fs::remove_file(dest).await;
-            return Err(Refusal::Staging);
-        }
+        buf.extend_from_slice(&chunk);
     }
-    if file.sync_all().await.is_err() || file.flush().await.is_err() {
-        drop(file);
-        let _ = tokio::fs::remove_file(dest).await;
-        return Err(Refusal::Staging);
-    }
-    drop(file);
+    Ok(buf)
+}
 
-    if secret::hex(hasher.finalize().as_slice()) != expect_sha256 {
-        let _ = tokio::fs::remove_file(dest).await;
-        return Err(Refusal::Archive("sha256 mismatch"));
+// ------------------------------------------------------- deferred unit start
+
+/// Everything the deferred start needs, carried by the response body so that a
+/// dropped response cleans up exactly like a dropped request.
+struct StartPlan {
+    cfg: UpgradeConfig,
+    installer: PathBuf,
+    tree: StagedTree,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// The response body: the JSON chunk, then the unit start, then the end.
+struct HandoffStream {
+    chunk: Option<Bytes>,
+    start: Option<StartPlan>,
+    pending: Option<tokio::task::JoinHandle<Result<(), Refusal>>>,
+}
+
+impl Stream for HandoffStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        // First poll: hand the JSON to the transport. Nothing has started yet.
+        if let Some(chunk) = this.chunk.take() {
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+
+        // Second poll: the transport has taken the JSON chunk, so the unit may
+        // now start. The blocking child process runs off the async runtime.
+        if let Some(plan) = this.start.take() {
+            this.pending = Some(tokio::task::spawn_blocking(move || {
+                let StartPlan {
+                    cfg,
+                    installer,
+                    mut tree,
+                    _lock,
+                } = plan;
+                match start_unit(&cfg, &installer) {
+                    Ok(()) => {
+                        tree.disarm();
+                        Ok(())
+                    }
+                    Err(r) => {
+                        cfg.journal(&format!(
+                            "start after reply failed: status={} reason={} code={}",
+                            r.status(),
+                            r.reason(),
+                            r.code()
+                        ));
+                        Err(r)
+                    }
+                }
+            }));
+        }
+
+        if let Some(handle) = this.pending.as_mut() {
+            match Pin::new(handle).poll(cx) {
+                Poll::Ready(joined) => {
+                    this.pending = None;
+                    match joined {
+                        Ok(Ok(())) => Poll::Ready(None),
+                        // A start failure cannot change a status already
+                        // handed to the transport; it ends the body with an
+                        // error instead, which a chunked client reads as a
+                        // transport failure (the `500` disposition).
+                        _ => Poll::Ready(Some(Err(std::io::Error::other(
+                            "upgrade unit did not start",
+                        )))),
+                    }
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        } else {
+            Poll::Ready(None)
+        }
     }
-    Ok(())
 }
 
 // ------------------------------------------------------------- archive work
@@ -512,20 +725,69 @@ struct Member {
     data: Vec<u8>,
 }
 
-/// Verify the pushed archive and extract it into `staging`.
-///
-/// Order matters: a path member is reported as such, then the member set,
-/// then the archive's own `SHA256SUMS`, then `BUILD`. Nothing is extracted
-/// until all four checks pass.
-pub fn verify_and_extract(archive: &Path, staging: &Path, version: &str) -> Result<(), Refusal> {
-    let members = read_members(archive)?;
-    verify_members(&members, version)?;
-    extract(&members, staging)
+/// A staged package tree that is removed if the request or the response is
+/// dropped before the unit owns it. `disarm` is called only after
+/// `systemd-run` accepted the unit.
+pub struct StagedTree {
+    dir: PathBuf,
+    armed: bool,
 }
 
-fn read_members(archive: &Path) -> Result<Vec<Member>, Refusal> {
-    let file = std::fs::File::open(archive).map_err(|_| Refusal::Archive("unreadable archive"))?;
-    let mut r = flate2::read::GzDecoder::new(file);
+impl StagedTree {
+    fn armed(dir: PathBuf) -> Self {
+        Self { dir, armed: true }
+    }
+
+    /// The unit now owns the tree: leave it for the installer.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedTree {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Verify the pushed bytes and write the six members into `staging`.
+///
+/// Order matters: a path member is reported as such, then the framing, then
+/// the member set, then the archive's own `SHA256SUMS`, then `BUILD`. Nothing
+/// is written until every check passes.
+pub fn stage(
+    archive: &[u8],
+    updates: &Path,
+    staging: &Path,
+    version: &str,
+) -> Result<StagedTree, Refusal> {
+    let members = parse_members(archive)?;
+    verify_members(&members, version)?;
+
+    ensure_private_dir(updates)?;
+    if staging.exists() {
+        std::fs::remove_dir_all(staging).map_err(|_| Refusal::Staging)?;
+    }
+    create_private_dir(staging)?;
+    // `staging` was created by this process, so its owner is the agent's uid.
+    // If `updates/` has a different owner it is not ours, and the tree is
+    // refused rather than written into a directory somebody else controls.
+    same_owner(updates, staging)?;
+
+    let tree = StagedTree::armed(staging.to_path_buf());
+    for m in &members {
+        write_member(staging, m)?;
+    }
+    Ok(tree)
+}
+
+/// Parse the gzip stream and the ustar members out of the same bytes that were
+/// hashed. Complete framing is required: two end-of-archive zero records, only
+/// zero padding after them, and a gzip stream that ends cleanly.
+fn parse_members(archive: &[u8]) -> Result<Vec<Member>, Refusal> {
+    let mut r = flate2::read::MultiGzDecoder::new(archive);
     let mut members: Vec<Member> = Vec::new();
     let mut total: u64 = 0;
 
@@ -533,11 +795,15 @@ fn read_members(archive: &Path) -> Result<Vec<Member>, Refusal> {
         let mut block = [0u8; 512];
         match r.read_exact(&mut block) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            // A stream that ends before the end-of-archive record is not a
+            // complete tar file, however many members it carried.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(Refusal::Archive("framing"));
+            }
             Err(_) => return Err(Refusal::Archive("unreadable archive")),
         }
         if block.iter().all(|b| *b == 0) {
-            break;
+            return finish_framing(&mut r, members);
         }
         if !header_checksum_ok(&block) {
             return Err(Refusal::Archive("unreadable archive"));
@@ -553,9 +819,14 @@ fn read_members(archive: &Path) -> Result<Vec<Member>, Refusal> {
         if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
             return Err(Refusal::Archive("path member"));
         }
-        // Regular files only: no directories, links, or GNU long names.
+        // Regular files only: no directories, links, PAX or GNU long names.
         if !matches!(block[156], b'0' | 0) {
             return Err(Refusal::Archive("member set"));
+        }
+        // Base-256 (GNU) sizes are not the published format and would let the
+        // size field escape the octal parse below.
+        if block[124] & 0x80 != 0 {
+            return Err(Refusal::Archive("framing"));
         }
         let size = parse_octal(&block[124..136]).ok_or(Refusal::Archive("unreadable archive"))?;
         total = total.saturating_add(size);
@@ -572,6 +843,28 @@ fn read_members(archive: &Path) -> Result<Vec<Member>, Refusal> {
                 .map_err(|_| Refusal::Archive("unreadable archive"))?;
         }
         members.push(Member { name, data });
+    }
+}
+
+/// The end-of-archive record is two zero records; a real release pads the
+/// archive with further zeros to a 10240-byte record. Anything else after the
+/// record, and a gzip stream that does not end cleanly, is a refusal.
+fn finish_framing(r: &mut impl Read, members: Vec<Member>) -> Result<Vec<Member>, Refusal> {
+    let mut second = [0u8; 512];
+    r.read_exact(&mut second)
+        .map_err(|_| Refusal::Archive("framing"))?;
+    if second.iter().any(|b| *b != 0) {
+        return Err(Refusal::Archive("framing"));
+    }
+    let mut rest = [0u8; 512];
+    loop {
+        match r.read(&mut rest) {
+            Ok(0) => break,
+            Ok(n) if rest[..n].iter().all(|b| *b == 0) => {}
+            // Trailing bytes after the end-of-archive record, or a gzip
+            // trailer/deflate stream that did not finish: both are refusals.
+            _ => return Err(Refusal::Archive("framing")),
+        }
     }
     Ok(members)
 }
@@ -646,35 +939,30 @@ fn member<'a>(members: &'a [Member], name: &str) -> Result<&'a [u8], Refusal> {
         .ok_or(Refusal::Archive("member set"))
 }
 
-/// Write the verified members into `staging` with explicit modes: the two
-/// executables 0755 (the unit execs `install-agent.sh`), the rest 0644.
-fn extract(members: &[Member], staging: &Path) -> Result<(), Refusal> {
-    if staging.exists() {
-        std::fs::remove_dir_all(staging).map_err(|_| Refusal::Staging)?;
+/// Write one verified member with an explicit mode: the two executables 0755
+/// (the unit execs `install-agent.sh`), the rest 0644. Every failure,
+/// including the permission change, is a refusal.
+fn write_member(staging: &Path, m: &Member) -> Result<(), Refusal> {
+    let mode = match m.name.as_str() {
+        "ebbtop-agent" | "install-agent.sh" => 0o755,
+        _ => 0o644,
+    };
+    let path = staging.join(&m.name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
     }
-    create_private_dir(staging).map_err(|_| Refusal::Staging)?;
-    for m in members {
-        let mode = match m.name.as_str() {
-            "ebbtop-agent" | "install-agent.sh" => 0o755,
-            _ => 0o644,
-        };
-        let path = staging.join(&m.name);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        let mut f = opts.open(&path).map_err(|_| Refusal::Staging)?;
-        use std::io::Write;
-        f.write_all(&m.data).map_err(|_| Refusal::Staging)?;
-        f.sync_all().map_err(|_| Refusal::Staging)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-        }
+    let mut f = opts.open(&path).map_err(|_| Refusal::Staging)?;
+    f.write_all(&m.data).map_err(|_| Refusal::Staging)?;
+    f.sync_all().map_err(|_| Refusal::Staging)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .map_err(|_| Refusal::Staging)?;
     }
     Ok(())
 }
@@ -723,13 +1011,70 @@ fn header_checksum_ok(block: &[u8; 512]) -> bool {
     stored == sum
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+/// Create `dir` (and any missing parents) 0700 and verify the result. Fails
+/// closed: a directory that is a file, that is group- or other-writable, or
+/// whose mode does not come out 0700 is a refusal.
+fn ensure_private_dir(dir: &Path) -> Result<(), Refusal> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|_| Refusal::Staging)?;
+    check_private_dir(dir)
+}
+
+/// Create `staging` itself, exclusively: it must not already exist.
+fn create_private_dir(dir: &Path) -> Result<(), Refusal> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|_| Refusal::Staging)?;
+    check_private_dir(dir)
+}
+
+fn check_private_dir(dir: &Path) -> Result<(), Refusal> {
+    let md = std::fs::metadata(dir).map_err(|_| Refusal::Staging)?;
+    if !md.is_dir() {
+        return Err(Refusal::Staging);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if md.permissions().mode() & 0o022 != 0 {
+            return Err(Refusal::Staging);
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| Refusal::Staging)?;
+        let after = std::fs::metadata(dir).map_err(|_| Refusal::Staging)?;
+        if after.permissions().mode() & 0o077 != 0 {
+            return Err(Refusal::Staging);
+        }
     }
+    Ok(())
+}
+
+/// Both directories must belong to the same uid. `child` was just created by
+/// this process, so it carries the agent's uid; a `parent` with another owner
+/// is not ours to stage into.
+#[cfg(unix)]
+fn same_owner(parent: &Path, child: &Path) -> Result<(), Refusal> {
+    use std::os::unix::fs::MetadataExt;
+    let a = std::fs::metadata(parent).map_err(|_| Refusal::Staging)?;
+    let b = std::fs::metadata(child).map_err(|_| Refusal::Staging)?;
+    if a.uid() != b.uid() {
+        return Err(Refusal::Staging);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn same_owner(_parent: &Path, _child: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
@@ -746,36 +1091,166 @@ fn apply_tool_path(cmd: &mut Command, cfg: &UpgradeConfig) {
     }
 }
 
-/// Is a transient upgrade unit already active? The timer is what is active
-/// during `--on-active`, so both names are probed; `is-active` succeeds when
-/// any of them is active. A probe that cannot run reads as "not active" and
-/// leaves the decision to `systemd-run`, which refuses a duplicate unit.
-pub fn unit_active(cfg: &UpgradeConfig) -> bool {
+/// Map child stderr onto the allowlist. This is the only place child output is
+/// read, and it is never copied anywhere: only the returned code can appear in
+/// a reply or a journal line.
+pub fn classify_manager_failure(stderr: &str) -> ManagerDiagnostic {
+    let s = stderr.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| s.contains(n));
+
+    if has(&[
+        "failed to connect to bus",
+        "no medium found",
+        "connection refused",
+        "transport endpoint is not connected",
+        "no such file or directory",
+        "command not found",
+    ]) {
+        return ManagerDiagnostic::NotAvailable;
+    }
+    if has(&[
+        "access denied",
+        "permission denied",
+        "not permitted",
+        "operation not permitted",
+        "interactive authentication required",
+        "polkit",
+        "authentication is required",
+        "masked",
+    ]) {
+        return ManagerDiagnostic::PolicyRefused;
+    }
+    if has(&[
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "unknown command",
+        "unknown operation",
+        "unexpected argument",
+    ]) {
+        return ManagerDiagnostic::OptionUnsupported;
+    }
+    if has(&[
+        "transient units are not supported",
+        "not supported",
+        "unsupported",
+        "no such method",
+        "not implemented",
+    ]) {
+        return ManagerDiagnostic::TransientUnsupported;
+    }
+    ManagerDiagnostic::StartFailed
+}
+
+/// Classify the user manager before the reply: the capability and policy
+/// classes answer `501` (the client falls back to the notice), an operational
+/// fault answers `500` (retryable), and a manager that is reachable and new
+/// enough lets the push continue.
+///
+/// The probe is a read-only manager property read: it creates no unit, so the
+/// endpoint still starts exactly one transient unit per accepted request.
+pub fn probe_manager(cfg: &UpgradeConfig) -> Result<(), Refusal> {
     let mut cmd = Command::new("systemctl");
     apply_tool_path(&mut cmd, cfg);
-    cmd.args(["--user", "is-active", "--quiet", UNIT_TIMER, UNIT_SERVICE])
+    cmd.args(["--user", "show", "--property=Version", "--value"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    matches!(cmd.status(), Ok(s) if s.success())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match cmd.output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ManagerDiagnostic::NotAvailable.refusal())
+        }
+        Err(_) => Err(ManagerDiagnostic::StartFailed.refusal()),
+        Ok(out) if !out.status.success() => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(classify_manager_failure(&stderr).refusal())
+        }
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            match systemd_major(text.trim()) {
+                Some(v) if v >= MIN_SYSTEMD_VERSION => Ok(()),
+                Some(_) => Err(ManagerDiagnostic::SystemdTooOld.refusal()),
+                // A manager that answers nothing we can read is not one we can
+                // schedule through.
+                None => Err(ManagerDiagnostic::StartFailed.refusal()),
+            }
+        }
+    }
+}
+
+/// `259.9-0ubuntu0.1` → `259`.
+fn systemd_major(text: &str) -> Option<u32> {
+    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// The supervisor state, read from the manager rather than guessed. `Unknown`
+/// covers a probe that cannot run, cannot answer, or answers something this
+/// module does not recognise; it is never treated as inactive.
+pub fn unit_state(cfg: &UpgradeConfig) -> UnitState {
+    let mut cmd = Command::new("systemctl");
+    apply_tool_path(&mut cmd, cfg);
+    cmd.args([
+        "--user",
+        "show",
+        "--property=ActiveState",
+        "--property=LoadState",
+        UNIT_SERVICE,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return UnitState::Unknown;
+    };
+    if !out.status.success() {
+        return UnitState::Unknown;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut load = None;
+    let mut active = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("LoadState=") {
+            load = Some(v.trim());
+        }
+        if let Some(v) = line.strip_prefix("ActiveState=") {
+            active = Some(v.trim());
+        }
+    }
+    match (load, active) {
+        // An operator masked the unit: policy, not a state to schedule through.
+        (Some("masked"), _) => UnitState::Masked,
+        // A unit that has never existed, or one that finished and was
+        // collected, is idle.
+        (Some("not-found"), _) => UnitState::Inactive,
+        (_, Some("inactive" | "failed")) => UnitState::Inactive,
+        (
+            Some("loaded"),
+            Some("active" | "activating" | "reloading" | "deactivating" | "maintenance"),
+        ) => UnitState::Active,
+        _ => UnitState::Unknown,
+    }
 }
 
 /// Start exactly one transient unit:
 ///
 /// ```text
-/// systemd-run --user --unit=ebbtop-agent-upgrade --on-active=2 --collect \
+/// systemd-run --user --unit=ebbtop-agent-upgrade --collect \
 ///   <staging>/install-agent.sh --update --prebuilt
 /// ```
 ///
 /// `--collect` keeps a finished run from lingering as a failed unit, and the
 /// missing `--wait`/`--pipe` is deliberate: the HTTP reply must flush before
-/// the installer stops the agent.
+/// the installer stops the agent. There is no timer: the caller invokes this
+/// only after the response bytes have been handed to the transport.
 pub fn start_unit(cfg: &UpgradeConfig, installer: &Path) -> Result<(), Refusal> {
     let mut cmd = Command::new("systemd-run");
     apply_tool_path(&mut cmd, cfg);
     cmd.arg("--user")
         .arg(format!("--unit={UNIT}"))
-        .arg(format!("--on-active={UNIT_DELAY_SECS}"))
         .arg("--collect")
         .arg(installer)
         .arg("--update")
@@ -786,41 +1261,14 @@ pub fn start_unit(cfg: &UpgradeConfig, installer: &Path) -> Result<(), Refusal> 
     match cmd.output() {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let last = err
-                .lines()
-                .map(str::trim)
-                .rfind(|l| !l.is_empty())
-                .unwrap_or("")
-                .to_string();
-            Err(Refusal::UnitStart(last))
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(classify_manager_failure(&stderr).refusal())
         }
-        Err(_) => Err(Refusal::UnitStart("systemd-run could not be run".into())),
-    }
-}
-
-/// Remove every `*.tar.gz` under `updates/`. Archives are transient: the
-/// installer runs from the staged directory, so no archive can be an input to
-/// a unit that is still running, and a refused or abandoned upload must not
-/// accumulate.
-pub fn sweep_archives(dir: &Path) -> Vec<String> {
-    let mut removed = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return removed;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|e| e == "gz") {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if std::fs::remove_file(&path).is_ok() {
-                removed.push(name);
-            }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ManagerDiagnostic::NotAvailable.refusal())
         }
+        Err(_) => Err(ManagerDiagnostic::StartFailed.refusal()),
     }
-    removed
 }
 
 /// Keep the newest `keep` entries under `updates/`, never removing
@@ -971,19 +1419,18 @@ mod tests {
             self
         }
 
-        fn bytes(&self) -> Vec<u8> {
+        /// The uncompressed tar stream for this package.
+        fn tar(&self) -> Vec<u8> {
             let entries: Vec<(&str, &[u8])> = self
                 .members
                 .iter()
                 .map(|(n, d)| (n.as_str(), d.as_slice()))
                 .collect();
-            gzip(&make_tar(&entries))
+            make_tar(&entries)
         }
 
-        fn written(&self, dir: &Path) -> PathBuf {
-            let path = dir.join("pkg.tar.gz");
-            std::fs::write(&path, self.bytes()).unwrap();
-            path
+        fn bytes(&self) -> Vec<u8> {
+            gzip(&self.tar())
         }
     }
 
@@ -991,26 +1438,99 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    // ---------------------------------------------------------------- parsing
+    /// Stage `bytes` into a fresh `updates/` under `dir`, as production does.
+    fn stage_into(dir: &Path, bytes: &[u8], version: &str) -> Result<StagedTree, Refusal> {
+        let updates = dir.join(UPDATES_DIR);
+        let staging = updates.join(format!("staging-{version}"));
+        stage(bytes, &updates, &staging, version)
+    }
+
+    /// A directory of fake tools; every invocation appends one line per argv
+    /// element followed by `===`.
+    fn fake_tool(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let path = tools.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        tools
+    }
+
+    fn cfg_for(dir: &Path, tools: Option<PathBuf>) -> UpgradeConfig {
+        UpgradeConfig {
+            enabled: true,
+            platform_supported: true,
+            state_dir: dir.to_path_buf(),
+            tool_path: tools,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn invocations(log: &Path) -> Vec<Vec<String>> {
+        let Ok(text) = std::fs::read_to_string(log) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        for line in text.lines() {
+            if line == "===" {
+                out.push(std::mem::take(&mut current));
+            } else {
+                current.push(line.to_string());
+            }
+        }
+        out
+    }
+
+    // --------------------------------------------------------- version domain
 
     #[test]
-    fn version_header_is_dotted_numeric_and_may_carry_the_tag_prefix() {
-        assert_eq!(normalize_version("0.5.1").as_deref(), Some("0.5.1"));
-        assert_eq!(normalize_version("v0.5.1").as_deref(), Some("0.5.1"));
-        assert_eq!(normalize_version(" 0.5.1 ").as_deref(), Some("0.5.1"));
-        for bad in [
-            "",
-            "v",
-            "0..1",
-            ".0.1",
-            "0.5.1-rc1",
-            "0.5.1/../..",
-            "../0.5.1",
-            "0.5.1+meta",
-            "1.1234567890",
-        ] {
-            assert_eq!(normalize_version(bad), None, "{bad} must be refused");
+    fn the_version_domain_is_the_stable_domain_the_client_enforces() {
+        // Table from the correction card, plus the edges of the domain.
+        let admitted = ["0.5.1", "0.5.1.0", "0.5", "v0.5.1", "0.5.1.2"];
+        for raw in admitted {
+            assert_eq!(
+                normalize_version(raw).as_deref(),
+                Some(raw.strip_prefix('v').unwrap_or(raw)),
+                "{raw} is inside the stable domain"
+            );
         }
+        let refused = [
+            "0.5.1-rc.1",   // pre-release
+            "v0.5.1-rc1",   // pre-release behind the tag prefix
+            "0.5.1.2.3",    // five components
+            "1",            // one component
+            "1.2.3.4.5.6",  // six components
+            "",             // empty
+            "v",            // bare prefix
+            "0..1",         // empty component
+            ".0.1",         // leading dot
+            "0.5.1+meta",   // build metadata
+            "0.5.1/../..",  // path characters
+            "1.1234567890", // component over nine digits
+            "dev",          // not numeric
+        ];
+        for raw in refused {
+            assert_eq!(normalize_version(raw), None, "{raw} must be refused");
+        }
+    }
+
+    #[test]
+    fn missing_components_count_as_zero() {
+        assert!(is_newer("0.5.1", "0.5.0"));
+        // 0.5.1.0 and 0.5.1 are the same version, not a newer one.
+        assert!(!is_newer("0.5.1.0", "0.5.1"));
+        assert!(is_newer("0.5.1.1", "0.5.1"));
+        assert!(is_newer("0.6", "0.5.9"));
+        assert!(!is_newer("0.5", "0.5.0"));
+        assert!(!is_newer("0.5.0", "0.5"));
+        assert!(!is_newer("0.4.9", "0.5.0"));
+        assert!(!is_newer("nope", "0.5.0"));
+        assert!(!is_newer("0.5.1", "nope"));
     }
 
     #[test]
@@ -1025,18 +1545,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_strictly_newer_target_passes() {
-        assert!(is_newer("0.5.1", "0.5.0"));
-        assert!(is_newer("0.6.0", "0.5.9"));
-        assert!(!is_newer("0.5.0", "0.5.0"));
-        assert!(!is_newer("0.4.9", "0.5.0"));
-        assert!(is_newer("0.5.1.1", "0.5.1"));
-        assert!(is_newer("1", "0.9.9"));
-        assert!(!is_newer("nope", "0.5.0"));
-        assert!(!is_newer("0.5.1", "nope"));
-    }
-
-    #[test]
     fn the_wire_names_are_pinned() {
         // A one-character slip here is invisible to the client and refuses
         // every real push, so the contract names are asserted literally.
@@ -1044,6 +1552,7 @@ mod tests {
         assert_eq!(HEADER_VERSION, "x-ebbtop-target-version");
         assert_eq!(HEADER_SHA256, "x-ebbtop-sha256");
         assert_eq!(UNIT, "ebbtop-agent-upgrade");
+        assert_eq!(UNIT_SERVICE, "ebbtop-agent-upgrade.service");
         assert_eq!(UPDATES_DIR, "updates");
     }
 
@@ -1071,33 +1580,240 @@ mod tests {
     #[test]
     fn refusal_statuses_match_the_spec_table() {
         assert_eq!(Refusal::BadHeader.status(), 400);
+        assert_eq!(Refusal::BadBody.status(), 400);
         assert_eq!(Refusal::Disabled.status(), 403);
         assert_eq!(Refusal::ReadOnly.status(), 403);
+        assert_eq!(Refusal::NotOperator.status(), 403);
         assert_eq!(Refusal::NotNewer.status(), 409);
         assert_eq!(Refusal::Busy.status(), 409);
+        assert_eq!(Refusal::StateUnknown.status(), 409);
         assert_eq!(Refusal::TooLarge.status(), 413);
         assert_eq!(Refusal::Archive("member set").status(), 422);
+        assert_eq!(Refusal::Archive("framing").status(), 422);
         assert_eq!(Refusal::Staging.status(), 500);
-        assert_eq!(Refusal::UnitStart(String::new()).status(), 500);
+        assert_eq!(
+            Refusal::UnitStart(ManagerDiagnostic::StartFailed).status(),
+            500
+        );
         assert_eq!(Refusal::UnsupportedPlatform.status(), 501);
         // Wire reasons are stable and carry no token material.
         assert_eq!(Refusal::Disabled.reason(), "remote upgrade disabled");
         assert_eq!(Refusal::ReadOnly.reason(), "read-only token scope");
+        assert_eq!(Refusal::BadBody.reason(), "incomplete request body");
         assert_eq!(Refusal::NotNewer.reason(), "target version is not newer");
+        assert_eq!(Refusal::Busy.reason(), "upgrade already in progress");
+        assert_eq!(Refusal::StateUnknown.reason(), "upgrade state unknown");
         assert_eq!(Refusal::TooLarge.reason(), "package too large");
         assert_eq!(
-            Refusal::Archive("member set").reason(),
-            "archive refused: member set"
+            Refusal::Archive("framing").reason(),
+            "archive refused: framing"
         );
         assert_eq!(Refusal::Staging.reason(), "staging failed");
         assert_eq!(
-            Refusal::UnitStart(String::new()).reason(),
-            "upgrade unit did not start"
+            Refusal::UnsupportedManager(ManagerDiagnostic::PolicyRefused).reason(),
+            "unsupported manager"
         );
         assert_eq!(
-            Refusal::UnsupportedPlatform.reason(),
-            "unsupported platform"
+            Refusal::UnsupportedManager(ManagerDiagnostic::PolicyRefused).status(),
+            501
         );
+    }
+
+    // ------------------------------------------------------ manager allowlist
+
+    #[test]
+    fn a_manager_that_cannot_take_transient_units_is_unsupported() {
+        // Capability class: 501, so the client falls back to the notice.
+        for stderr in [
+            "systemd-run: unrecognized option '--collect'",
+            "Unknown operation",
+            "Failed to connect to bus: No medium found",
+            "Transient units are not supported on this system",
+            "No such file or directory",
+        ] {
+            let d = classify_manager_failure(stderr);
+            assert_eq!(d.class(), ManagerClass::Unsupported, "{stderr}: {d:?}");
+            assert_eq!(d.refusal().status(), 501, "{stderr}");
+            assert_eq!(d.refusal().reason(), "unsupported manager", "{stderr}");
+        }
+    }
+
+    #[test]
+    fn a_policy_refusal_is_unsupported_with_its_own_code() {
+        for stderr in [
+            "Access denied",
+            "Interactive authentication required",
+            "polkit: authorization required",
+            "Unit ebbtop-agent-upgrade.service is masked",
+        ] {
+            let d = classify_manager_failure(stderr);
+            assert_eq!(d, ManagerDiagnostic::PolicyRefused, "{stderr}");
+            assert_eq!(d.class(), ManagerClass::Unsupported);
+            assert_eq!(d.refusal().status(), 501, "{stderr}");
+            assert_eq!(d.code(), "manager-policy-refused");
+        }
+    }
+
+    #[test]
+    fn an_operational_start_failure_stays_500() {
+        for stderr in [
+            "Job for ebbtop-agent-upgrade.service failed because the control process exited",
+            "Failed to start transient service unit: Transaction is destructive",
+            "",
+        ] {
+            let d = classify_manager_failure(stderr);
+            assert_eq!(d, ManagerDiagnostic::StartFailed, "{stderr}");
+            assert_eq!(d.class(), ManagerClass::Operational);
+            assert_eq!(d.refusal().status(), 500, "{stderr}");
+            assert_eq!(d.refusal().reason(), "upgrade unit did not start");
+        }
+    }
+
+    #[test]
+    fn the_journal_records_a_code_and_never_child_output() {
+        // A diagnostic that carries something a child could have printed: the
+        // journal line keeps the code and drops every byte of the text.
+        let leaked = "/home/operator/.config/ebbtop/token=deadbeef";
+        let d = classify_manager_failure(leaked);
+        let line = journal_line(&d.refusal());
+        assert!(line.contains(d.code()), "{line}");
+        assert!(!line.contains("deadbeef"), "{line}");
+        assert!(!line.contains("/home/operator"), "{line}");
+
+        // The same holds for a start failure carrying arbitrary stderr.
+        let tools = tmp();
+        let log = tools.path().join("argv.log");
+        let dir = tools.path();
+        let body = format!(
+            "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; printf '===\\n'; }} >> {}\nprintf '%s\\n' '{}' >&2\nexit 1\n",
+            log.display(),
+            "/home/operator/.config/ebbtop/token=deadbeef"
+        );
+        let bins = fake_tool(dir, "systemd-run", &body);
+        let cfg = cfg_for(dir, Some(bins));
+        let err = start_unit(&cfg, &dir.join("install-agent.sh")).unwrap_err();
+        assert_eq!(err.status(), 500);
+        let line = journal_line(&err);
+        assert!(!line.contains("deadbeef"), "{line}");
+        assert!(!line.contains("/home/operator"), "{line}");
+    }
+
+    // ------------------------------------------------------------ supervisor
+
+    #[test]
+    fn the_supervisor_state_is_distinguished_from_unknown() {
+        let dir = tmp();
+        // An active unit.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=activating\\n'\nexit 0\n",
+        );
+        assert_eq!(
+            unit_state(&cfg_for(dir.path(), Some(tools))),
+            UnitState::Active
+        );
+
+        // A unit that never existed, and one that finished and was collected.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'LoadState=not-found\\nActiveState=inactive\\n'\nexit 0\n",
+        );
+        assert_eq!(
+            unit_state(&cfg_for(dir.path(), Some(tools))),
+            UnitState::Inactive
+        );
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\n'\nexit 0\n",
+        );
+        assert_eq!(
+            unit_state(&cfg_for(dir.path(), Some(tools))),
+            UnitState::Inactive
+        );
+
+        // A probe that cannot run, or answers something unrecognised, is
+        // unknown: never inactive.
+        // Masked by an operator: policy, distinguished from idle.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'LoadState=masked\\nActiveState=inactive\\n'\nexit 0\n",
+        );
+        assert_eq!(
+            unit_state(&cfg_for(dir.path(), Some(tools))),
+            UnitState::Masked
+        );
+
+        let tools = fake_tool(dir.path(), "systemctl", "#!/bin/sh\nexit 1\n");
+        assert_eq!(
+            unit_state(&cfg_for(dir.path(), Some(tools))),
+            UnitState::Unknown
+        );
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'nonsense\\n'\nexit 0\n",
+        );
+        assert_eq!(
+            unit_state(&cfg_for(dir.path(), Some(tools))),
+            UnitState::Unknown
+        );
+    }
+
+    #[test]
+    fn the_manager_probe_separates_capability_policy_and_operation() {
+        let dir = tmp();
+
+        // Reachable and new enough.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf '259.9-0ubuntu0.1\\n'\nexit 0\n",
+        );
+        assert_eq!(probe_manager(&cfg_for(dir.path(), Some(tools))), Ok(()));
+
+        // Too old for --collect.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf '219\\n'\nexit 0\n",
+        );
+        let err = probe_manager(&cfg_for(dir.path(), Some(tools))).unwrap_err();
+        assert_eq!(err.status(), 501);
+        assert_eq!(err.code(), "manager-too-old");
+
+        // No user manager at all: capability, 501.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'Failed to connect to bus: No medium found\\n' >&2\nexit 1\n",
+        );
+        let err = probe_manager(&cfg_for(dir.path(), Some(tools))).unwrap_err();
+        assert_eq!(err.status(), 501);
+        assert_eq!(err.code(), "manager-not-available");
+
+        // Policy: 501 with its own code.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'Access denied\\n' >&2\nexit 1\n",
+        );
+        let err = probe_manager(&cfg_for(dir.path(), Some(tools))).unwrap_err();
+        assert_eq!(err.status(), 501);
+        assert_eq!(err.code(), "manager-policy-refused");
+
+        // An operational fault in an otherwise reachable manager: 500.
+        let tools = fake_tool(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'Failed to get properties: Connection timed out\\n' >&2\nexit 1\n",
+        );
+        let err = probe_manager(&cfg_for(dir.path(), Some(tools))).unwrap_err();
+        assert_eq!(err.status(), 500);
+        assert_eq!(err.code(), "manager-start-failed");
     }
 
     // --------------------------------------------------------------- archives
@@ -1106,10 +1822,10 @@ mod tests {
     fn a_valid_package_is_verified_and_staged() {
         let dir = tmp();
         let pkg = Pkg::new("0.5.9");
-        let archive = pkg.written(dir.path());
-        let staging = dir.path().join("staging");
-        verify_and_extract(&archive, &staging, "0.5.9").unwrap();
+        // The guard owns the tree: dropping it would remove what we inspect.
+        let mut tree = stage_into(dir.path(), &pkg.bytes(), "0.5.9").unwrap();
 
+        let staging = dir.path().join(UPDATES_DIR).join("staging-0.5.9");
         let names: Vec<String> = std::fs::read_dir(&staging)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
@@ -1117,6 +1833,12 @@ mod tests {
         assert_eq!(names.len(), PKG_MEMBERS.len());
         for want in PKG_MEMBERS {
             assert!(names.iter().any(|n| n == want), "{want} was not staged");
+        }
+        // Custody: every staged byte is the byte from the buffer that was
+        // hashed and verified, not a re-read of some file on disk.
+        for (name, data) in &pkg.members {
+            let staged = std::fs::read(staging.join(name)).unwrap();
+            assert_eq!(&staged, data, "{name} was not staged from the buffer");
         }
         #[cfg(unix)]
         {
@@ -1127,41 +1849,38 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o755, "the unit execs install-agent.sh");
+            let dir_mode = std::fs::metadata(&staging).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "the staged tree is private to the agent");
         }
+        tree.disarm();
     }
 
     #[test]
     fn a_wrong_member_set_is_refused() {
         let dir = tmp();
-        let archive = Pkg::new("0.5.9")
-            .with("extra-note.txt", b"hello".to_vec())
-            .written(dir.path());
+        let pkg = Pkg::new("0.5.9").with("extra-note.txt", b"hello".to_vec());
         assert_eq!(
-            verify_and_extract(&archive, &dir.path().join("s"), "0.5.9"),
-            Err(Refusal::Archive("member set"))
+            stage_into(dir.path(), &pkg.bytes(), "0.5.9").err(),
+            Some(Refusal::Archive("member set"))
         );
 
         // A package missing a member is refused the same way.
         let mut pkg = Pkg::new("0.5.9");
         pkg.members.retain(|(n, _)| n != "THIRD-PARTY-NOTICES");
-        let archive = pkg.written(dir.path());
+        let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            verify_and_extract(&archive, &dir.path().join("s2"), "0.5.9"),
-            Err(Refusal::Archive("member set"))
+            stage(&pkg.bytes(), &updates, &updates.join("s2"), "0.5.9").err(),
+            Some(Refusal::Archive("member set"))
         );
     }
 
     #[test]
     fn a_path_member_is_refused() {
         let dir = tmp();
-        // A member that is a path even though the name would otherwise be
-        // plausible: the tar name field carries a directory component.
-        let archive = Pkg::new("0.5.9")
-            .with("sub/ebbtop-agent", b"x".to_vec())
-            .written(dir.path());
+        let pkg = Pkg::new("0.5.9").with("sub/ebbtop-agent", b"x".to_vec());
         assert_eq!(
-            verify_and_extract(&archive, &dir.path().join("s"), "0.5.9"),
-            Err(Refusal::Archive("path member"))
+            stage_into(dir.path(), &pkg.bytes(), "0.5.9").err(),
+            Some(Refusal::Archive("path member"))
         );
     }
 
@@ -1169,39 +1888,36 @@ mod tests {
     fn inner_sums_must_verify_the_members() {
         let dir = tmp();
         // Same member set, but SHA256SUMS lies about one member.
-        let archive = Pkg::new("0.5.9")
-            .with(
-                "SHA256SUMS",
-                format!(
-                    "{}  BUILD\n{}  ebbtop-agent\n{}  ebbtop-agent.service\n{}  THIRD-PARTY-NOTICES\n",
-                    "0".repeat(64),
-                    sha256_hex(b"\x7fELF fake agent binary"),
-                    sha256_hex(b"[Service]\nExecStart=%h/services/ebbtop-agent/bin/ebbtop-agent --port 45976\n"),
-                    sha256_hex(b"third party notices\n"),
-                )
-                .into_bytes(),
+        let pkg = Pkg::new("0.5.9").with(
+            "SHA256SUMS",
+            format!(
+                "{}  BUILD\n{}  ebbtop-agent\n{}  ebbtop-agent.service\n{}  THIRD-PARTY-NOTICES\n",
+                "0".repeat(64),
+                sha256_hex(b"\x7fELF fake agent binary"),
+                sha256_hex(b"[Service]\nExecStart=%h/services/ebbtop-agent/bin/ebbtop-agent --port 45976\n"),
+                sha256_hex(b"third party notices\n"),
             )
-            .written(dir.path());
+            .into_bytes(),
+        );
         assert_eq!(
-            verify_and_extract(&archive, &dir.path().join("s"), "0.5.9"),
-            Err(Refusal::Archive("inner sums"))
+            stage_into(dir.path(), &pkg.bytes(), "0.5.9").err(),
+            Some(Refusal::Archive("inner sums"))
         );
 
         // A SHA256SUMS that does not cover all four payload members.
-        let archive = Pkg::new("0.5.9")
-            .with(
-                "SHA256SUMS",
-                format!(
-                    "{}  BUILD\n{}  ebbtop-agent\n",
-                    sha256_hex(b"commit=7410726\nversion=0.5.9\n"),
-                    sha256_hex(b"\x7fELF fake agent binary")
-                )
-                .into_bytes(),
+        let pkg = Pkg::new("0.5.9").with(
+            "SHA256SUMS",
+            format!(
+                "{}  BUILD\n{}  ebbtop-agent\n",
+                sha256_hex(b"commit=7410726\nversion=0.5.9\n"),
+                sha256_hex(b"\x7fELF fake agent binary")
             )
-            .written(dir.path());
+            .into_bytes(),
+        );
+        let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            verify_and_extract(&archive, &dir.path().join("s2"), "0.5.9"),
-            Err(Refusal::Archive("inner sums"))
+            stage(&pkg.bytes(), &updates, &updates.join("s2"), "0.5.9").err(),
+            Some(Refusal::Archive("inner sums"))
         );
     }
 
@@ -1209,31 +1925,36 @@ mod tests {
     fn build_version_must_equal_the_header() {
         let dir = tmp();
         // An internally consistent 0.5.8 package pushed as 0.5.9.
-        let archive = Pkg::new("0.5.8").written(dir.path());
+        let pkg = Pkg::new("0.5.8");
         assert_eq!(
-            verify_and_extract(&archive, &dir.path().join("s"), "0.5.9"),
-            Err(Refusal::Archive("BUILD version"))
+            stage_into(dir.path(), &pkg.bytes(), "0.5.9").err(),
+            Some(Refusal::Archive("BUILD version"))
         );
         // A BUILD with no version line at all (sums rebuilt so the refusal is
         // BUILD's, not the inner sums').
-        let archive = Pkg::new("0.5.9")
+        let pkg = Pkg::new("0.5.9")
             .with("BUILD", b"commit=7410726\n".to_vec())
-            .rebuild_sums()
-            .written(dir.path());
+            .rebuild_sums();
+        let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            verify_and_extract(&archive, &dir.path().join("s2"), "0.5.9"),
-            Err(Refusal::Archive("BUILD version"))
+            stage(&pkg.bytes(), &updates, &updates.join("s2"), "0.5.9").err(),
+            Some(Refusal::Archive("BUILD version"))
         );
     }
 
     #[test]
     fn a_non_gzip_body_is_an_unreadable_archive() {
         let dir = tmp();
-        let path = dir.path().join("not-a-tarball.tar.gz");
-        std::fs::write(&path, b"definitely not gzip").unwrap();
+        let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            verify_and_extract(&path, &dir.path().join("s"), "0.5.9"),
-            Err(Refusal::Archive("unreadable archive"))
+            stage(
+                b"definitely not gzip",
+                &updates,
+                &updates.join("s"),
+                "0.5.9"
+            )
+            .err(),
+            Some(Refusal::Archive("unreadable archive"))
         );
     }
 
@@ -1242,75 +1963,298 @@ mod tests {
         let dir = tmp();
         let mut tar = make_tar(&[("BUILD", b"version=0.5.9\n")]);
         tar[0] ^= 0xff; // break the first header's checksum
-        let path = dir.path().join("broken.tar.gz");
-        std::fs::write(&path, gzip(&tar)).unwrap();
+        let updates = dir.path().join(UPDATES_DIR);
         assert_eq!(
-            verify_and_extract(&path, &dir.path().join("s"), "0.5.9"),
-            Err(Refusal::Archive("unreadable archive"))
+            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            Some(Refusal::Archive("unreadable archive"))
         );
     }
 
-    #[tokio::test]
-    async fn receive_writes_a_private_file_and_verifies_the_hash() {
-        let dir = tmp();
-        let dest = dir.path().join("pkg.tar.gz");
-        let body = vec![7u8; 4096];
-        let want = sha256_hex(&body);
-        receive(Body::from(body.clone()), &dest, &want)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), body);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
-            assert_eq!(
-                mode, 0o600,
-                "a pushed archive must not be readable by others"
-            );
-        }
-    }
+    // ---------------------------------------------------------------- framing
 
-    #[tokio::test]
-    async fn a_hash_mismatch_deletes_the_staged_archive() {
+    #[test]
+    fn the_end_of_archive_record_is_required() {
         let dir = tmp();
-        let dest = dir.path().join("pkg.tar.gz");
-        let err = receive(Body::from(vec![1u8; 128]), &dest, &"0".repeat(64))
-            .await
-            .unwrap_err();
-        assert_eq!(err, Refusal::Archive("sha256 mismatch"));
-        assert_eq!(err.status(), 422);
-        assert!(!dest.exists(), "a refused upload leaves no file");
-    }
+        let mut tar = Pkg::new("0.5.9").tar();
+        // Drop the two zero records: a stream that stops after the last
+        // member is not a complete tar file.
+        tar.truncate(tar.len() - 1024);
+        let updates = dir.path().join(UPDATES_DIR);
+        assert_eq!(
+            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
+        );
 
-    #[tokio::test]
-    async fn an_oversized_body_is_refused_and_deleted() {
-        let dir = tmp();
-        let dest = dir.path().join("pkg.tar.gz");
-        let body = vec![0u8; MAX_ARCHIVE_BYTES + 1];
-        let err = receive(Body::from(body), &dest, &"0".repeat(64))
-            .await
-            .unwrap_err();
-        assert_eq!(err, Refusal::TooLarge);
-        assert!(!dest.exists(), "an oversized upload leaves no file");
+        // One zero record only.
+        let mut tar = Pkg::new("0.5.9").tar();
+        tar.truncate(tar.len() - 512);
+        assert_eq!(
+            stage(&gzip(&tar), &updates, &updates.join("s2"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
+        );
     }
 
     #[test]
-    fn sweep_archives_removes_only_archives() {
+    fn the_published_zero_padding_is_accepted_and_trailing_bytes_are_not() {
         let dir = tmp();
-        let updates = dir.path().join("updates");
-        std::fs::create_dir_all(updates.join("staging-0.5.9-abc")).unwrap();
-        std::fs::write(updates.join("0.5.9-abc.tar.gz"), b"partial").unwrap();
-        std::fs::write(updates.join("stale.tar.gz"), b"partial").unwrap();
-        let mut removed = sweep_archives(&updates);
-        removed.sort();
-        assert_eq!(removed, vec!["0.5.9-abc.tar.gz", "stale.tar.gz"]);
-        assert!(
-            updates.join("staging-0.5.9-abc").is_dir(),
-            "staging survives"
+        let updates = dir.path().join(UPDATES_DIR);
+
+        // GNU tar pads the archive to a 10240-byte record: extra zero bytes
+        // after the end-of-archive record are the published shape.
+        let mut tar = Pkg::new("0.5.9").tar();
+        let padded = tar.len().div_ceil(10240) * 10240;
+        tar.extend(std::iter::repeat_n(0u8, padded - tar.len()));
+        assert!(tar.len() > 1024);
+        stage(&gzip(&tar), &updates, &updates.join("padded"), "0.5.9").unwrap();
+
+        // Anything non-zero after the record is trailing garbage.
+        let mut tar = Pkg::new("0.5.9").tar();
+        tar.extend_from_slice(&header("smuggled", 6, 0o644, b'0'));
+        tar.extend_from_slice(b"secret");
+        assert_eq!(
+            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
         );
-        assert!(!updates.join("0.5.9-abc.tar.gz").exists());
-        assert!(!updates.join("stale.tar.gz").exists());
+    }
+
+    #[test]
+    fn a_base_256_size_field_is_refused() {
+        let dir = tmp();
+        let updates = dir.path().join(UPDATES_DIR);
+        let mut tar = Pkg::new("0.5.9").tar();
+        // GNU's base-256 encoding: the high bit of the size field is set.
+        tar[124] = 0x80;
+        tar[125] = 0x00;
+        // Keep the header checksum valid for the mutated header.
+        let mut block = [0u8; 512];
+        block.copy_from_slice(&tar[..512]);
+        for slot in &mut block[148..156] {
+            *slot = b' ';
+        }
+        let sum: u64 = block.iter().map(|x| *x as u64).sum();
+        tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        assert_eq!(
+            stage(&gzip(&tar), &updates, &updates.join("s"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
+        );
+    }
+
+    #[test]
+    fn a_gzip_stream_that_does_not_end_cleanly_is_refused() {
+        let dir = tmp();
+        let updates = dir.path().join(UPDATES_DIR);
+
+        // A truncated gzip stream (the CRC and length trailer are gone).
+        let full = Pkg::new("0.5.9").bytes();
+        let truncated = &full[..full.len() - 6];
+        assert_eq!(
+            stage(truncated, &updates, &updates.join("s"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
+        );
+
+        // A byte appended after the gzip stream: not a member, not padding.
+        let mut with_tail = full.clone();
+        with_tail.extend_from_slice(b"garbage after the member");
+        assert_eq!(
+            stage(&with_tail, &updates, &updates.join("s2"), "0.5.9").err(),
+            Some(Refusal::Archive("framing"))
+        );
+    }
+
+    #[test]
+    fn a_refused_archive_leaves_no_staging_tree() {
+        let dir = tmp();
+        let pkg = Pkg::new("0.5.9").with("extra-note.txt", b"hello".to_vec());
+        assert!(stage_into(dir.path(), &pkg.bytes(), "0.5.9").is_err());
+        let updates = dir.path().join(UPDATES_DIR);
+        // `updates/` may exist (it is created before the tree), but no staging
+        // directory and no file may be left behind.
+        let left: Vec<String> = std::fs::read_dir(&updates)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn staging_directory_must_be_private_and_owned() {
+        let dir = tmp();
+        let pkg = Pkg::new("0.5.9").bytes();
+        let updates = dir.path().join(UPDATES_DIR);
+        std::fs::create_dir_all(&updates).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Group/other-writable `updates/`: fail closed rather than chmod
+            // somebody else's directory into shape.
+            std::fs::set_permissions(&updates, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(
+                stage(&pkg, &updates, &updates.join("s"), "0.5.9").err(),
+                Some(Refusal::Staging)
+            );
+            std::fs::set_permissions(&updates, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // A retry with the same version and digest replaces the earlier tree
+        // rather than appending a second one: the directory is ours (0700) and
+        // the admission lock means no live unit can be using it.
+        std::fs::create_dir_all(updates.join("s")).unwrap();
+        std::fs::write(updates.join("s").join("stale"), b"x").unwrap();
+        let tree = stage(&pkg, &updates, &updates.join("s"), "0.5.9").unwrap();
+        assert!(
+            !updates.join("s").join("stale").exists(),
+            "stale tree replaced"
+        );
+        assert!(updates.join("s").join("install-agent.sh").exists());
+        drop(tree);
+        // And a updates/ path that is a file cannot be staged into.
+        let file_updates = dir.path().join("not-a-dir");
+        std::fs::write(&file_updates, b"x").unwrap();
+        assert_eq!(
+            stage(&pkg, &file_updates, &file_updates.join("s"), "0.5.9").err(),
+            Some(Refusal::Staging)
+        );
+    }
+
+    #[test]
+    fn a_dropped_staging_tree_is_removed_unless_the_unit_owns_it() {
+        let dir = tmp();
+        let pkg = Pkg::new("0.5.9");
+        let updates = dir.path().join(UPDATES_DIR);
+        let staging = updates.join("staging-0.5.9");
+
+        let tree = stage(&pkg.bytes(), &updates, &staging, "0.5.9").unwrap();
+        drop(tree);
+        assert!(!staging.exists(), "a dropped request leaves no staged tree");
+
+        let mut tree = stage(&pkg.bytes(), &updates, &staging, "0.5.9").unwrap();
+        tree.disarm();
+        drop(tree);
+        assert!(staging.exists(), "the unit owns the tree after a start");
+    }
+
+    // ------------------------------------------------------------------ body
+
+    #[tokio::test]
+    async fn read_body_keeps_the_bytes_it_hashed() {
+        let body = vec![7u8; 4096];
+        let buf = read_body(Body::from(body.clone())).await.unwrap();
+        assert_eq!(buf, body);
+        assert_eq!(sha256_hex(&buf), sha256_hex(&body));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_too_large() {
+        let body = vec![0u8; MAX_ARCHIVE_BYTES + 1];
+        assert_eq!(
+            read_body(Body::from(body)).await.unwrap_err(),
+            Refusal::TooLarge
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_breaks_below_the_cap_is_a_bad_body_not_too_large() {
+        // The first chunk is fine and well under the cap; the second fails.
+        let stream = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"first chunk")),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        let err = read_body(Body::from_stream(stream)).await.unwrap_err();
+        assert_eq!(err, Refusal::BadBody);
+        assert_eq!(err.status(), 400, "a broken upload is not 413");
+    }
+
+    // ------------------------------------------------------------ unit control
+
+    #[test]
+    fn start_unit_uses_the_one_proven_argv_and_no_timer() {
+        let dir = tmp();
+        let log = dir.path().join("argv.log");
+        let body = format!(
+            "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; printf '===\\n'; }} >> {}\nexit 0\n",
+            log.display()
+        );
+        let tools = fake_tool(dir.path(), "systemd-run", &body);
+        let cfg = cfg_for(dir.path(), Some(tools));
+        let installer = dir.path().join("staging").join("install-agent.sh");
+        start_unit(&cfg, &installer).unwrap();
+        let calls = invocations(&log);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0],
+            vec![
+                "--user".to_string(),
+                format!("--unit={UNIT}"),
+                "--collect".to_string(),
+                installer.display().to_string(),
+                "--update".to_string(),
+                "--prebuilt".to_string(),
+            ],
+            "the argv is pinned: no timer, no shell"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_unit_start_follows_the_json_chunk() {
+        let dir = tmp();
+        let log = dir.path().join("argv.log");
+        let body = format!(
+            "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; printf '===\\n'; }} >> {}\nexit 0\n",
+            log.display()
+        );
+        let tools = fake_tool(dir.path(), "systemd-run", &body);
+        let cfg = cfg_for(dir.path(), Some(tools));
+        let pkg = Pkg::new("0.5.9");
+        let updates = dir.path().join(UPDATES_DIR);
+        let staging = updates.join("staging-0.5.9");
+        let tree = stage(&pkg.bytes(), &updates, &staging, "0.5.9").unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+
+        let mut stream = HandoffStream {
+            chunk: Some(Bytes::from_static(b"{\"to_version\":\"0.5.9\"}")),
+            start: Some(StartPlan {
+                cfg,
+                installer: staging.join("install-agent.sh"),
+                tree,
+                _lock: lock,
+            }),
+            pending: None,
+        };
+
+        // The JSON is the first item, and nothing has been started yet: the
+        // transport has not taken it.
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"{\"to_version\":\"0.5.9\"}");
+        assert!(
+            invocations(&log).is_empty(),
+            "the unit must not start while the JSON is still in hand"
+        );
+
+        // The next poll is the handoff event: the unit starts, and the body
+        // ends cleanly.
+        assert!(stream.next().await.is_none());
+        assert_eq!(invocations(&log).len(), 1, "exactly one unit after handoff");
+        assert!(staging.exists(), "the unit owns the tree");
+
+        // Dropping the response before the handoff leaves nothing behind.
+        let pkg = Pkg::new("0.5.8");
+        let staging2 = updates.join("staging-0.5.8");
+        let tree = stage(&pkg.bytes(), &updates, &staging2, "0.5.8").unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+        let stream = HandoffStream {
+            chunk: Some(Bytes::from_static(b"{}")),
+            start: Some(StartPlan {
+                cfg: cfg_for(dir.path(), None),
+                installer: staging2.join("install-agent.sh"),
+                tree,
+                _lock: lock,
+            }),
+            pending: None,
+        };
+        drop(stream);
+        assert!(!staging2.exists(), "a dropped response cleans up");
     }
 
     #[test]
@@ -1334,67 +2278,5 @@ mod tests {
             .collect();
         assert_eq!(left.len(), 2, "{left:?}");
         assert!(left.iter().any(|n| n == "staging-new"));
-    }
-
-    #[test]
-    fn start_unit_uses_the_one_proven_argv() {
-        let dir = tmp();
-        let tools = dir.path().join("tools");
-        std::fs::create_dir_all(&tools).unwrap();
-        let log = dir.path().join("argv.log");
-        let script = format!(
-            "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; printf '===\\n'; }} >> {}\nexit 0\n",
-            log.display()
-        );
-        let path = tools.join("systemd-run");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = UpgradeConfig {
-            enabled: true,
-            platform_supported: true,
-            state_dir: dir.path().to_path_buf(),
-            tool_path: Some(tools),
-            events: Arc::new(Mutex::new(Vec::new())),
-        };
-        let installer = dir.path().join("staging").join("install-agent.sh");
-        start_unit(&cfg, &installer).unwrap();
-        let logged = std::fs::read_to_string(&log).unwrap();
-        let expected = format!(
-            "--user\n--unit={UNIT}\n--on-active={UNIT_DELAY_SECS}\n--collect\n{}\n--update\n--prebuilt\n===\n",
-            installer.display()
-        );
-        assert_eq!(logged, expected);
-    }
-
-    #[test]
-    fn a_failing_systemd_run_is_a_unit_start_refusal() {
-        let dir = tmp();
-        let tools = dir.path().join("tools");
-        std::fs::create_dir_all(&tools).unwrap();
-        let path = tools.join("systemd-run");
-        std::fs::write(&path, "#!/bin/sh\necho 'unit already exists' >&2\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = UpgradeConfig {
-            enabled: true,
-            platform_supported: true,
-            state_dir: dir.path().to_path_buf(),
-            tool_path: Some(tools),
-            events: Arc::new(Mutex::new(Vec::new())),
-        };
-        let err = start_unit(&cfg, &dir.path().join("install-agent.sh")).unwrap_err();
-        assert_eq!(err.status(), 500);
-        assert_eq!(err.reason(), "upgrade unit did not start");
-        assert!(
-            journal_line(&err).contains("unit already exists"),
-            "{err:?}"
-        );
     }
 }
