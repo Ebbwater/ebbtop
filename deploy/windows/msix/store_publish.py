@@ -969,7 +969,9 @@ def publish(
 
     Local checks run first. No Store CLI call happens when a credential is
     missing, the artifact is bad, the listing blocks are invalid, a
-    submission is still open, or dry_run is set. The package first lands
+    submission is still open (other than this release's own uncommitted
+    draft, which the draft publish recreates), or dry_run is set. The
+    package first lands
     in an uncommitted draft (`publish --noCommit`); the draft's listings
     are then patched from the listing doc (What's new per language, repo
     images re-queued as PendingUpload http URLs for the CLI bundle
@@ -1007,12 +1009,44 @@ def publish(
             creds=creds,
         )
     )
-    if before.status.lower() != "published":
+    if before.status.lower() == "pendingcommit":
+        # A previous attempt of THIS release stopped after opening its
+        # draft (the v0.5.0 readback refusal did exactly that), leaving
+        # the submission PendingCommit instead of Published. The draft
+        # is provably ours when it carries this release's package; the
+        # CLI's publish deletes a pending draft before creating its
+        # own, so resuming recreates it from the verified package and
+        # commits nothing twice. Any other draft still refuses.
+        existing = parse_submission_json(
+            _run_cli(
+                [*_cli_argv(cli), "submission", "get", product_id],
+                "submission get",
+                creds=creds,
+            )
+        )
+        packages = _ci_get(existing, "ApplicationPackages") or []
+        names = {
+            str(_ci_get(package, "FileName") or "")
+            for package in packages if isinstance(package, dict)
+        }
+        if msix.name not in names:
+            raise PublishError(
+                f"submission {product_id} is {before.status}; the open "
+                f"draft carries {sorted(names) or 'no package'}, not this "
+                f"release's {msix.name}; refusing to publish over it"
+            )
+        print(
+            f"submission {product_id}: resuming this release's uncommitted "
+            f"draft ({msix.name}); the draft publish recreates it from the "
+            "verified package"
+        )
+    elif before.status.lower() != "published":
         raise PublishError(
             f"submission {product_id} is {before.status or 'unreadable'}; "
             "refusing to publish over an open submission"
         )
-    print(f"submission {product_id}: pre-flight status {before.status}")
+    else:
+        print(f"submission {product_id}: pre-flight status {before.status}")
 
     # Draft flow (Microsoft's documented release-notes pattern): publish
     # with --noCommit so the package lands in a draft, patch the draft's

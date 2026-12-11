@@ -1040,6 +1040,35 @@ class PublishTests(unittest.TestCase):
             self._readback_submission(block.replace("\n", "\r\n") + "\r\n"),
             {"en-us": block}, "Free")
 
+    def test_pending_commit_own_draft_resumes(self):
+        # A stopped attempt of this release leaves its draft
+        # PendingCommit (the v0.5.0 readback refusal did). When the
+        # draft carries this release's package, the draft publish
+        # recreates it from the verified package and the commit
+        # proceeds; nothing was ever committed by the stopped attempt.
+        fake = self.fake_cli({
+            "FAKE_PRE_STATUS": "Submission Status = PendingCommit",
+            "FAKE_PUBLISH_STATUS": "Submission Committed with status CommitStarted",
+            "FAKE_POST_STATUS": "Submission Status = Certification",
+        })
+        report, _expected = self.publish_with_listing(fake)
+        self.assertTrue(report.accepted)
+        self.assertIn("resuming this release's uncommitted draft",
+                      self.stdout())
+
+    def test_pending_commit_foreign_draft_refuses(self):
+        data = self.submission_fixture()
+        data["ApplicationPackages"][0]["FileName"] = "EbbTop-0.9.9-x64.msix"
+        self.write_submission_fixture(data)
+        fake = self.fake_cli({
+            "FAKE_PRE_STATUS": "Submission Status = PendingCommit",
+        })
+        with self.assertRaises(PublishError) as caught:
+            self.publish_with_listing(fake)
+        self.assertIn("refusing to publish over it", str(caught.exception))
+        self.assertNotIn("--noCommit", self.cli_log())
+        self.assertNotIn("submission publish", self.cli_log())
+
     def test_readback_content_mismatch_reports_evidence(self):
         block = "New since 0.4.4: highlights.\n\n- One. First bullet."
         with self.assertRaises(PublishError) as caught:
