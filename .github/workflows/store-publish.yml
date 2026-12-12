@@ -445,6 +445,18 @@ jobs:
           $code = $LASTEXITCODE
           "exit=$code" >> $env:GITHUB_OUTPUT
           if ($code -eq 6) { throw "the Store catalog does not serve this release" }
+          if ($code -notin @(0, 4, 5)) { throw "the Store catalog readback exited $code" }
+          if ($code -eq 4) {
+            Write-Host "::warning::the Store catalog could not be read; the served version is unverified"
+          }
+          if ($code -eq 5) {
+            Write-Host "::warning::certification is still pending; the catalog does not serve this release yet"
+          }
+          # pwsh exits with the last native command's code unless told
+          # otherwise, so the recorded 4/5 states above would otherwise fail
+          # this step (run 48868737776: submission ACCEPTED, catalog exit 5,
+          # run red). Only the mismatch throw above is a failure.
+          exit 0
 
       - name: Write the run summary
         # This workflow must never gate a release: a red run here is a Store
