@@ -15,7 +15,9 @@ a pidfd. These controls pin that behaviour down:
                     trim and `--hold` itself must send nothing, report
                     `refused=`, exit nonzero and count zero reaped, and a
                     sender that fails at delivery time must not be counted as
-                    reaped either.
+                    reaped either. A C library whose `syscall` lookup raises
+                    AttributeError (no such symbol) must produce the same
+                    refusal and close the pidfd it opened, rather than raise.
 
   --live            real `sleep` children of this host: `--spawn` through the
                     CLI, one sleeper killed out from under the ledger, one
@@ -26,8 +28,11 @@ a pidfd. These controls pin that behaviour down:
                     recycled rather than reaped. `--live` also trims two real
                     sleepers through hold's trim path, reports which fd-bound
                     sender this interpreter uses, delivers through the raw
-                    syscall with the stdlib and libc wrappers removed, and
-                    shows that a refused sleeper really is left alive.
+                    syscall with the stdlib and libc wrappers removed, shows
+                    that a refused sleeper really is left alive with its pin
+                    closed, and runs the missing-`syscall`-symbol case through
+                    both CLI entry points in a child process (nonzero exit, no
+                    traceback, no leaked pidfd).
 
 Run:  python3 io_rates_population_selftest.py          # mocked, no processes
       python3 io_rates_population_selftest.py --live   # real sleepers + control
@@ -58,6 +63,85 @@ population = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(population)
 
 SIGKILL = signal.SIGKILL
+
+# Child process that runs one helper entry point with the stdlib and libc
+# senders removed and a C library that exports no `syscall` symbol — the
+# failure that raised AttributeError before. It records every pidfd the helper
+# opens and reports, after main() returns, how many are still open, so the CLI
+# control can assert the refusal closed every pin (and did not raise).
+MISSING_SYMBOL_CLI = '''\
+"""Run one io_rates_population entry point with no fd-bound sender."""
+import importlib.util
+import os
+import signal
+import sys
+
+spec = importlib.util.spec_from_file_location("io_rates_population_cli", __HELPER__)
+population = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(population)
+
+mode, ledger = sys.argv[1], sys.argv[2]
+
+signal.pidfd_send_signal = None
+
+
+def absent_libc():
+    raise population.SenderUnavailable("mocked: libc sender absent")
+
+
+population._libc_sender = absent_libc
+
+
+class NoSyscallSymbol:
+    def __getattr__(self, name):
+        raise AttributeError("%s: undefined symbol (simulated)" % name)
+
+
+population.ctypes.CDLL = lambda *args, **kwargs: NoSyscallSymbol()
+population._noted_refusals = set()
+
+opened = []
+real_pin = population.pin
+
+
+def recording_pin(pid):
+    fd = real_pin(pid)
+    opened.append(fd)
+    return fd
+
+
+population.pin = recording_pin
+
+if mode == "hold":
+    readings = iter([0, 0, 4000, 4000, 4000])
+    population.population = lambda: next(readings, 4000)
+    tick = {"t": 0.0}
+
+    def monotonic():
+        tick["t"] += 1.0
+        return tick["t"]
+
+    population.time.monotonic = monotonic
+    population.time.sleep = lambda seconds: None
+    argv = ["--hold", "2:1", "--seconds", "5", "--pidfile", ledger]
+else:
+    argv = ["--reap", "--pidfile", ledger]
+
+sys.argv = ["io_rates_population.py"] + argv
+rc = population.main()
+
+closed = 0
+for fd in opened:
+    try:
+        os.fstat(fd)
+    except OSError:
+        closed += 1
+    else:
+        os.close(fd)
+sys.stdout.write("pidfds_opened=%d pidfds_closed=%d" % (len(opened), closed))
+sys.stdout.write(chr(10))
+sys.exit(rc if closed == len(opened) else 3)
+'''
 
 
 # --------------------------------------------------------------------------
@@ -158,6 +242,62 @@ def all_senders_gone():
         )
         stack.enter_context(mock.patch.object(population, "_noted_refusals", set()))
         yield numeric
+
+
+@contextlib.contextmanager
+def missing_syscall_symbol():
+    """The libc has no `syscall` symbol; the stdlib and libc senders are gone.
+
+    A C library that does not export `syscall` fails the attribute lookup on
+    CDLL(None) with AttributeError, not OSError. The failure is injected at
+    the lookup itself, so the helper's own resolver runs and the real
+    send_owned() refusal path is what the controls exercise. os.kill is
+    trapped, so a numeric fallback would fail the control.
+    """
+
+    class NoSyscallSymbol:
+        def __getattr__(self, name):
+            raise AttributeError("%s: undefined symbol (simulated)" % name)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(signal, "pidfd_send_signal", None))
+        stack.enter_context(
+            mock.patch.object(population, "_libc_sender", sender_unavailable)
+        )
+        stack.enter_context(
+            mock.patch.object(
+                population.ctypes, "CDLL", lambda *a, **k: NoSyscallSymbol()
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                os, "kill", side_effect=AssertionError("numeric kill attempted")
+            )
+        )
+        stack.enter_context(mock.patch.object(population, "_noted_refusals", set()))
+        yield
+
+
+def assert_closed(fd):
+    """The fd is no longer open (a refusal must not hand it away or leak it)."""
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF, exc
+    else:
+        raise AssertionError("fd %d is still open after the refusal" % fd)
+
+
+def recording_pin(kernel, opened):
+    """The fake kernel's pin, recording every fd it hands out."""
+    real = kernel.pin
+
+    def pin(pid):
+        fd = real(pid)
+        opened.append(fd)
+        return fd
+
+    return pin
 
 
 @contextlib.contextmanager
@@ -413,6 +553,118 @@ def run_mocked():
         assert "reaped=0" in text and "refused=1" in text, text
         assert "Operation not permitted" in err.getvalue(), err.getvalue()
 
+    # The C library exports no `syscall` symbol: the lookup raises
+    # AttributeError, which must be the same structured refusal as any other
+    # missing sender. Reap path: nothing sent, refused=, zero reaped, nonzero
+    # exit, and the pidfd the identity check opened is closed again.
+    def missing_symbol_reap(out):
+        kernel = FakeKernel()
+        mine = kernel.add(12356, starttime=313131)
+        ledger = ledger_in(tmp, "12356 313131\n")
+        opened = []
+        err = io.StringIO()
+        with fake_kernel(kernel, real_sender=True), \
+                mock.patch.object(population, "pin", recording_pin(kernel, opened)), \
+                missing_syscall_symbol(), frozen_deadline(), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = population.reap(ledger)
+        assert kernel.signals == [], kernel.signals
+        assert mine.alive and mine.signals == [], "sleeper signalled with no syscall symbol"
+        assert rc == 1, "a refusal must not exit 0: exit=%d" % rc
+        assert len(opened) == 1, opened
+        assert_closed(opened[0])
+        text = out.getvalue()
+        assert "refused=1" in text and "reaped=0" in text, text
+        assert "sender=unavailable" in text, text
+        assert "still_alive=1" in text, text
+        assert "no syscall entry point" in err.getvalue(), err.getvalue()
+        assert "was not signalled" in err.getvalue(), err.getvalue()
+        assert "Traceback" not in err.getvalue(), err.getvalue()
+
+    # Same missing symbol through hold's trim path: refused, zero reaped, no
+    # wait on a process nothing was sent to, and the pin closed.
+    def missing_symbol_trim(out):
+        kernel = FakeKernel()
+        mine = kernel.add(12357, starttime=414141)
+        own = [
+            population.Spawned(
+                FakePopen(waits_are_unexpected=True),
+                population.Sleeper(12357, 414141),
+            )
+        ]
+        opened = []
+        err = io.StringIO()
+        with fake_kernel(kernel, real_sender=True), \
+                mock.patch.object(population, "pin", recording_pin(kernel, opened)), \
+                missing_syscall_symbol(), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            tally = population.trim(own, 1)
+        assert kernel.signals == [], kernel.signals
+        assert mine.alive, "trim signalled with no syscall symbol"
+        assert tally["refused"] == 1 and tally["reaped"] == 0, tally
+        assert len(opened) == 1, opened
+        assert_closed(opened[0])
+        assert "no syscall entry point" in err.getvalue(), err.getvalue()
+        out.write("tally=%s" % tally)
+
+    # And through --hold, the other CLI entry point: nonzero exit with the
+    # normal refusal summary, no traceback.
+    def missing_symbol_hold(out):
+        kernel = FakeKernel()
+        kernel.add(12403, starttime=21)
+        kernel.add(12404, starttime=22)
+        pending = [population.Sleeper(12403, 21), population.Sleeper(12404, 22)]
+        readings = iter([0, 0, 0])
+        hold_ledger = str(Path(tmp) / "missing-symbol-hold-ledger")
+        opened = []
+
+        def fake_population():
+            return next(readings, 1000)
+
+        def fake_start(_ledger):
+            sleeper = pending.pop(0)
+            return population.Spawned(FakePopen(waits_are_unexpected=True), sleeper)
+
+        def fake_pin(pid):
+            fd = kernel.pin(pid)
+            opened.append(fd)
+            return fd
+
+        err = io.StringIO()
+        with fake_kernel(kernel, real_sender=True), \
+                mock.patch.object(population, "pin", fake_pin), \
+                missing_syscall_symbol(), \
+                mock.patch.object(population, "population", fake_population), \
+                mock.patch.object(population, "start_sleeper", fake_start), \
+                mock.patch.object(population.time, "sleep", lambda _s: None), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = population.hold(2, 1, 0.01, hold_ledger)
+        assert kernel.signals == [], kernel.signals
+        assert all(p.alive for p in kernel.procs.values()), "hold trim signalled"
+        assert rc == 1, "hold must exit nonzero when the symbol is missing: exit=%d" % rc
+        text = out.getvalue()
+        assert "trim_refused=2" in text, text
+        assert "trimmed=0" in text, text
+        assert len(opened) == 2, opened
+        for fd in opened:
+            assert_closed(fd)
+        assert "no syscall entry point" in err.getvalue(), err.getvalue()
+        assert "Traceback" not in err.getvalue(), err.getvalue()
+
+    # An interpreter without os.pidfd_open cannot pin at all: refuse, do not
+    # fall back to a number, and do not raise at the lookup.
+    def no_pidfd_open(out):
+        err = io.StringIO()
+        with mock.patch.object(os, "pidfd_open", None), \
+                mock.patch.object(population, "_noted_refusals", set()), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            status, pidfd = population.signal_owned(population.Sleeper(12358, 8))
+        assert (status, pidfd) == (population.UNVERIFIED, None), (status, pidfd)
+        assert "os.pidfd_open is not available" in err.getvalue(), err.getvalue()
+        out.write("status=%s" % status)
+
     # The chain itself: the interpreter's own wrapper wins, the fallback is a
     # wrapper or the raw syscall, and nothing resolves to a numeric kill.
     def sender_chain(out):
@@ -464,6 +716,10 @@ def run_mocked():
     check("missing sender refuses trim", no_sender_trim)
     check("missing sender fails --hold closed", no_sender_hold)
     check("failed send is not a reap", send_failed)
+    check("missing syscall symbol refuses reap", missing_symbol_reap)
+    check("missing syscall symbol refuses trim", missing_symbol_trim)
+    check("missing syscall symbol fails --hold closed", missing_symbol_hold)
+    check("no pidfd_open refuses without a lookup error", no_pidfd_open)
     check("sender chain has no numeric fallback", sender_chain)
     check("syscall number resolved and probed", syscall_number)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -666,21 +922,80 @@ def run_live():
             path = str(Path(tmp) / "refusal-ledger")
             with open(path, "a") as f:
                 born = population.start_sleeper(f)
-
-            with all_senders_gone():
+            opened = []
+            with mock.patch.object(
+                population, "pin", recording_pin(population, opened)
+            ), all_senders_gone():
                 status, pidfd = population.signal_owned(born.sleeper)
-                # The process behind the fd is still our live sleeper.
-                assert status == population.REFUSED, status
-                assert pidfd is not None and not population.exited(pidfd)
-            os.close(pidfd)
+            # The process behind the fd is still our live sleeper, and the
+            # refusal closed the pin instead of handing it back.
+            assert status == population.REFUSED, status
+            assert pidfd is None, "a refusal handed back its pin: %r" % (pidfd,)
+            assert len(opened) == 1, opened
+            assert_closed(opened[0])
             assert born.popen.poll() is None, "a refused sleeper died anyway"
             born.popen.kill()
             assert born.popen.wait(timeout=5) == -SIGKILL
-            return "%s with no sender; sleeper left alive, cleaned up here" % (
-                status,
-            )
+            return "%s with no sender; pin closed, sleeper left alive" % (status,)
 
         check("missing sender leaves a real sleeper alive", live_refusal)
+
+        # The missing-syscall-symbol path through both CLI entry points, in a
+        # child process (the libc lookup is injected there): nonzero exit, the
+        # normal refusal summary, no traceback, and every opened pidfd closed.
+        def missing_symbol_cli():
+            probe = Path(tmp) / "missing_symbol_cli.py"
+            probe.write_text(
+                MISSING_SYMBOL_CLI.replace("__HELPER__", repr(str(HELPER)))
+            )
+
+            reap_ledger = str(Path(tmp) / "cli-reap-ledger")
+            with open(reap_ledger, "a") as f:
+                born = population.start_sleeper(f)
+            res = subprocess.run(
+                [sys.executable, str(probe), "reap", reap_ledger],
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
+            assert "Traceback" not in res.stderr, res.stderr
+            assert "refused=1" in res.stdout and "reaped=0" in res.stdout, res.stdout
+            assert "still_alive=1" in res.stdout, res.stdout
+            assert "sender=unavailable" in res.stdout, res.stdout
+            assert "no syscall entry point" in res.stderr, res.stderr
+            assert "pidfds_opened=1 pidfds_closed=1" in res.stdout, res.stdout
+            assert born.popen.poll() is None, "a refused sleeper died anyway"
+            born.popen.kill()
+            assert born.popen.wait(timeout=5) == -SIGKILL
+
+            hold_ledger = str(Path(tmp) / "cli-hold-ledger")
+            res = subprocess.run(
+                [sys.executable, str(probe), "hold", hold_ledger],
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
+            assert "Traceback" not in res.stderr, res.stderr
+            assert "trim_refused=2" in res.stdout, res.stdout
+            assert "trimmed=0" in res.stdout, res.stdout
+            assert "spawned_total=2" in res.stdout, res.stdout
+            assert "sender=unavailable" in res.stdout, res.stdout
+            assert "pidfds_opened=2 pidfds_closed=2" in res.stdout, res.stdout
+            left = []
+            for line in Path(hold_ledger).read_text().splitlines():
+                parts = line.split()
+                assert len(parts) == 2, line
+                pid, start = int(parts[0]), int(parts[1])
+                assert starttime_of(pid) == start, "not our spawned sleeper: %s" % line
+                left.append(pid)
+            assert len(left) == 2, left
+            assert wait_gone(left, timeout=0.0) == left, "refused sleepers vanished"
+            for pid in left:
+                os.kill(pid, SIGKILL)
+            assert wait_gone(left) == [], "hold sleepers survived cleanup"
+            return "reap refused=1 reaped=0 exit=1; hold trim_refused=2 exit=1; pins closed"
+
+        check("missing syscall symbol fails both CLI paths closed", missing_symbol_cli)
     finally:
         if control.poll() is None:
             control.kill()

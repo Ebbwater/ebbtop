@@ -339,14 +339,20 @@ never signalled, and a ledger written without start times is reported as
 `unverified=` rather than signalled blind. SIGKILL is delivered through
 `signal.pidfd_send_signal`, else the C library's `pidfd_send_signal`, else the
 `pidfd_send_signal` syscall with the number resolved per architecture and
-probed before use; there is no numeric-kill path. When no fd-bound sender is
-available the helper fails closed: it sends nothing, reports `refused=`, leaves
-the sleeper alive and exits nonzero, and the run's summary line names the
-sender it used (`sender=`).
+probed before use; there is no numeric-kill path. A sender layer that cannot
+be resolved — no stdlib wrapper, no `pidfd_send_signal` symbol, a libc without
+the `syscall` entry point, an unknown architecture, or a kernel that answers
+the probe with ENOSYS — is reported with its own reason, and when no fd-bound
+sender is available the helper fails closed: it sends nothing, closes the
+pidfd it opened for the identity check (so no caller is left holding one),
+reports `refused=`, leaves the sleeper alive and exits nonzero without a
+traceback. The run's summary line names the sender it used (`sender=`).
 `io_rates_population_selftest.py` is the control for both paths: mocked by
 default, `--live` for real sleepers against a live unrelated process, with the
-mocked set also proving that a missing sender sends nothing through reap, trim
-or `--hold` and exits nonzero. The run
+mocked set also proving that a missing sender and a missing libc `syscall`
+symbol each send nothing through reap, trim or `--hold`, count zero reaped,
+close their pidfd and exit nonzero, and the live set running the missing
+symbol through both CLI entry points. The run
 itself is the same scratch instance the section above describes, with
 `EBBTOP_U3_PASS_LOG` set.
 

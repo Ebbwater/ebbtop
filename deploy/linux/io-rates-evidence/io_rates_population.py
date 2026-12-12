@@ -43,12 +43,16 @@ The signal goes out through `signal.pidfd_send_signal` when the interpreter
 has it (CPython 3.9 and later), then through the C library's
 `pidfd_send_signal` symbol, then through the `pidfd_send_signal` syscall
 itself, whose number is looked up per architecture and probed before it is
-trusted. When none of the three is available, or the send fails, the helper
-fails closed: it sends nothing, reports those lines as `refused=`, leaves the
-sleeper alive and exits nonzero. There is deliberately no numeric `os.kill`
-fallback, because an open pidfd does not stop the kernel from handing the
-number to another process, so a bare-number kill can reach a process this run
-never started.
+trusted. A missing wrapper, a C library that exports neither
+`pidfd_send_signal` nor the `syscall` entry point, an architecture without a
+known number, and a kernel that answers the probe with ENOSYS all mean the
+same thing: no fd-bound sender. When none of the three layers resolves, or
+the send itself fails, the helper fails closed: it sends nothing, closes the
+pidfd it opened, reports those lines as `refused=`, leaves the sleeper alive
+and exits nonzero without a traceback. There is deliberately no numeric
+`os.kill` fallback, because an open pidfd does not stop the kernel from
+handing the number to another process, so a bare-number kill can reach a
+process this run never started.
 
 A recorded sleeper that exited and whose number now belongs to an unrelated
 process therefore receives no signal at all: its start time does not match,
@@ -153,7 +157,13 @@ def pin(pid):
     any signal; the fd narrows where the signal can land, it does not make the
     number ours.
     """
-    return os.pidfd_open(pid)
+    opener = getattr(os, "pidfd_open", None)
+    if opener is None:
+        # CPython before 3.9 has no pidfd_open. Without a pin nothing can be
+        # bound to the process, so the caller refuses instead of signalling a
+        # bare number.
+        raise SenderUnavailable("os.pidfd_open is not available")
+    return opener(pid)
 
 
 class SenderUnavailable(RuntimeError):
@@ -232,7 +242,11 @@ def _syscall_sender():
         )
     try:
         syscall = ctypes.CDLL(None, use_errno=True).syscall
-    except OSError as exc:
+    except (OSError, AttributeError) as exc:
+        # A libc that does not export the `syscall` wrapper fails the
+        # attribute lookup with AttributeError rather than OSError; both mean
+        # this layer is unavailable, never that the number may be signalled
+        # some other way.
         raise SenderUnavailable("libc has no syscall entry point (%s)" % exc)
     syscall.restype = ctypes.c_long
 
@@ -285,14 +299,17 @@ def sender():
     allocator, so `os.kill(pid, SIGKILL)` can reach a process this run never
     started.
     """
+    missing = []
     for layer in (_stdlib_sender, _libc_sender, _syscall_sender):
         try:
             return layer()
-        except SenderUnavailable:
-            continue
+        except SenderUnavailable as exc:
+            # Keep each layer's own reason: "all unavailable" on its own does
+            # not say whether the wrapper, the symbol or the kernel was the
+            # blocker.
+            missing.append(str(exc))
     raise SenderUnavailable(
-        "no fd-bound sender: signal.pidfd_send_signal, libc pidfd_send_signal "
-        "and the pidfd_send_signal syscall are all unavailable"
+        "no fd-bound sender (%s)" % "; ".join(missing)
     )
 
 
@@ -328,8 +345,10 @@ def exited(pidfd):
 def signal_owned(sleeper):
     """Signal `sleeper` only if this run still owns its identity.
 
-    Returns (status, pidfd). The pidfd is returned open for the caller's exit
-    check and must be closed; it is None whenever nothing was pinned.
+    Returns (status, pidfd). The pidfd is returned open only when the caller
+    still needs the exit check (REAPED, GONE); it is None whenever nothing was
+    pinned or the pin was closed at a refusal — a refused sleeper is left
+    alive by design, so no caller holds (or can leak) an fd for it.
     Only REAPED has delivered a signal:
 
       REAPED     the pinned process matched the recorded identity and the
@@ -338,8 +357,8 @@ def signal_owned(sleeper):
                  exited before the identity read
       RECYCLED   the number now belongs to a process this run did not start
       REFUSED    the identity matched but no fd-bound sender exists, or the
-                 send failed: nothing was delivered, nothing is counted, and
-                 the sleeper is left alive
+                 send failed: nothing was delivered, nothing is counted, the
+                 pin is closed here, and the sleeper is left alive
       UNVERIFIED the ledger carries no identity to check (old format), the
                  kernel refused a pidfd, or the command line is not ours, so
                  nothing can be proved and nothing is sent
@@ -348,6 +367,11 @@ def signal_owned(sleeper):
         pidfd = pin(sleeper.pid)
     except ProcessLookupError:
         return GONE, None
+    except SenderUnavailable as exc:
+        # No pidfd_open at all (CPython < 3.9): nothing can be pinned, so
+        # nothing can be signalled.
+        note_refusal(str(exc))
+        return UNVERIFIED, None
     except OSError:
         # Without a pidfd there is no way to bind the signal to a process, and
         # signalling a bare pid is exactly the reuse race this check exists to
@@ -374,8 +398,18 @@ def signal_owned(sleeper):
         # The process behind the fd is gone: the signal reached nothing.
         return GONE, pidfd
     except (SenderUnavailable, OSError) as exc:
-        note_refusal(str(exc))
-        return REFUSED, pidfd
+        # Fail closed and hold nothing: the line is refused and its pin is
+        # closed here, so an embedding caller cannot leak it even if it wraps
+        # this call in try/except.
+        try:
+            note_refusal(str(exc))
+        finally:
+            os.close(pidfd)
+        return REFUSED, None
+    except BaseException:
+        # An unexpected failure must not leak the pin on its way out.
+        os.close(pidfd)
+        raise
     return REAPED, pidfd
 
 
@@ -428,15 +462,21 @@ def reap(pidfile):
     sleepers = read_ledger(pidfile)
     counts = dict.fromkeys(STATUSES, 0)
     pinned = []
+    refused = []
     for sleeper in sleepers:
         status, pidfd = signal_owned(sleeper)
         counts[status] += 1
+        if status == REFUSED:
+            # A refusal leaves the sleeper alive on purpose; it is still a
+            # survivor of the run even though its pin was closed at refusal.
+            refused.append(sleeper)
         if pidfd is not None:
             pinned.append((sleeper, pidfd))
     # Verify against the pidfds, not against /proc/<pid> for a bare number:
-    # each fd still names the process it was opened for, so one still readable
-    # here is a sleeper of ours that survived, and a recycled number is never
-    # mistaken for one.
+    # each fd still names the process it was opened for. A pidfd only becomes
+    # select-readable once the process behind it has exited, so an fd that
+    # has not become readable is a sleeper of ours that is still alive, and a
+    # recycled number is never mistaken for one.
     deadline = time.monotonic() + 5.0
     survivors = [s for s, fd in pinned if not exited(fd)]
     while survivors and time.monotonic() < deadline:
@@ -444,6 +484,7 @@ def reap(pidfile):
         survivors = [s for s, fd in pinned if not exited(fd)]
     for _, fd in pinned:
         os.close(fd)
+    alive = survivors + refused
     print(
         "reaped=%d gone=%d recycled=%d refused=%d unverified=%d recorded=%d "
         "still_alive=%d sender=%s %s"
@@ -454,9 +495,9 @@ def reap(pidfile):
             counts[REFUSED],
             counts[UNVERIFIED],
             len(sleepers),
-            len(survivors),
+            len(alive),
             sender_name(),
-            [s.pid for s in survivors][:5],
+            [s.pid for s in alive][:5],
         )
     )
     if survivors:
