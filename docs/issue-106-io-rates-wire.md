@@ -129,7 +129,9 @@ protobuf decoder, so the client crate under test is not in the loop):
   on the pass (18: 20940109). That is the wholesale replacement of the held set,
   observed from outside.
 - **collect round-trip:** p50 25.8 ms, p95 40.8 ms, max 55.5 ms on this host —
-  dominated by the existing process collect, not## Pre-I/O agents, on a served connection
+  dominated by the existing process collect, not by the IO pass.
+
+## Pre-I/O agents, on a served connection
 
 The gate is about a real session, not a fixture, so it was run against one.
 `v0.4.4` (tag `b911b73`, the release before fields 9/10) is built from a
@@ -226,21 +228,30 @@ trimmed.
 ### 2. Cross-check: the same pass function, off the wire, same population
 
 `--io-sample` under the same directives while the keeper held the population,
-1 s ticks, ~110 s per mode:
+1 s ticks, ~110 s per mode. The earlier rows are the same harness on the same
+host at the population it happened to carry then, kept because they are the
+comparison point:
 
-| mode | pids (median) | io readable / refused | pass p50 | min | max |
+| run | pids (median) | io readable / refused | pass p50 | min | max |
 |---|---|---|---|---|---|
-| `io` (107 passes) | 910 (906-927) | 634 / 275 | **26.81 ms** | 24.17 ms | 67.35 ms |
-| `baseline`, same walk, no `io` open (108 passes) | 927 (918-933) | — | **16.12 ms** | 13.00 ms | 50.45 ms |
+| `io`, this run (107 passes) | 910 (906-927) | 634 / 275 | **26.81 ms** | 24.17 ms | 67.35 ms |
+| `baseline`, same walk, no `io` open, this run (108 passes) | 927 (918-933) | — | **16.12 ms** | 13.00 ms | 50.45 ms |
+| `io`, 02:20 run | 421-435 | 139-144 / 283-291 | 13.1 ms | 9.7 ms | 16.3 ms |
+| `baseline`, 02:20 run | 421-435 | — | 6.8 ms | 6.0 ms | 10.5 ms |
+| `io`, 01:55 run | 446-452 | 139-144 / 283-291 | 40.1 ms | 39.3 ms | 54.6 ms |
+| `baseline`, 01:55 run | 446-452 | — | 27.7 ms | 26.1 ms | 42.7 ms |
 
-Marginal cost of the `io` open set: ~10.7 ms per pass at ~910 pids.
+Marginal cost of the `io` open set: ~10.7 ms per pass at ~910 pids, against
+6.3 ms (~15 us/pid) at 421-435 pids and 12.4 ms (~28 us/pid) at 446-452. The
+3x spread between those two earlier `io` runs is page-cache and host-load
+state, not cadence: same binary, same population, same directives.
 
 ### 3. Against #95, and against the earlier 418-467-pid run here
 
 | source | pids | I/O pass | baseline walk | share of one core at 5 s |
 |---|---|---|---|---|
 | #95 prototype | ~900 | 270-510 ms | 150-230 ms | 5.4-10% |
-| this host, earlier run | 418-467 | 13.34 ms (median) | not measured | 0.27% |
+| this host, earlier run | 418-467 | 13.34 ms (median) | 6.8 ms (at 421-435) | 0.27% |
 | this host, this run | **908** | **26.16 ms** | 16.12 ms | **0.52% wall, 0.53% CPU** |
 
 Two things to read off it:
@@ -267,9 +278,6 @@ Two things to read off it:
   file read by a temporary patch): the per-window CPU fell from 3.3 s to 1.0 s
   over the run as `/proc` went warm, so the ON-OFF differences spanned +0.04 s
   to +1.43 s. The drift swamps a ~0.07 s effect. Abandoned in favour of
-  measurement 1.
-
- favour of
   measurement 1.
 
 ## What these numbers are not
