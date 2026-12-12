@@ -200,6 +200,22 @@ figure is right, because both are a small fraction of one core at 5s.
 - Not every process. See the coverage table: ~32% of rows on this host carry a
   number, and the rest are absent by design.
 
+## Shipped claims re-derived
+
+Two pieces of already-published copy mention per-process IO. Both were re-read
+against this slice rather than rewritten (they are records of what a release
+said, not documentation of current behaviour):
+
+- `docs/store-listing.md`, 0.5.0 "What's new": "Linux agents report per-process
+  disk read and write rates in wide-window columns; an unreadable counter shows
+  as unavailable, never zero." Still true of the shipped columns — wide-window
+  only, em dash for a gap. The phrase "disk read and write rates" is loose
+  enough to read as device throughput; the in-app header help now states the
+  distinction, which is where a user meets the number.
+- `docs/accessibility-audit.md`: "175 to 169 visible runs with the IO columns
+  included" is a layout census, and the help text added here is hover-only, so
+  it does not move it.
+
 ## Reproducing
 
 ```sh
