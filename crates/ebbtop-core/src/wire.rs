@@ -770,6 +770,50 @@ mod tests {
         assert_eq!(p.rows[0].user, "");
         assert_eq!(p.sampled_at_ms, 0);
         assert_eq!(p.rows[0].start_time_ms, 0); // unpatched agent: kill unsupported
+        // Issue #106: fields 9 and 10 are optional and additive, so an agent
+        // that predates them sends nothing and the client must degrade to "no
+        // IO column", not to a zero rate and not to a decode failure.
+        assert_eq!(p.rows[0].io_read_bps, None);
+        assert_eq!(p.rows[0].io_write_bps, None);
+    }
+
+    /// The two claims an IO cell can make must stay distinguishable on the
+    /// wire: a readable counter that did not move is `Some(0)` ("0 B/s" on
+    /// screen), and a counter the kernel refused is absent (`None`, an em
+    /// dash). Issue #106 acceptance depends on the second never being encoded
+    /// as the first.
+    #[test]
+    fn io_zero_rate_and_unavailable_rate_are_different_wire_values() {
+        let idle = Process {
+            pid: 9,
+            name: "idle".into(),
+            cpu_usage: 0.0,
+            mem_bytes: 1,
+            user: "svc-user".into(),
+            state: "Sleeping".into(),
+            start_time_ms: 1_700_000_000_000,
+            cgroup: String::new(),
+            io_read_bps: Some(0),
+            io_write_bps: Some(0),
+        };
+        let mut refused = idle.clone();
+        refused.pid = 10;
+        refused.io_read_bps = None;
+        refused.io_write_bps = None;
+        let payload = Processes {
+            process_count: 2,
+            rows: vec![idle, refused],
+            sampled_at_ms: 5,
+        };
+        let decoded =
+            decode_processes(Frame::Binary(&payload.encode_to_vec())).expect("processes decode");
+        assert_eq!(decoded.rows[0].io_read_bps, Some(0));
+        assert_eq!(crate::view::io_rate(decoded.rows[0].io_read_bps), "0 B/s");
+        assert_eq!(decoded.rows[1].io_read_bps, None);
+        assert_eq!(
+            crate::view::io_rate(decoded.rows[1].io_read_bps),
+            "\u{2014}"
+        );
     }
 
     #[test]

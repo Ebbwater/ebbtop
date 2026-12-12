@@ -1,0 +1,33 @@
+# Per-process IO rate evidence (issue #106)
+
+Three read-only scripts and one runner that produce the numbers quoted in
+[`docs/issue-106-io-rates-wire.md`](../../../docs/issue-106-io-rates-wire.md).
+Nothing here installs, upgrades, restarts or reconfigures an agent: the runner
+starts its own instance on an alternate port with its own state directory, and
+prints the installed unit's `MainPID`/`NRestarts` before and after so the two
+cannot be confused.
+
+No third-party Python packages: the WebSocket client and the protobuf decoder
+in `io_rates_wire_probe.py` are standard library only, because the point is to
+read the served frames without linking the client crate that is under test.
+
+| file | what it does |
+|---|---|
+| `io_rates_wire_probe.py` | Speaks `get_processes` over the agent's WebSocket, one request in flight, and prints one JSON line per frame: rows, rows carrying read/write rates, the watched pids' rates and their rank in the IO write column, and a summary line. `--out` keeps the frames. |
+| `io_rates_writer.py` | A controlled block-layer writer with a stable pid: O_DIRECT 1 MiB blocks throttled to a target MiB/s, so `write_bytes` moves as the process submits IO. Prints only its pid. |
+| `io_rates_coverage.py` | Counts how many `/proc/<pid>/io` files the calling context can open, the same way the agent's pass does. Run it inside the packaged directive set to see that unit's visibility, not a shell's. |
+| `run.sh` | The whole run: coverage in three contexts, writer + idle peer + pid 1 controls, scratch agent under the packaged directives, 45 wire frames, then `--io-sample` in `io` and `baseline` mode for the pass duration. |
+
+```sh
+cargo build --release -p ebbtop-agent
+BIN=target/release/ebbtop-agent deploy/linux/io-rates-evidence/run.sh
+```
+
+The agent's own IO cadence needs two due passes before it can report anything:
+the first pass primes the per-pid baseline, the second divides by the elapsed
+time. Expect the first frames to carry no rates at all — that is the
+first-sample rule, not a fault.
+
+The collector's cost on a loaded host is measured by alternating windows with
+the collector on and off inside one agent process; that needs the temporary gate
+described in the doc and is not part of this runner.

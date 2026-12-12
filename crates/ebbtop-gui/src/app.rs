@@ -3001,14 +3001,18 @@ impl App {
                                 // the number under them is a sum, not the
                                 // container's own memory: say so on hover (and
                                 // in the AccessKit description, which is what a
-                                // screen reader announces).
+                                // screen reader announces). The two IO headers
+                                // are also a sum, and a sum over the readable
+                                // rows only, so they carry their own
+                                // explanation rather than the process table's.
                                 if *key == view::WorkloadSortKey::Mem {
                                     resp = resp.on_hover_text(rss_hover);
                                 } else if matches!(
                                     *key,
                                     view::WorkloadSortKey::IoRead | view::WorkloadSortKey::IoWrite
                                 ) {
-                                    resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
+                                    resp =
+                                        resp.on_hover_text(l10n::text(loc, Key::HoverWorkloadIo));
                                 }
                                 if resp.clicked() {
                                     sort = if on {
@@ -12016,6 +12020,57 @@ mod tests {
                 painted.texts.iter().any(|t| t.contains(want)),
                 "{loc}: hovering the RSS header painted no explanation: {:?}",
                 painted.texts
+            );
+        }
+    }
+
+    /// Issue #106: the IO column headers *are* the help. The roll-up's two must
+    /// say the sum covers the readable rows only (a permission gap reads as a
+    /// floor), and the process table's two must say what the counter is:
+    /// block-layer bytes the process caused, not device throughput and not
+    /// syscall bytes. Both halves, every locale, from the AccessKit description
+    /// a screen reader announces — not just from the key table.
+    #[test]
+    fn io_headers_carry_their_explanations_in_every_locale() {
+        use crate::app::tests::a11y::Walk;
+        use crate::l10n::{self, Key, Locale};
+        for loc in Locale::ALL {
+            let mut app = App::with(
+                Config {
+                    language: loc.id().to_string(),
+                    ..Config::default()
+                },
+                Some("t".into()),
+                TokenSource::Env,
+                None,
+            );
+            app.onboard = None;
+            let now = client::now_ms();
+            sortable_workloads(&app, now);
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            let read = l10n::text(loc, Key::ColIoRead);
+            let write = l10n::text(loc, Key::ColIoWrite);
+            let roll_up = l10n::text(loc, Key::HoverWorkloadIo);
+            let per_row = l10n::text(loc, Key::IoRateHover);
+            let mut described: Vec<String> = Vec::new();
+            for n in &f.nodes {
+                let Some(name) = n.name() else { continue };
+                if name.starts_with(read) || name.starts_with(write) {
+                    described.push(n.description.clone().unwrap_or_default());
+                }
+            }
+            assert_eq!(
+                described.iter().filter(|d| *d == roll_up).count(),
+                2,
+                "{loc}: both roll-up IO headers must label the readable-rows sum: {:?}",
+                f.tree_text()
+            );
+            assert_eq!(
+                described.iter().filter(|d| *d == per_row).count(),
+                2,
+                "{loc}: both process-table IO headers must explain the counter: {:?}",
+                f.tree_text()
             );
         }
     }
