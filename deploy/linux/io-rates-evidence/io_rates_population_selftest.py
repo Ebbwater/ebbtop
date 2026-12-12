@@ -19,7 +19,11 @@ a pidfd. These controls pin that behaviour down:
                     AttributeError (no such symbol), and a kernel that answers
                     the syscall probe with ENOSYS, must produce the same
                     refusal and close the pidfd they opened, rather than
-                    raise.
+                    raise. The selftest's own teardown is on the same race: a
+                    row that exits before its SIGKILL comes back gone with its
+                    pin still open, after an earlier row's send was accepted,
+                    and the accepted row must still be waited on while every
+                    returned pin is closed.
 
   --live            real `sleep` children of this host: `--spawn` through the
                     CLI, one sleeper killed out from under the ledger, one
@@ -768,6 +772,65 @@ def run_mocked():
                     raise AssertionError("a foreign syscall number was trusted")
         out.write("%s; unlisted machine refused; wrong number refused" % name)
 
+    # The selftest's own teardown, on the race the reviewer built: the helper
+    # hands back an open pidfd for a later row that exits between its identity
+    # check and the SIGKILL (gone), after an earlier row's send was accepted
+    # (reaped). Every returned pin is the teardown's to close, and the accepted
+    # row's exit check must still run before the refused row is asserted. The
+    # send hook is the race itself: the later row's process dies at the send,
+    # exactly where the kernel would report it gone.
+    def teardown_refusal_finishes_waits(out):
+        kernel = FakeKernel()
+        first = kernel.add(12360, starttime=606060)
+        exiting = kernel.add(12361, starttime=616161)
+        opened = []
+        waited = []
+        polled = set()
+        real_send = kernel.send_owned
+        real_exited = kernel.exited
+
+        def exit_at_send(pidfd, pid):
+            if pid == exiting.pid:
+                kernel.procs[pid].alive = False
+                raise ProcessLookupError(errno.ESRCH, "gone before the send")
+            return real_send(pidfd, pid)
+
+        def wait(pidfd):
+            # The accepted row reports "not exited yet" once, so a teardown that
+            # skipped its wait loop cannot pass this control.
+            waited.append(pidfd)
+            if pidfd in polled:
+                return real_exited(pidfd)
+            polled.add(pidfd)
+            return False
+
+        rows = [(first.pid, 606060), (exiting.pid, 616161)]
+        with fake_kernel(kernel), \
+                mock.patch.object(population, "pin", recording_pin(kernel, opened)), \
+                mock.patch.object(population, "send_owned", exit_at_send), \
+                mock.patch.object(population, "exited", wait), \
+                mock.patch.object(
+                    os, "kill", side_effect=AssertionError("numeric kill attempted")
+                ):
+            try:
+                teardown_owned_sleepers(rows)
+            except AssertionError as error:
+                message = str(error)
+            else:
+                raise AssertionError("a gone row slipped through the teardown")
+        assert "gone at pid %d" % exiting.pid in message, message
+        assert len(opened) == 2, opened
+        for fd in opened:
+            assert_closed(fd)
+        assert waited == [opened[0], opened[0]], (waited, opened)
+        assert first.signals == [SIGKILL] and not first.alive, first.signals
+        assert not exiting.alive and exiting.signals == [], exiting.signals
+        assert kernel.signals == [(first.pid, SIGKILL)], kernel.signals
+        out.write(
+            "gone row refused after %d poll(s); both pins closed; earlier row reaped"
+            % (len(waited),)
+        )
+
     check("recycled successor gets no signal", recycled)
     check("own live sleeper reaped", owned)
     check("legacy bare-pid ledger untouched", legacy)
@@ -786,6 +849,10 @@ def run_mocked():
     check("no pidfd_open refuses without a lookup error", no_pidfd_open)
     check("sender chain has no numeric fallback", sender_chain)
     check("syscall number resolved and probed", syscall_number)
+    check(
+        "teardown finishes waits and closes every returned pin",
+        teardown_refusal_finishes_waits,
+    )
     shutil.rmtree(tmp, ignore_errors=True)
     if failures:
         print("\n%d mocked control(s) FAILED" % len(failures))
@@ -845,35 +912,56 @@ def teardown_owned_sleepers(rows, timeout=5.0):
     first and only then re-reads the recorded start time and command line: a
     sleeper that exits between that check and the signal is merely found gone,
     its number is never signalled, and every signal is bound to the pinned
-    process. The pin an accepted send leaves open is then waited on with a
-    timeout — a readable pidfd means the process behind it exited, which a
-    later owner of the number cannot fake — and closed. Returns nothing;
-    raises AssertionError unless every sleeper was killed and is gone.
+    process.
+
+    A pidfd the helper hands back belongs to this teardown from the moment it
+    arrives, whatever the status: it is registered before any assertion can
+    fire and closed on every exit path. Statuses are collected first, then the
+    accepted sends are waited on for exit — a readable pidfd means the process
+    behind it exited, which a later owner of the number cannot fake — and only
+    then is a row asserted. A refused row therefore cannot abort the exit
+    check of an earlier accepted one, and cannot leak its own pin either.
+    Returns nothing; raises AssertionError unless every sleeper was killed and
+    is gone.
     """
-    pinned = []
+    held = []  # (pid, start, status, pidfd) for every row the helper answered
     try:
         for pid, start in rows:
             sleeper = population.Sleeper(pid, start)
             status, pidfd = population.signal_owned(sleeper)
-            assert status == population.REAPED, (
-                "teardown refused a row it still owned: %s at pid %d"
-                % (status, pid)
-            )
-            assert pidfd is not None, "no pin handed back for pid %d" % pid
-            pinned.append((pid, start, pidfd))
+            # Owned or not, a pin handed back is closed here: register it
+            # before any assertion below can abort this teardown.
+            held.append((pid, start, status, pidfd))
+
+        pending = [
+            row for row in held if row[2] == population.REAPED and row[3] is not None
+        ]
         deadline = time.monotonic() + timeout
-        pending = pinned
         while pending and time.monotonic() < deadline:
-            pending = [row for row in pending if not population.exited(row[2])]
+            pending = [row for row in pending if not population.exited(row[3])]
             if pending:
                 time.sleep(0.05)
-        assert not pending, "teardown left sleepers running: %r" % (
-            [(pid, start) for pid, start, _fd in pending],
-        )
+
+        problems = []
+        for pid, start, status, pidfd in held:
+            if status != population.REAPED:
+                problems.append(
+                    "teardown refused a row it still owned: %s at pid %d"
+                    % (status, pid)
+                )
+            elif pidfd is None:
+                problems.append("no pin handed back for pid %d" % pid)
+        if pending:
+            problems.append(
+                "teardown left sleepers running: %r"
+                % ([(pid, start) for pid, start, _status, _fd in pending],)
+            )
+        assert not problems, "; ".join(problems)
     finally:
-        for _pid, _start, pidfd in pinned:
-            os.close(pidfd)
-    for pid, start, _pidfd in pinned:
+        for _pid, _start, _status, pidfd in held:
+            if pidfd is not None:
+                os.close(pidfd)
+    for pid, start, _status, _pidfd in held:
         seen = starttime_of(pid)
         # No entry, or a different start time: the number is unused now or
         # belongs to somebody else. A zombie keeps both, but the pidfd above is
