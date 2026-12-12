@@ -16,8 +16,10 @@ a pidfd. These controls pin that behaviour down:
                     `refused=`, exit nonzero and count zero reaped, and a
                     sender that fails at delivery time must not be counted as
                     reaped either. A C library whose `syscall` lookup raises
-                    AttributeError (no such symbol) must produce the same
-                    refusal and close the pidfd it opened, rather than raise.
+                    AttributeError (no such symbol), and a kernel that answers
+                    the syscall probe with ENOSYS, must produce the same
+                    refusal and close the pidfd they opened, rather than
+                    raise.
 
   --live            real `sleep` children of this host: `--spawn` through the
                     CLI, one sleeper killed out from under the ledger, one
@@ -41,6 +43,7 @@ Both exit non-zero on the first failed assertion.
 """
 import argparse
 import contextlib
+import ctypes
 import errno
 import importlib.util
 import io
@@ -268,6 +271,42 @@ def missing_syscall_symbol():
             mock.patch.object(
                 population.ctypes, "CDLL", lambda *a, **k: NoSyscallSymbol()
             )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                os, "kill", side_effect=AssertionError("numeric kill attempted")
+            )
+        )
+        stack.enter_context(mock.patch.object(population, "_noted_refusals", set()))
+        yield
+
+
+@contextlib.contextmanager
+def enosys_kernel_probe():
+    """The `syscall` wrapper exists but the kernel answers ENOSYS.
+
+    This is the round-3 control, kept as a committed one: the number is known
+    and the symbol resolves, but the probe gets ENOSYS, so the syscall layer
+    must refuse instead of delivering.
+    """
+
+    def enosys_syscall(_number, _pidfd, _signum, _info, _flags):
+        ctypes.set_errno(errno.ENOSYS)
+        return -1
+
+    class EnosysLib:
+        def __getattr__(self, name):
+            if name == "syscall":
+                return enosys_syscall
+            raise AttributeError("%s: undefined symbol (simulated)" % name)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(signal, "pidfd_send_signal", None))
+        stack.enter_context(
+            mock.patch.object(population, "_libc_sender", sender_unavailable)
+        )
+        stack.enter_context(
+            mock.patch.object(population.ctypes, "CDLL", lambda *a, **k: EnosysLib())
         )
         stack.enter_context(
             mock.patch.object(
@@ -652,6 +691,30 @@ def run_mocked():
         assert "no syscall entry point" in err.getvalue(), err.getvalue()
         assert "Traceback" not in err.getvalue(), err.getvalue()
 
+    # Round 3's kernel control, committed: the number is known and the
+    # `syscall` symbol resolves, but the probe answers ENOSYS. Still a
+    # structured refusal, still nothing sent, still zero reaped, pin closed.
+    def enosys_probe_refuses(out):
+        kernel = FakeKernel()
+        mine = kernel.add(12359, starttime=515151)
+        ledger = ledger_in(tmp, "12359 515151\n")
+        opened = []
+        err = io.StringIO()
+        with fake_kernel(kernel, real_sender=True), \
+                mock.patch.object(population, "pin", recording_pin(kernel, opened)), \
+                enosys_kernel_probe(), frozen_deadline(), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = population.reap(ledger)
+        assert kernel.signals == [], kernel.signals
+        assert mine.alive and mine.signals == [], "sleeper signalled after ENOSYS probe"
+        assert rc == 1, "a refusal must not exit 0: exit=%d" % rc
+        assert len(opened) == 1, opened
+        assert_closed(opened[0])
+        text = out.getvalue()
+        assert "refused=1" in text and "reaped=0" in text, text
+        assert "is not implemented on this kernel" in err.getvalue(), err.getvalue()
+        out.write("refused=1 reaped=0, ENOSYS probe refused")
+
     # An interpreter without os.pidfd_open cannot pin at all: refuse, do not
     # fall back to a number, and do not raise at the lookup.
     def no_pidfd_open(out):
@@ -719,6 +782,7 @@ def run_mocked():
     check("missing syscall symbol refuses reap", missing_symbol_reap)
     check("missing syscall symbol refuses trim", missing_symbol_trim)
     check("missing syscall symbol fails --hold closed", missing_symbol_hold)
+    check("ENOSYS probe refuses the syscall layer", enosys_probe_refuses)
     check("no pidfd_open refuses without a lookup error", no_pidfd_open)
     check("sender chain has no numeric fallback", sender_chain)
     check("syscall number resolved and probed", syscall_number)
