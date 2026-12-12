@@ -829,6 +829,61 @@ def wait_gone(pids, timeout=5.0):
     return [p for p in pids if Path("/proc/%d" % p).exists()]
 
 
+def stat_state(pid):
+    """Kernel state letter from /proc/<pid>/stat, or None."""
+    stat = read_stat(pid)
+    if stat is None:
+        return None
+    return stat[stat.rfind(b")") + 1:].split()[0]
+
+
+def teardown_owned_sleepers(rows, timeout=5.0):
+    """SIGKILL ledger sleepers through pins taken before their identity check.
+
+    `rows` are the `(pid, starttime)` pairs the helper wrote to its ledger.
+    Each goes through the helper's own signal_owned(), which opens the pidfd
+    first and only then re-reads the recorded start time and command line: a
+    sleeper that exits between that check and the signal is merely found gone,
+    its number is never signalled, and every signal is bound to the pinned
+    process. The pin an accepted send leaves open is then waited on with a
+    timeout — a readable pidfd means the process behind it exited, which a
+    later owner of the number cannot fake — and closed. Returns nothing;
+    raises AssertionError unless every sleeper was killed and is gone.
+    """
+    pinned = []
+    try:
+        for pid, start in rows:
+            sleeper = population.Sleeper(pid, start)
+            status, pidfd = population.signal_owned(sleeper)
+            assert status == population.REAPED, (
+                "teardown refused a row it still owned: %s at pid %d"
+                % (status, pid)
+            )
+            assert pidfd is not None, "no pin handed back for pid %d" % pid
+            pinned.append((pid, start, pidfd))
+        deadline = time.monotonic() + timeout
+        pending = pinned
+        while pending and time.monotonic() < deadline:
+            pending = [row for row in pending if not population.exited(row[2])]
+            if pending:
+                time.sleep(0.05)
+        assert not pending, "teardown left sleepers running: %r" % (
+            [(pid, start) for pid, start, _fd in pending],
+        )
+    finally:
+        for _pid, _start, pidfd in pinned:
+            os.close(pidfd)
+    for pid, start, _pidfd in pinned:
+        seen = starttime_of(pid)
+        # No entry, or a different start time: the number is unused now or
+        # belongs to somebody else. A zombie keeps both, but the pidfd above is
+        # how we know it exited, and a corpse is no successor to signal.
+        if seen == start:
+            assert stat_state(pid) == b"Z", (
+                "recorded identity %d %d is live" % (pid, start)
+            )
+
+
 def helper(*args):
     return subprocess.run(
         [sys.executable, str(HELPER)] + list(args),
@@ -876,8 +931,9 @@ def run_live():
         pids = [int(r[0]) for r in rows]
 
         # One sleeper exits on its own before --reap: the classic stale entry.
+        # Its number is signalled only through a pin, never by number alone.
         victim = pids[0]
-        os.kill(victim, SIGKILL)
+        teardown_owned_sleepers([(victim, int(rows[0][1]))])
         assert wait_gone([victim]) == [], "victim did not exit"
 
         # A live unrelated control process, with a ledger line whose start
@@ -1046,17 +1102,21 @@ def run_live():
             assert "sender=unavailable" in res.stdout, res.stdout
             assert "pidfds_opened=2 pidfds_closed=2" in res.stdout, res.stdout
             left = []
+            pairs = []
             for line in Path(hold_ledger).read_text().splitlines():
                 parts = line.split()
                 assert len(parts) == 2, line
                 pid, start = int(parts[0]), int(parts[1])
                 assert starttime_of(pid) == start, "not our spawned sleeper: %s" % line
+                pairs.append((pid, start))
                 left.append(pid)
             assert len(left) == 2, left
             assert wait_gone(left, timeout=0.0) == left, "refused sleepers vanished"
-            for pid in left:
-                os.kill(pid, SIGKILL)
-            assert wait_gone(left) == [], "hold sleepers survived cleanup"
+            # Teardown keeps the helper's identity discipline: each pidfd is
+            # taken before the start time is re-read and the SIGKILL goes
+            # through it, so a sleeper that exits in between cannot hand its
+            # number to a successor this run would then signal.
+            teardown_owned_sleepers(pairs)
             return "reap refused=1 reaped=0 exit=1; hold trim_refused=2 exit=1; pins closed"
 
         check("missing syscall symbol fails both CLI paths closed", missing_symbol_cli)
