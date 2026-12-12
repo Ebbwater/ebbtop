@@ -326,8 +326,19 @@ The ~900-pid population for measurement 1 comes from
 `deploy/linux/io-rates-evidence/io_rates_population.py`: `--spawn N` starts idle
 `sleep`s in their own sessions and records them, `--hold MIN:MAX --seconds N`
 keeps the total in range for the run (it only ever removes its own sleepers),
-and `--reap` kills and verifies every recorded pid. The run itself is the same
-scratch instance the section above describes, with `EBBTOP_U3_PASS_LOG` set.
+and `--reap` kills and verifies every recorded sleeper. A ledger line is
+`pid starttime`, where the start time is field 22 of `/proc/<pid>/stat` as read
+right after the fork. Both cleanup paths — `--reap` and `--hold`'s trimming —
+open a pidfd for the recorded pid, re-read that start time and the command
+line, and only then send SIGKILL through the fd; an open pidfd pins the number,
+so the signal cannot reach a process the run did not start. A number the host
+has recycled fails the check, is reported as `recycled=`, and is never
+signalled, and a ledger written without start times is reported as
+`unverified=` rather than signalled blind.
+`io_rates_population_selftest.py` is the control for both paths: mocked by
+default, `--live` for real sleepers against a live unrelated process. The run
+itself is the same scratch instance the section above describes, with
+`EBBTOP_U3_PASS_LOG` set.
 
 The served-connection proof of the client gate is
 `live_wide_layout_follows_the_served_agent` in `ebbtop-gui`, ignored by default

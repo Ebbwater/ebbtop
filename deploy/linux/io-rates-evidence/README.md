@@ -17,7 +17,8 @@ read the served frames without linking the client crate that is under test.
 | `io_rates_writer.py` | A controlled block-layer writer with a stable pid: O_DIRECT 1 MiB blocks throttled to a target MiB/s, so `write_bytes` moves as the process submits IO. Prints only its pid. |
 | `io_rates_coverage.py` | Counts how many `/proc/<pid>/io` files the calling context can open, the same way the agent's pass does. Run it inside the packaged directive set to see that unit's visibility, not a shell's. |
 | `run.sh` | The whole run: coverage in three contexts, writer + idle peer + pid 1 controls, scratch agent under the packaged directives, 45 wire frames, then `--io-sample` in `io` and `baseline` mode for the pass duration. |
-| `io_rates_population.py` | Gives this host a chosen PID population for the cost measurement: `--spawn N`, `--hold MIN:MAX --seconds N` (tops up as the host's own processes finish, removes only its own sleepers), `--reap` (kills the recorded pids and verifies none survived). |
+| `io_rates_population.py` | Gives this host a chosen PID population for the cost measurement: `--spawn N`, `--hold MIN:MAX --seconds N` (tops up as the host's own processes finish, removes only its own sleepers), `--reap` (kills the recorded sleepers and verifies none survived). Each sleeper is recorded as `pid starttime`; `--reap` and `--hold`'s trimming pin the pid with a pidfd, re-read that start time and the command line, and only then signal through the fd, so a number the host has recycled is reported as `recycled=` and never signalled. |
+| `io_rates_population_selftest.py` | Controls for that identity rule: mocked by default (no process started, no signal sent) and `--live` (real sleepers, one ledger line whose pid now belongs to a live unrelated process that must survive both `--reap` and hold trimming). |
 
 ```sh
 cargo build --release -p ebbtop-agent
