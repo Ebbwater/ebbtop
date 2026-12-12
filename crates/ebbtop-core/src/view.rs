@@ -821,10 +821,22 @@ mod tests {
         let groups = group_by_workload(&[a, b, c]);
         let svc = groups.iter().find(|g| g.key == "svc.service").unwrap();
         assert_eq!(svc.io_read_bps, Some(7));
+        // b is in the group but reported no write rate: the roll-up sums the
+        // available rows only (4, from a), never counts the gap as zero.
         assert_eq!(svc.io_write_bps, Some(4));
         let host = groups.iter().find(|g| g.key.is_empty()).unwrap();
         assert_eq!(host.io_read_bps, None);
         assert_eq!(io_rate(host.io_read_bps), "\u{2014}");
+    }
+
+    /// A readable counter that did not move renders as "0 B/s" — a claim the
+    /// process did no block-layer I/O. An unreadable counter renders as an em
+    /// dash, which is a different claim ("the kernel would not say"). Issue
+    /// #106 acceptance: permission gaps never render as zero.
+    #[test]
+    fn zero_rate_and_unavailable_rate_render_differently() {
+        assert_eq!(io_rate(Some(0)), "0 B/s");
+        assert_eq!(io_rate(None), "\u{2014}");
     }
 
     /// Name ordering is case-insensitive, like the process table's Name

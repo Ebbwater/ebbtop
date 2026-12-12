@@ -635,10 +635,28 @@ strings! {
     ColWorkloadRssPct => ("RSS%", "RSS%", "RSS%"),
     ColIoRead => ("IO read", "IO 读", "IO 讀"),
     ColIoWrite => ("IO write", "IO 写", "IO 寫"),
+    // The tooltip (and AccessKit description) on both IO column headers. It has
+    // to say three things a reader otherwise gets wrong: the counter is
+    // block-layer bytes, it is what this process caused rather than what the
+    // disk did, and an em dash is "this rate is unavailable" rather than
+    // zero. Unavailable covers every absence the wire can carry — a refused
+    // counter, a process the pass has not sampled yet, a counter that reset —
+    // so the hover must not claim every gap is a permission denial. The
+    // `io_rate` module doc is the long form of this.
     IoRateHover => (
-        "Block-layer bytes per second, not device throughput",
-        "块层字节/秒，不是设备吞吐量",
-        "塊層位元組/秒，不是裝置吞吐量"
+        "Block-layer bytes per second this process caused: bytes it read from, or submitted to, the block layer. Not device throughput (one write to a mirrored or dm-stacked device is counted once here) and not syscall bytes (page-cache hits are not counted). An em dash means the rate is unavailable, not zero: the counter could not be read, the process was not yet sampled, or the counter reset.",
+        "此进程引发的块层字节/秒：它从块层读取或提交给块层的字节。不是设备吞吐量（写入镜像或 dm 堆叠设备在此只计一次），也不是系统调用字节数（命中页缓存不计入）。显示为破折号表示该速率暂时无法取得，并非零：计数器无法读取、进程尚未采样，或计数器已重置。",
+        "此行程引發的塊層位元組/秒：它從塊層讀取或提交給塊層的位元組。不是裝置吞吐量（寫入鏡像或 dm 堆疊裝置在此只計一次），也不是系統呼叫位元組數（命中頁快取不計入）。顯示為破折號表示該速率暫時無法取得，並非零：計數器無法讀取、行程尚未取樣，或計數器已重設。"
+    ),
+    // The roll-up's IO cells are a sum over the boundary's visible processes,
+    // and only processes whose counters the kernel let us read contribute, so
+    // the number is a floor rather than a total. Same shape as
+    // `HoverWorkloadRss`: the header carries the explanation instead of the
+    // title.
+    HoverWorkloadIo => (
+        "Sum over the processes in this workload whose IO counters could be read. A process the kernel refused is not counted, so this reads as a floor, not a total; an em dash means no process in the workload reported a rate.",
+        "此工作负载中可读取 IO 计数器的进程之和。内核拒绝读取的进程不计入，因此这是下限而非总量；显示破折号表示该工作负载中没有任何进程报告速率。",
+        "此工作負載中可讀取 IO 計數器的行程之和。核心拒絕讀取的行程不計入，因此這是下限而非總量；顯示破折號表示該工作負載中沒有任何行程回報速率。"
     ),
     // The tooltip (and AccessKit description) on the roll-up heading and on
     // both memory column headers: what the number is, and why it disagrees with

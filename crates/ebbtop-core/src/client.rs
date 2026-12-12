@@ -831,11 +831,14 @@ async fn kill_roundtrip(
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// True when the agent reports a version older than 0.4.1, the first agent
-/// that answers `get_container_labels`. An absent or unreadable version
-/// (`dev`, a custom build) is not treated as old: the session asks once and
-/// [`request_or_silence`] stops it if nothing answers.
-pub fn agent_lacks_container_labels(agent_version: Option<&str>) -> bool {
+/// True when the agent reports a version older than `floor`.
+///
+/// Strict parse, one convention for every feature gate: only a three-part
+/// `major.minor.patch` counts as a version. An absent version (`None`), a
+/// two-part string, `dev`, or anything else unparsable is *unknown*, never
+/// "older": a caller must not hide a feature on a version it could not
+/// read, and the feature's own unavailable rendering carries the absence.
+fn agent_predates(agent_version: Option<&str>, floor: (u64, u64, u64)) -> bool {
     let Some(v) = agent_version else {
         return false;
     };
@@ -852,7 +855,29 @@ pub fn agent_lacks_container_labels(agent_version: Option<&str>) -> bool {
     if parts.len() != 3 {
         return false;
     }
-    (parts[0], parts[1], parts[2]) < (0, 4, 1)
+    (parts[0], parts[1], parts[2]) < floor
+}
+
+/// True when the agent reports a version older than 0.4.1, the first agent
+/// that answers `get_container_labels`. An absent or unreadable version
+/// (`dev`, a custom build) is not treated as old: the session asks once and
+/// [`request_or_silence`] stops it if nothing answers.
+pub fn agent_lacks_container_labels(agent_version: Option<&str>) -> bool {
+    agent_predates(agent_version, (0, 4, 1))
+}
+
+/// True when the agent reports a version older than 0.5.0, the first agent
+/// that serves the per-process IO rate fields (`Process` 9/10).
+///
+/// The GUI hides both IO columns for such an agent: the fields do not exist
+/// on its wire, so the columns would be a permanent em dash. An absent or
+/// unreadable version is unknown, not old (see [`agent_predates`]), and then
+/// the columns stay: a row without a rate renders the unavailable em dash,
+/// which is also exactly what a pre-IO agent's rows decode to, so the
+/// unknown case degrades in the honest direction rather than dropping a
+/// column that a current agent populates.
+pub fn agent_lacks_io_rates(agent_version: Option<&str>) -> bool {
+    agent_predates(agent_version, (0, 5, 0))
 }
 
 /// Like [`request`], but a missing reply within the deadline is `Ok(None)`
@@ -1185,6 +1210,27 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("condition never became true");
+    }
+
+    /// Issue #106: the IO rate fields shipped in 0.5.0, so a 0.4.4 agent gets
+    /// no IO columns and a 0.5.0 one does. Same strict parse as the labels
+    /// gate: unknown is not old, so an unreadable version keeps the columns
+    /// and the rows then render the unavailable em dash.
+    #[test]
+    fn io_rate_fields_need_an_0_5_0_agent() {
+        assert!(agent_lacks_io_rates(Some("0.4.4")));
+        assert!(agent_lacks_io_rates(Some("v0.4.4")));
+        assert!(agent_lacks_io_rates(Some("0.4.4-rc1")));
+        assert!(agent_lacks_io_rates(Some("0.4.0")));
+        assert!(agent_lacks_io_rates(Some("0.2.9")));
+        assert!(!agent_lacks_io_rates(Some("0.5.0")));
+        assert!(!agent_lacks_io_rates(Some("0.5.0+build.7")));
+        assert!(!agent_lacks_io_rates(Some("0.5.2")));
+        assert!(!agent_lacks_io_rates(Some("1.0.0")));
+        // Unknown is not old: the columns stay and the em dash carries it.
+        for v in [None, Some(""), Some("dev"), Some("0.5"), Some("1.2.x")] {
+            assert!(!agent_lacks_io_rates(v), "{v:?}");
+        }
     }
 
     #[test]

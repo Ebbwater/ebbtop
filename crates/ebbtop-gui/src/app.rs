@@ -2922,10 +2922,20 @@ impl App {
                     .column(Column::exact(52.0))
                     .column(Column::exact(64.0))
                     .column(Column::exact(64.0));
+                // Issue #106: both IO columns exist only while the connected
+                // agent serves the IO rate fields (9/10, 0.5.0). A pre-IO
+                // agent gets the wide layout without them instead of two
+                // permanently empty columns; an unreadable version is unknown,
+                // not old, and keeps them (`client::agent_lacks_io_rates`).
+                let io_cols = !client::agent_lacks_io_rates(
+                    st.metrics.as_ref().and_then(|m| m.agent_version.as_deref()),
+                );
                 if !narrow {
                     tb = tb.column(Column::exact(76.0));
-                    tb = tb.column(Column::exact(72.0));
-                    tb = tb.column(Column::exact(72.0));
+                    if io_cols {
+                        tb = tb.column(Column::exact(72.0));
+                        tb = tb.column(Column::exact(72.0));
+                    }
                 }
                 let out = tb
                     .header(row_h + 2.0, |mut h| {
@@ -2946,14 +2956,16 @@ impl App {
                                 l10n::text(loc, Key::ColWorkloadRss),
                                 view::WorkloadSortKey::Mem,
                             ));
-                            cols.push((
-                                l10n::text(loc, Key::ColIoRead),
-                                view::WorkloadSortKey::IoRead,
-                            ));
-                            cols.push((
-                                l10n::text(loc, Key::ColIoWrite),
-                                view::WorkloadSortKey::IoWrite,
-                            ));
+                            if io_cols {
+                                cols.push((
+                                    l10n::text(loc, Key::ColIoRead),
+                                    view::WorkloadSortKey::IoRead,
+                                ));
+                                cols.push((
+                                    l10n::text(loc, Key::ColIoWrite),
+                                    view::WorkloadSortKey::IoWrite,
+                                ));
+                            }
                         }
                         let rss_hover = l10n::text(loc, Key::HoverWorkloadRss);
                         for (name, key) in &cols {
@@ -3001,14 +3013,18 @@ impl App {
                                 // the number under them is a sum, not the
                                 // container's own memory: say so on hover (and
                                 // in the AccessKit description, which is what a
-                                // screen reader announces).
+                                // screen reader announces). The two IO headers
+                                // are also a sum, and a sum over the readable
+                                // rows only, so they carry their own
+                                // explanation rather than the process table's.
                                 if *key == view::WorkloadSortKey::Mem {
                                     resp = resp.on_hover_text(rss_hover);
                                 } else if matches!(
                                     *key,
                                     view::WorkloadSortKey::IoRead | view::WorkloadSortKey::IoWrite
                                 ) {
-                                    resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
+                                    resp =
+                                        resp.on_hover_text(l10n::text(loc, Key::HoverWorkloadIo));
                                 }
                                 if resp.clicked() {
                                     sort = if on {
@@ -3098,24 +3114,26 @@ impl App {
                                             .selectable(false),
                                     );
                                 });
-                                row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(mono(
-                                            view::io_rate(g.io_read_bps),
-                                            w::dim(),
-                                        ))
-                                        .selectable(false),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(mono(
-                                            view::io_rate(g.io_write_bps),
-                                            w::dim(),
-                                        ))
-                                        .selectable(false),
-                                    );
-                                });
+                                if io_cols {
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(mono(
+                                                view::io_rate(g.io_read_bps),
+                                                w::dim(),
+                                            ))
+                                            .selectable(false),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(mono(
+                                                view::io_rate(g.io_write_bps),
+                                                w::dim(),
+                                            ))
+                                            .selectable(false),
+                                        );
+                                    });
+                                }
                             }
                             // Name the row node so a screen reader
                             // announces the workload, not "group" (A-2).
@@ -3355,6 +3373,13 @@ impl App {
                 };
             }
             let narrow = ui.available_width() < 640.0;
+            // Same gate as the workloads pane: an agent that predates the IO
+            // rate fields (9/10, 0.5.0) gets no IO columns, a current agent
+            // keeps them, and an unreadable version counts as unknown, not
+            // old, so it keeps them and lets the em dash carry the absence.
+            let io_cols = !client::agent_lacks_io_rates(
+                st.metrics.as_ref().and_then(|m| m.agent_version.as_deref()),
+            );
             let mut tb = TableBuilder::new(ui)
                 .id_salt("proc-table")
                 .striped(true)
@@ -3373,8 +3398,10 @@ impl App {
                 .column(Column::exact(64.0));
             if !narrow {
                 tb = tb.column(Column::exact(76.0));
-                tb = tb.column(Column::exact(72.0));
-                tb = tb.column(Column::exact(72.0));
+                if io_cols {
+                    tb = tb.column(Column::exact(72.0));
+                    tb = tb.column(Column::exact(72.0));
+                }
                 tb = tb.column(Column::exact(120.0).clip(true));
             }
             let mut cols: Vec<(&str, SortKey)> = vec![
@@ -3391,8 +3418,10 @@ impl App {
             ]);
             if !narrow {
                 cols.push((l10n::text(loc, Key::ColMem), SortKey::Mem));
-                cols.push((l10n::text(loc, Key::ColIoRead), SortKey::IoRead));
-                cols.push((l10n::text(loc, Key::ColIoWrite), SortKey::IoWrite));
+                if io_cols {
+                    cols.push((l10n::text(loc, Key::ColIoRead), SortKey::IoRead));
+                    cols.push((l10n::text(loc, Key::ColIoWrite), SortKey::IoWrite));
+                }
                 // Same rule as the Workloads pane: the column is a sort header
                 // now, not display only.
                 cols.push((l10n::text(loc, Key::ColWorkload), SortKey::Workload));
@@ -3551,18 +3580,26 @@ impl App {
                                         .selectable(false),
                                 );
                             });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(mono(view::io_rate(r.io_read_bps), w::dim()))
+                            if io_cols {
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(
+                                            view::io_rate(r.io_read_bps),
+                                            w::dim(),
+                                        ))
                                         .selectable(false),
-                                );
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(mono(view::io_rate(r.io_write_bps), w::dim()))
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(
+                                            view::io_rate(r.io_write_bps),
+                                            w::dim(),
+                                        ))
                                         .selectable(false),
-                                );
-                            });
+                                    );
+                                });
+                            }
                             row.col(|ui| {
                                 let (label, hover) =
                                     workload_display(row_wk.unwrap_or(""), st, loc);
@@ -12017,6 +12054,471 @@ mod tests {
                 "{loc}: hovering the RSS header painted no explanation: {:?}",
                 painted.texts
             );
+        }
+    }
+
+    /// Issue #106: the IO column headers *are* the help. The roll-up's two must
+    /// say the sum covers the readable rows only (a permission gap reads as a
+    /// floor), and the process table's two must say what the counter is:
+    /// block-layer bytes the process caused, not device throughput and not
+    /// syscall bytes. Both halves, every locale, from the AccessKit description
+    /// a screen reader announces — not just from the key table.
+    #[test]
+    fn io_headers_carry_their_explanations_in_every_locale() {
+        use crate::app::tests::a11y::Walk;
+        use crate::l10n::{self, Key, Locale};
+        for loc in Locale::ALL {
+            let mut app = App::with(
+                Config {
+                    language: loc.id().to_string(),
+                    ..Config::default()
+                },
+                Some("t".into()),
+                TokenSource::Env,
+                None,
+            );
+            app.onboard = None;
+            let now = client::now_ms();
+            sortable_workloads(&app, now);
+            // The mode this test stands for, stated rather than inherited:
+            // 0.5.0 shipped the IO rate fields, so a 0.5.0 agent keeps both
+            // columns and this fixture pins that mode. It is neither the
+            // unknown-version mode (process rows alone leave the version
+            // unreadable) nor the pre-I/O mode; those two are pinned by
+            // `an_unreadable_agent_version_keeps_the_io_columns` and
+            // `a_pre_io_agent_gets_no_io_columns_in_the_wide_layout`. Every
+            // rate here is `None`, so keeping the columns means four em-dash
+            // cells, which is exactly the current-agent-unavailable case.
+            agent_version_state(&app, now, Some("0.5.0"));
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            let read = l10n::text(loc, Key::ColIoRead);
+            let write = l10n::text(loc, Key::ColIoWrite);
+            let roll_up = l10n::text(loc, Key::HoverWorkloadIo);
+            let per_row = l10n::text(loc, Key::IoRateHover);
+            let mut described: Vec<String> = Vec::new();
+            for n in &f.nodes {
+                let Some(name) = n.name() else { continue };
+                if name.starts_with(read) || name.starts_with(write) {
+                    described.push(n.description.clone().unwrap_or_default());
+                }
+            }
+            assert_eq!(
+                described.iter().filter(|d| *d == roll_up).count(),
+                2,
+                "{loc}: both roll-up IO headers must label the readable-rows sum: {:?}",
+                f.tree_text()
+            );
+            assert_eq!(
+                described.iter().filter(|d| *d == per_row).count(),
+                2,
+                "{loc}: both process-table IO headers must explain the counter: {:?}",
+                f.tree_text()
+            );
+            assert_eq!(
+                described.len(),
+                4,
+                "{loc}: a 0.5.0 agent keeps both IO headers in both tables: {:?}",
+                f.tree_text()
+            );
+        }
+    }
+
+    /// A `Metrics` frame carrying only what the IO column gate reads, so a
+    /// fixture states which agent it stands for. Process rows alone leave
+    /// `agent_version` unknown, and that is a mode of its own (the columns
+    /// stay), so every fixture here says which of the three it means.
+    fn agent_version_state(app: &App, now: u64, version: Option<&str>) {
+        let shared = app.shared();
+        let mut s = shared.lock().unwrap();
+        s.apply(
+            Event::Metrics {
+                m: Metrics {
+                    sampled_at_ms: now,
+                    cpu_total: 10.0,
+                    cpu_per_core: vec![10.0; 4],
+                    mem_total: 4 << 30,
+                    mem_used: 2 << 30,
+                    swap_total: 0,
+                    swap_used: 0,
+                    hostname: "demo-host".into(),
+                    cpu_temp_c: None,
+                    disks: vec![],
+                    networks: vec![],
+                    gpus: None,
+                    load_avg: None,
+                    uptime_s: None,
+                    disk_io: vec![],
+                    cpu_model: None,
+                    agent_version: version.map(str::to_string),
+                    boot_nonce: None,
+                    arch: None,
+                },
+                recv_ms: now,
+            },
+            now,
+        );
+    }
+
+    /// Both IO columns of both tables, from the AccessKit tree the client
+    /// actually built: the roll-up pair and the process-table pair.
+    fn io_header_names(f: &crate::app::tests::a11y::Frame, loc: Locale) -> Vec<String> {
+        use crate::l10n;
+        let read = l10n::text(loc, Key::ColIoRead);
+        let write = l10n::text(loc, Key::ColIoWrite);
+        f.nodes
+            .iter()
+            .filter_map(|n| n.name())
+            .filter(|n| n.starts_with(read) || n.starts_with(write))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Issue #106 (U3-02): a pre-I/O agent gets no IO column at all, in either
+    /// table, in every locale. The fields do not exist on its wire (0.5.0
+    /// added them), so a column would be a permanent em dash; the width-only
+    /// columns that did exist on 0.4.x (MEM, workload) must survive, which is
+    /// what makes this "degrade to no column" rather than "narrow layout".
+    #[test]
+    fn a_pre_io_agent_gets_no_io_columns_in_the_wide_layout() {
+        use crate::app::tests::a11y::Walk;
+        use crate::l10n;
+        for loc in Locale::ALL {
+            let mut app = App::with(
+                Config {
+                    language: loc.id().to_string(),
+                    ..Config::default()
+                },
+                Some("t".into()),
+                TokenSource::Env,
+                None,
+            );
+            app.onboard = None;
+            let now = client::now_ms();
+            sortable_workloads(&app, now);
+            agent_version_state(&app, now, Some("0.4.4"));
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            assert!(
+                io_header_names(&f, loc).is_empty(),
+                "{loc}: a 0.4.4 agent must get no IO column: {:?}",
+                f.tree_text()
+            );
+            let read = l10n::text(loc, Key::ColIoRead);
+            let write = l10n::text(loc, Key::ColIoWrite);
+            assert!(
+                !f.texts
+                    .iter()
+                    .any(|t| t.starts_with(read) || t.starts_with(write)),
+                "{loc}: no IO header may be painted for a 0.4.4 agent: {:?}",
+                f.texts
+            );
+            // Still the wide layout: the rest of the row is untouched.
+            let mem = l10n::text(loc, Key::ColMem);
+            let wk = l10n::text(loc, Key::ColWorkload);
+            assert!(
+                f.texts.iter().any(|t| t.starts_with(mem)),
+                "{loc}: the MEM column must survive: {:?}",
+                f.texts
+            );
+            assert!(
+                f.texts.iter().any(|t| t.starts_with(wk)),
+                "{loc}: the workload column must survive: {:?}",
+                f.texts
+            );
+        }
+    }
+
+    /// Issue #106 (U3-02), the unknown mode, stated and pinned: an absent
+    /// version, and a version this build cannot parse, are *unknown*, never
+    /// "older". Both keep the columns. That is the honest direction — a
+    /// current agent whose version string is unreadable must not lose a
+    /// populated column, and a pre-IO agent's rows decode to `None` anyway, so
+    /// the unknown case renders the columns with the unavailable em dash.
+    #[test]
+    fn an_unreadable_agent_version_keeps_the_io_columns() {
+        use crate::app::tests::a11y::Walk;
+        for version in [None, Some("dev"), Some("0.5")] {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            let now = client::now_ms();
+            sortable_workloads(&app, now);
+            agent_version_state(&app, now, version);
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            assert_eq!(
+                io_header_names(&f, Locale::English).len(),
+                4,
+                "{version:?}: an unreadable version is unknown, not old: {:?}",
+                f.tree_text()
+            );
+            // Every fixture rate is None, so the columns render unavailable.
+            assert!(
+                f.texts.iter().any(|t| t == "\u{2014}"),
+                "{version:?}: the em dash carries the absence: {:?}",
+                f.texts
+            );
+        }
+    }
+
+    /// Issue #106 (b): a current agent keeps both IO columns, and the two
+    /// absence modes stay distinct on screen. A readable counter that did not
+    /// move paints `0 B/s` and no em dash anywhere; an unavailable counter
+    /// paints the em dash and no `0 B/s` anywhere. Neither string may stand in
+    /// for the other in either direction.
+    #[test]
+    fn current_agent_paints_zero_and_unavailable_io_rates_differently() {
+        use crate::app::tests::a11y::Walk;
+        fn paint(rate: Option<u64>) -> Vec<String> {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            let now = client::now_ms();
+            let rows = (0..4u32)
+                .map(|i| Process {
+                    pid: 5000 + i,
+                    name: format!("p-{}", 5000 + i),
+                    cpu_usage: 0.0,
+                    mem_bytes: 1 << 20,
+                    user: "svc-user".into(),
+                    state: "Sleeping".into(),
+                    start_time_ms: 1_700_000_000_000 + 5000 + i as u64,
+                    cgroup: String::new(),
+                    io_read_bps: rate,
+                    io_write_bps: rate,
+                })
+                .collect::<Vec<_>>();
+            {
+                let shared = app.shared();
+                let mut s = shared.lock().unwrap();
+                s.apply(Event::Connected, now);
+                s.apply(
+                    Event::Processes {
+                        p: Processes {
+                            process_count: rows.len() as u64,
+                            rows,
+                            sampled_at_ms: now,
+                        },
+                        recv_ms: now,
+                    },
+                    now,
+                );
+            }
+            agent_version_state(&app, now, Some("0.5.0"));
+            let mut w = Walk::new();
+            w.settle(&mut app, (1200.0, 1000.0)).texts
+        }
+        let zero = paint(Some(0));
+        assert!(
+            zero.iter().any(|t| t == "0 B/s"),
+            "a readable counter that did not move is a real zero: {zero:?}"
+        );
+        assert!(
+            !zero.iter().any(|t| t == "\u{2014}"),
+            "no IO cell may render unavailable when every counter was readable: {zero:?}"
+        );
+        let absent = paint(None);
+        assert!(
+            absent.iter().any(|t| t == "\u{2014}"),
+            "an unavailable rate is an em dash: {absent:?}"
+        );
+        assert!(
+            !absent.iter().any(|t| t == "0 B/s"),
+            "unavailable must never render as zero: {absent:?}"
+        );
+    }
+
+    /// Issue #106 (a)/(b) on a *served* connection: the wide layout is built
+    /// from the state a real session filled over a real WebSocket, not from a
+    /// fixture. Ignored by default because it needs a scratch agent; point it
+    /// at one agent and state which wire that agent serves:
+    ///
+    /// ```text
+    /// EBBTOP_U3_LIVE_WS=ws://127.0.0.1:45990/ws \
+    /// EBBTOP_U3_LIVE_TOKEN=$(cat <state>/token) \
+    /// EBBTOP_U3_LIVE_EXPECT=io \
+    /// cargo test -p ebbtop-gui --lib live_wide_layout_follows_the_served_agent \
+    ///   -- --ignored --nocapture
+    /// ```
+    ///
+    /// Four modes, because row visibility is part of each claim (the table
+    /// sorts CPU-high, so `EBBTOP_U3_LIVE_FILTER` — a pid, a name or a user —
+    /// puts the row the claim is about on screen):
+    ///
+    /// - `io` = an agent that serves fields 9/10: both IO columns in both
+    ///   tables, at least one served rate in the state, session connected.
+    /// - `io-zero` = the same agent filtered to a readable idle pid: that row
+    ///   is a real `0 B/s`, not an em dash.
+    /// - `io-dash` = the same agent filtered to a pid whose counter it cannot
+    ///   read (pid 1 for a non-root agent): that row is an em dash, and no
+    ///   cell claims a zero for it.
+    /// - `no-io` = an agent that predates the fields (e.g. v0.4.4): no IO
+    ///   column at all, and the session still healthy — rows and a
+    ///   version-bearing metrics frame, no disconnect.
+    #[test]
+    #[ignore = "needs a served scratch agent: EBBTOP_U3_LIVE_WS, EBBTOP_U3_LIVE_TOKEN, EBBTOP_U3_LIVE_EXPECT=io|no-io"]
+    fn live_wide_layout_follows_the_served_agent() {
+        use crate::app::tests::a11y::Walk;
+        let url = std::env::var("EBBTOP_U3_LIVE_WS")
+            .expect("set EBBTOP_U3_LIVE_WS to a served agent, e.g. ws://127.0.0.1:45990/ws");
+        let token = std::env::var("EBBTOP_U3_LIVE_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        let expect = std::env::var("EBBTOP_U3_LIVE_EXPECT").unwrap_or_default();
+        assert!(
+            matches!(expect.as_str(), "io" | "io-zero" | "io-dash" | "no-io"),
+            "EBBTOP_U3_LIVE_EXPECT must be io, io-zero, io-dash or no-io, got {expect:?}"
+        );
+        let filter = std::env::var("EBBTOP_U3_LIVE_FILTER").unwrap_or_default();
+        if expect != "io" && expect != "no-io" {
+            assert!(
+                !filter.is_empty(),
+                "EBBTOP_U3_LIVE_EXPECT={expect} needs EBBTOP_U3_LIVE_FILTER (the pid the claim is about)"
+            );
+        }
+        let cfg = Config {
+            sources: vec![store::Source {
+                name: "live".into(),
+                url: url.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut app = App::with(cfg, token, TokenSource::Env, None);
+        // Row visibility is part of the claim: the table sorts CPU-high, so a
+        // named idle row is only on screen when the filter selects it.
+        app.filter = filter.clone();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        app.start_client(&ctx);
+        // Wait for a served frame: rows, a host name and the agent's own
+        // version. A pre-IO agent still reports its version (0.2.8 added the
+        // field), so `version.is_some()` is true for v0.4.4 too. The two `io`
+        // modes also wait for the first pass that carries rates: the agent's
+        // first due pass only primes its per-pid baseline, so a frame served
+        // in the first seconds honestly has none, and the claim here is about
+        // what a populated rate renders as. A pre-IO agent never sends one,
+        // which is the point of `no-io`.
+        let want_rates = expect != "no-io";
+        // `io-zero` additionally waits for its own filtered row to carry a
+        // rate: a row that is still priming would render an em dash.
+        let want_filtered_rate = expect == "io-zero";
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            {
+                let shared = app.shared();
+                let s = shared.lock().unwrap();
+                let rows = s.procs.as_ref().map_or(0, |p| p.rows.len());
+                let rated = s.procs.as_ref().map_or(0, |p| {
+                    p.rows.iter().filter(|r| r.io_read_bps.is_some()).count()
+                });
+                let filtered_rated = !want_filtered_rate
+                    || s.procs.as_ref().is_some_and(|p| {
+                        p.rows
+                            .iter()
+                            .any(|r| format!("{}", r.pid) == filter && r.io_read_bps.is_some())
+                    });
+                let ready = rows > 0
+                    && (!want_rates || (rated > 0 && filtered_rated))
+                    && s.metrics
+                        .as_ref()
+                        .is_some_and(|m| !m.hostname.is_empty() && m.agent_version.is_some());
+                if ready {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no served frame with the expected shape from {url} within 45s"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (rows, version, host, conn, rated, filtered_row) = {
+            let shared = app.shared();
+            let s = shared.lock().unwrap();
+            let rows = s.procs.as_ref().map_or(0, |p| p.rows.len());
+            let rated = s.procs.as_ref().map_or(0, |p| {
+                p.rows.iter().filter(|r| r.io_read_bps.is_some()).count()
+            });
+            let filtered_row = s.procs.as_ref().and_then(|p| {
+                p.rows
+                    .iter()
+                    .find(|r| !filter.is_empty() && format!("{}", r.pid) == filter)
+                    .map(|r| (r.pid, r.name.clone(), r.io_read_bps, r.io_write_bps))
+            });
+            (
+                rows,
+                s.metrics
+                    .as_ref()
+                    .and_then(|m| m.agent_version.clone())
+                    .unwrap_or_default(),
+                s.metrics
+                    .as_ref()
+                    .map(|m| m.hostname.clone())
+                    .unwrap_or_default(),
+                s.conn.clone(),
+                rated,
+                filtered_row,
+            )
+        };
+        let mut w = Walk::new();
+        let f = w.settle(&mut app, (1200.0, 1000.0));
+        let headers = io_header_names(&f, Locale::English);
+        let dashes = f.texts.iter().filter(|t| *t == "\u{2014}").count();
+        let zeros = f.texts.iter().filter(|t| *t == "0 B/s").count();
+        println!(
+            "live: url={url} host={host} agent_version={version} rows={rows} \
+             rated_rows={rated} filtered_row={filtered_row:?} conn={conn:?} \
+             io_headers={} em_dash_cells={dashes} zero_rate_cells={zeros}",
+            headers.len()
+        );
+        assert!(
+            matches!(conn, ebbtop_core::history::Conn::Connected),
+            "the served session must stay connected: {conn:?}"
+        );
+        assert!(rows > 0, "the served session reported no process rows");
+        if expect != "no-io" {
+            assert_eq!(
+                headers.len(),
+                4,
+                "a current agent keeps both IO columns in both tables: {:?}",
+                f.tree_text()
+            );
+        }
+        if expect == "io" {
+            assert!(
+                rated > 0,
+                "the served state must carry per-process rates for this mode"
+            );
+        } else if expect == "io-dash" {
+            assert!(
+                dashes > 0,
+                "a counter the agent could not read must render an em dash: {:?}",
+                f.texts
+            );
+            assert_eq!(
+                filtered_row.as_ref().map(|r| r.2),
+                Some(None),
+                "the filtered row must be the unreadable one: {filtered_row:?}"
+            );
+        } else if expect == "io-zero" {
+            assert!(
+                zeros > 0,
+                "a readable counter that did not move must render 0 B/s: {:?}",
+                f.texts
+            );
+            assert!(
+                !f.texts.iter().any(|t| t == "\u{2014}"),
+                "the filtered rows all had readable counters, so no em dash: {:?}",
+                f.texts
+            );
+        } else {
+            assert!(
+                headers.is_empty(),
+                "a pre-IO agent must get no IO column: {:?}",
+                f.tree_text()
+            );
+            assert_eq!(dashes, 0, "no IO column means no IO em dash cell");
+            assert_eq!(zeros, 0, "no IO column means no IO rate cell");
         }
     }
 
