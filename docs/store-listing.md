@@ -15,9 +15,10 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
-Status: the Store catalog reported `EbbTop-0.5.0` on 2026-12-11
-(`Ebbwater.EbbTop_0.5.0.0_x64__46f4w9xy8kqdr`).
-This pack prepares copy for **0.5.2**. Read the live listing and recheck
+Status: the Store catalog reported `EbbTop-0.5.2` on 2026-12-12
+(`Ebbwater.EbbTop_0.5.2.0_x64__46f4w9xy8kqdr`).
+The **0.5.2** submission this pack prepared is the version now served.
+Read the live listing and recheck
 the served version before reusing a block:
 
 ```sh
