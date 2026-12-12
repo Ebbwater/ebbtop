@@ -5,9 +5,11 @@ both. Issue #106 is the wire slice of #57: #57's prototype answer (the `io_rate`
 tracker and the `--io-sample` diagnostic) is what this slice serves, at a 5s
 cadence, on process rows.
 
-Measured on `k-server`, Linux x86_64, 12 cores, 2026-12-12 02:00-02:30 PST,
-load average 30-33, 418-467 pids per pass (this host does not carry 900 pids;
-the #95 baseline did, so both are quoted where they differ).
+Measured on `k-server`, Linux x86_64, 12 cores, 2026-12-12 02:00-03:10 PST,
+load average 4-50. This host's own population is ~420-620 pids and swings by
+hundreds as build jobs finish, so the cost measurement holds it at ~908 pids
+with idle same-user sleepers — the ~900 the #95 baseline used. The earlier
+418-467-pid run is kept as the comparison point rather than scaled.
 
 ## What is on the wire
 
@@ -42,6 +44,15 @@ the #95 baseline did, so both are quoted where they differ).
 - Both columns exist in the process table and in the workload roll-up: headers
   `Key::ColIoRead` / `Key::ColIoWrite` in en-US, zh-CN and zh-TW, listed in
   `docs/l10n-scope.md`.
+- They are gated on the agent as well as on the window. An agent that predates
+  fields 9/10 (older than 0.5.0) gets neither IO column, in either table,
+  instead of two permanently empty ones: `client::agent_lacks_io_rates`, next
+  to the 0.4.1 container-label gate and sharing its strict parse. A version
+  this build cannot read — absent, `dev`, a two-part string — is *unknown*,
+  never "older": the columns stay and the em dash carries the absence, because
+  a current agent must not lose a populated column to an unparseable version.
+  Narrow windows still drop the columns for every agent; the gate only ever
+  removes them.
 - Sortable like CPU and MEM: the header is the sort control, the direction glyph
   is appended to the same string, and both keys default high-first
   (`default_desc`, `default_desc_workload`). Unavailable rates sort as zero so
@@ -53,7 +64,11 @@ the #95 baseline did, so both are quoted where they differ).
   because they are neighbours.
 - `None` renders as an em dash (`view::io_rate`), `Some(0)` renders `0 B/s`. The
   two are never conflated, which is what lets the walkthrough above use the idle
-  peer as a real zero and pid 1 as a real gap in the same frame.
+  peer as a real zero and pid 1 as a real gap in the same frame. The header
+  hover (`Key::IoRateHover`) says the em dash means the rate is *unavailable* —
+  the counter could not be read, the process was not yet sampled, or the
+  counter reset — because attributing every gap to a permission denial is wrong
+  on a current agent in its first window.
 - The explanations are not just keys in a table: `io_headers_carry_their_explanations_in_every_locale`
   renders the window in all three locales and asserts, from the AccessKit
   descriptions a screen reader announces, that both roll-up IO headers carry
@@ -114,75 +129,147 @@ protobuf decoder, so the client crate under test is not in the loop):
   on the pass (18: 20940109). That is the wholesale replacement of the held set,
   observed from outside.
 - **collect round-trip:** p50 25.8 ms, p95 40.8 ms, max 55.5 ms on this host —
-  dominated by the existing process collect, not by the IO pass.
+  dominated by the existing process collect, not## Pre-I/O agents, on a served connection
+
+The gate is about a real session, not a fixture, so it was run against one.
+`v0.4.4` (tag `b911b73`, the release before fields 9/10) is built from a
+detached worktree and started as a scratch instance on port 45991, its own
+state directory and token, under the same packaged directive set. The wide
+client (1200x1000) is then driven from the state a real `App` session filled
+over that socket (`live_wide_layout_follows_the_served_agent`, an ignored test
+that needs a served agent and says so when it is not given one):
+
+| served agent | rows | `agent_version` | IO headers | cells |
+|---|---|---|---|---|
+| v0.4.4 | 431 | `0.4.4` | **0** | none painted |
+| 0.5.2, filtered to pid 1 (`/proc/1/io` refused) | 617 | `0.5.2` | 4 | 2 em dashes |
+| 0.5.2, filtered to a readable idle `sleep` | 617 | `0.5.2` | 4 | `0 B/s` |
+| 0.5.2, unfiltered | 617 | `0.5.2` | 4 | 138 rated rows in the state |
+
+Every row above is `conn=Connected` with a version-bearing metrics frame, so
+"no IO column" is a healthy session, not a failed one. The filtered runs are
+needed because the table sorts CPU-high: the row a claim is about has to be on
+screen, so the filter selects it by pid.
+
+The negative control is the same served v0.4.4 session with the gate
+neutralised (floor `0.0.0` instead of `0.5.0`): 4 IO headers and 22 em-dash
+cells appear — the reviewer's criterion-1 failure, reproduced — and both the
+offline `a_pre_io_agent_gets_no_io_columns_in_the_wide_layout` test and the live
+one fail on it. With the gate restored, both pass. The test is not vacuous.
 
 ## Collector cost on the served path
 
-Three independent measurements, in the order they were run. The first is what
-the doc quotes; the others are cross-checks with their limitations stated.
+The number the card asks for is the due pass measured inside the code that
+serves the frame, at the ~900-pid population #95 used. This host does not carry
+900 pids on its own (418-467 early, ~420-620 later) and its population swings
+by hundreds as build jobs end, so the population is synthetic: idle same-user
+`sleep` processes, tracked by pid and reaped after the run, with a keeper that
+held the total inside [905, 940] for the whole window. The first attempt
+spawned once, started at 915 and drifted to ~710 as ~200 host processes exited
+mid-run; that run is discarded rather than scaled.
 
-### 1. The due pass timed inside the served path
+### 1. The due pass timed inside the served path, ~908 pids
 
 Temporary, **not committed**, patch to `metrics::merge_io_rates` — it turns the
 pass result into a log line so the duration comes from the code that serves the
 frame:
 
 ```rust
-let pass = crate::io_sample::one_pass(&mut tracker, true);
-if let Some(p) = std::env::var_os("EBBTOP_U3_PASS_LOG") {
+let (pass, cpu_ns) = {
+    let mut tracker = state.io_tracker.lock().await;
+    let cpu_start = process_cpu_ns();
+    let pass = crate::io_sample::one_pass(&mut tracker, true);
+    (pass, process_cpu_ns().saturating_sub(cpu_start))
+};
+if let Some(path) = std::env::var_os("EBBTOP_U3_PASS_LOG") {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "{} {} {} {}", pass.pass_us, pass.pids,
-                         pass.io_readable, pass.io_unreadable);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {} {} {} {}", pass.pass_us, pass.pids,
+                         pass.io_readable, pass.io_unreadable, cpu_ns);
     }
 }
-pass.rates
+let rates = pass.rates;
 ```
 
-25 served passes in 150 s of 1s polling:
+`process_cpu_ns` sums field 1 of `/proc/self/task/*/schedstat`, so the CPU
+figure covers the whole agent process in nanoseconds and does not inherit the
+10 ms clock tick.
 
-| | p50 | min | max | mean |
+Scratch agent on port 45992, its own state directory and token, started with
+`systemd-run --user` under the packaged directives (`NoNewPrivileges`,
+`MemoryDenyWriteExecute`, `RestrictSUIDSGID`, `RestrictRealtime`;
+`ProtectHostname` deliberately absent, see the coverage table). The installed
+`ebbtop-agent.service` was never touched: `MainPID=2748744 NRestarts=0`, same
+`InvocationID`, before and after the run.
+
+28 served passes over 170 s of 1 s polling:
+
+| | median | min | max | mean |
 |---|---|---|---|---|
-| pass duration | **13.3 ms** | 9.2 ms | 26.1 ms | 15.2 ms |
-| pids in the pass | 427 | 418 | 467 | 430 |
+| pids in the pass | **908** | 905 | 911 | — |
+| `/proc/<pid>/io` readable | 629 | 626 | 632 | — |
+| refused (EACCES) | 278 | 276 | 279 | — |
+| pass duration, wall | **26.16 ms** | 18.94 ms | 73.06 ms | 31.58 ms |
+| pass duration, CPU (schedstat) | **26.44 ms** | 19.29 ms | 74.00 ms | 31.85 ms |
 
-0.27% of one core at a 5s cadence (13.3 ms / 5000 ms). The later, slower passes
-in that run are the ones where the pid count grew to 445-467 (the run's own
-probe and writer processes plus unrelated build jobs).
+- **wall-time fraction at the 5 s cadence: 0.52%** of one core (26.16 ms /
+  5000 ms).
+- **CPU fraction at the same cadence, labelled separately: 0.53%** (26.44 ms /
+  5000 ms). The two sit together because the pass is syscall-bound: it spends
+  the time in `open`/`read`, not waiting.
 
-### 2. The same pass function, off the wire (`--io-sample`), same directives
+The 73 ms outliers are the passes that coincided with the keeper spawning a
+burst of sleepers (the served row count moved in the same window); the median
+is what the cadence is sized against, and the range is quoted rather than
+trimmed.
 
-| run | pids | io pass p50 | baseline walk p50 (same walk, no `io` open) | marginal per pass |
+### 2. Cross-check: the same pass function, off the wire, same population
+
+`--io-sample` under the same directives while the keeper held the population,
+1 s ticks, ~110 s per mode:
+
+| mode | pids (median) | io readable / refused | pass p50 | min | max |
+|---|---|---|---|---|---|
+| `io` (107 passes) | 910 (906-927) | 634 / 275 | **26.81 ms** | 24.17 ms | 67.35 ms |
+| `baseline`, same walk, no `io` open (108 passes) | 927 (918-933) | — | **16.12 ms** | 13.00 ms | 50.45 ms |
+
+Marginal cost of the `io` open set: ~10.7 ms per pass at ~910 pids.
+
+### 3. Against #95, and against the earlier 418-467-pid run here
+
+| source | pids | I/O pass | baseline walk | share of one core at 5 s |
 |---|---|---|---|---|
-| 2026-12-12 02:20 | 421-435 | 13.1 ms (9.7-16.3) | 6.8 ms (6.0-10.5) | 6.3 ms (~15 µs/pid) |
-| 2026-12-12 01:55 | 446-452 | 40.1 ms (39.3-54.6) | 27.7 ms (26.1-42.7) | 12.4 ms (~28 µs/pid) |
+| #95 prototype | ~900 | 270-510 ms | 150-230 ms | 5.4-10% |
+| this host, earlier run | 418-467 | 13.34 ms (median) | not measured | 0.27% |
+| this host, this run | **908** | **26.16 ms** | 16.12 ms | **0.52% wall, 0.53% CPU** |
 
-`readable/unreadable` per pass: 139-144 / 283-291. The 3x spread between the two
-runs is page-cache and host-load state, not cadence: the same binary, the same
-pid population, the same directives. Quoting the pessimistic end, 40 ms per
-pass is 0.80% of one core at 5s; that same 40 ms scaled linearly to 900 pids is
-80 ms, 1.6%. Neither is close to a whole core, and the 5s gate is what keeps it
-there: the #95 prototype measured 270-510 ms per pass at a **1s** cadence, which
-at 5s is 5.4-10% — still a fraction, but five times the share.
+Two things to read off it:
 
-This host does not reproduce #95's per-pass cost: 270-510 ms over ~900 pids is
-0.30-0.57 ms/pid, while the same code here measures 0.03-0.09 ms/pid. I did not
-track that discrepancy down; the pass reads `/proc/<pid>/stat`, `/comm` and
-`/io` either way. The conclusion the card holds me to does not depend on which
-figure is right, because both are a small fraction of one core at 5s.
+- Cost scales with the population, and linearly: 908/431 x 13.34 ms ~ 28 ms
+  against 26.16 ms measured. No superlinear term appears between ~430 and ~910
+  pids, which is the part a projection from the smaller run could not settle.
+- This host does not reproduce #95's *per-pass* figure at any population:
+  270-510 ms over ~900 pids is 0.30-0.57 ms/pid, while the same code here
+  measures 0.029 ms/pid. The gap is not cadence (both are one pass) and not
+  population (now measured at the same ~900); it is host and page-cache state.
+  Both figures still say the same thing about the design: behind the 5 s gate
+  the pass is a fraction of one core — 0.5% here, 5-10% even at #95's cost.
 
-### 3. Cross-checks, and why neither is the quoted number
+### 4. Cross-checks, and why neither is the quoted number
 
 - **Two binaries, 60 s each, alternating** (shipping binary vs the same tree
   with the whole `merge_io_rates` body gated off): 6.42 / 6.38 CPU s versus
-  5.99 / 6.27 CPU s, i.e. Δ 0.27 s per 60 s. Over ~11 due passes that is ~24 ms
-  per pass, the same order as measurement 1 — but arm B's own spread (0.28 s)
-  equals the delta, so this design cannot resolve the effect on a host at load
-  30. Recorded, not used.
+  5.99 / 6.27 CPU s, i.e. Delta 0.27 s per 60 s. Over ~11 due passes that is
+  ~24 ms per pass, the same order as measurement 1 — but arm B's own spread
+  (0.28 s) equals the delta, so this design cannot resolve the effect on a host
+  at load 30. Recorded, not used.
 - **One process, 30 s windows with the collector toggled on and off** (a gate
   file read by a temporary patch): the per-window CPU fell from 3.3 s to 1.0 s
-  over the run as `/proc` went warm, so the ON−OFF differences spanned +0.04 s
+  over the run as `/proc` went warm, so the ON-OFF differences spanned +0.04 s
   to +1.43 s. The drift swamps a ~0.07 s effect. Abandoned in favour of
+  measurement 1.
+
+ favour of
   measurement 1.
 
 ## What these numbers are not
@@ -226,6 +313,18 @@ BIN=target/release/ebbtop-agent deploy/linux/io-rates-evidence/run.sh
 That prints coverage in the three contexts, 45 wire frames with the writer,
 idle peer and pid 1, and the `--io-sample` pass durations. The served-path timer
 in measurement 1 needs the temporary patch above; it is not in the tree.
+
+The ~900-pid population for measurement 1 comes from
+`deploy/linux/io-rates-evidence/io_rates_population.py`: `--spawn N` starts idle
+`sleep`s in their own sessions and records them, `--hold MIN:MAX --seconds N`
+keeps the total in range for the run (it only ever removes its own sleepers),
+and `--reap` kills and verifies every recorded pid. The run itself is the same
+scratch instance the section above describes, with `EBBTOP_U3_PASS_LOG` set.
+
+The served-connection proof of the client gate is
+`live_wide_layout_follows_the_served_agent` in `ebbtop-gui`, ignored by default
+because it needs an agent; its doc comment gives the four modes (`io`,
+`io-zero`, `io-dash`, `no-io`) and the environment it reads.
 
 Test coverage of the semantics (all green at this branch's head):
 

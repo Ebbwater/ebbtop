@@ -375,6 +375,19 @@ pub(super) fn dashboard() -> App {
     let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
     app.onboard = None;
     fake_state(&app, client::now_ms());
+    // The scenes here are the UI a user meets on a current host, so the
+    // fixture's agent version is moved past the release that added the IO
+    // rate fields (0.5.0): the dashboard keeps both IO columns, which is
+    // what the audit's censuses count. Only the string changes, so the
+    // rest of the fixture (host, memory, temperature) stays byte-identical
+    // to the version-chip tests that assert on `fake_state`'s 0.2.8.
+    {
+        let shared = app.shared();
+        let mut s = shared.lock().unwrap();
+        if let Some(m) = s.metrics.as_mut() {
+            m.agent_version = Some("0.5.2".into());
+        }
+    }
     app
 }
 

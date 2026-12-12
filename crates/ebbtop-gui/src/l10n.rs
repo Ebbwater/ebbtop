@@ -638,12 +638,15 @@ strings! {
     // The tooltip (and AccessKit description) on both IO column headers. It has
     // to say three things a reader otherwise gets wrong: the counter is
     // block-layer bytes, it is what this process caused rather than what the
-    // disk did, and an em dash is "the kernel would not show us" rather than
-    // zero. The `io_rate` module doc is the long form of this.
+    // disk did, and an em dash is "this rate is unavailable" rather than
+    // zero. Unavailable covers every absence the wire can carry — a refused
+    // counter, a process the pass has not sampled yet, a counter that reset —
+    // so the hover must not claim every gap is a permission denial. The
+    // `io_rate` module doc is the long form of this.
     IoRateHover => (
-        "Block-layer bytes per second this process caused: bytes it read from, or submitted to, the block layer. Not device throughput (one write to a mirrored or dm-stacked device is counted once here) and not syscall bytes (page-cache hits are not counted). An em dash means the counter could not be read, not zero.",
-        "此进程引发的块层字节/秒：它从块层读取或提交给块层的字节。不是设备吞吐量（写入镜像或 dm 堆叠设备在此只计一次），也不是系统调用字节数（命中页缓存不计入）。显示为破折号表示无法读取该计数器，不是零。",
-        "此行程引發的塊層位元組/秒：它從塊層讀取或提交給塊層的位元組。不是裝置吞吐量（寫入鏡像或 dm 堆疊裝置在此只計一次），也不是系統呼叫位元組數（命中頁快取不計入）。顯示為破折號表示無法讀取該計數器，不是零。"
+        "Block-layer bytes per second this process caused: bytes it read from, or submitted to, the block layer. Not device throughput (one write to a mirrored or dm-stacked device is counted once here) and not syscall bytes (page-cache hits are not counted). An em dash means the rate is unavailable, not zero: the counter could not be read, the process was not yet sampled, or the counter reset.",
+        "此进程引发的块层字节/秒：它从块层读取或提交给块层的字节。不是设备吞吐量（写入镜像或 dm 堆叠设备在此只计一次），也不是系统调用字节数（命中页缓存不计入）。显示为破折号表示该速率暂时无法取得，并非零：计数器无法读取、进程尚未采样，或计数器已重置。",
+        "此行程引發的塊層位元組/秒：它從塊層讀取或提交給塊層的位元組。不是裝置吞吐量（寫入鏡像或 dm 堆疊裝置在此只計一次），也不是系統呼叫位元組數（命中頁快取不計入）。顯示為破折號表示該速率暫時無法取得，並非零：計數器無法讀取、行程尚未取樣，或計數器已重設。"
     ),
     // The roll-up's IO cells are a sum over the boundary's visible processes,
     // and only processes whose counters the kernel let us read contribute, so
