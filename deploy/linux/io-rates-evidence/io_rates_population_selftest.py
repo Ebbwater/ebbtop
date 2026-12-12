@@ -2,15 +2,20 @@
 """Controls for io_rates_population.py's cleanup identity (issue #106, U3-03).
 
 The helper records `<pid> <starttime>` per sleeper and refuses to signal a
-number it can no longer prove it started. These controls pin that behaviour
-down in the two ways that matter:
+number it can no longer prove it started, and it delivers SIGKILL only through
+a pidfd. These controls pin that behaviour down:
 
   default (mocked)  a fake /proc, a fake pidfd table and a signal log. Nothing
                     is started and no signal leaves the process, so the
                     recycled-pid case can be constructed exactly: the recorded
                     sleeper is gone and an unrelated process owns its number.
                     This is the mocked form of the reviewer's stale-ledger
-                    fixture.
+                    fixture. The mocked controls also cover the missing-sender
+                    case: with every fd-bound sender layer removed, reap, hold
+                    trim and `--hold` itself must send nothing, report
+                    `refused=`, exit nonzero and count zero reaped, and a
+                    sender that fails at delivery time must not be counted as
+                    reaped either.
 
   --live            real `sleep` children of this host: `--spawn` through the
                     CLI, one sleeper killed out from under the ledger, one
@@ -19,7 +24,10 @@ down in the two ways that matter:
                     still be running afterwards, the helper's own sleepers must
                     be gone, and the recycled line must be reported as
                     recycled rather than reaped. `--live` also trims two real
-                    sleepers through hold's trim path.
+                    sleepers through hold's trim path, reports which fd-bound
+                    sender this interpreter uses, delivers through the raw
+                    syscall with the stdlib and libc wrappers removed, and
+                    shows that a refused sleeper really is left alive.
 
 Run:  python3 io_rates_population_selftest.py          # mocked, no processes
       python3 io_rates_population_selftest.py --live   # real sleepers + control
@@ -106,15 +114,68 @@ class FakeKernel:
 
 
 @contextlib.contextmanager
-def fake_kernel(kernel):
-    with (
+def fake_kernel(kernel, real_sender=False):
+    """Fake the kernel around the helper.
+
+    `real_sender=False` fakes signal delivery too (the ordinary mocked
+    controls). `real_sender=True` leaves the helper's own sender chain in
+    place, so a control can remove the sender layers and prove that nothing is
+    sent — the reviewer's missing-sender probe.
+    """
+    patches = [
         mock.patch.object(population, "pin", kernel.pin),
         mock.patch.object(population, "proc_starttime", kernel.proc_starttime),
         mock.patch.object(population, "is_sleeper", kernel.is_sleeper),
-        mock.patch.object(population, "send_owned", kernel.send_owned),
         mock.patch.object(population, "exited", kernel.exited),
-    ):
+    ]
+    if not real_sender:
+        patches.append(mock.patch.object(population, "send_owned", kernel.send_owned))
+    with contextlib.ExitStack() as stack:
+        for patch in patches:
+            stack.enter_context(patch)
         yield kernel
+
+
+def sender_unavailable():
+    """The shape of a missing sender layer, for mock.patch."""
+    raise population.SenderUnavailable("mocked: this sender layer is absent")
+
+
+@contextlib.contextmanager
+def all_senders_gone():
+    """Every fd-bound sender unavailable, and os.kill trapped."""
+    numeric_kill = "numeric kill attempted"
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(signal, "pidfd_send_signal", None))
+        stack.enter_context(
+            mock.patch.object(population, "_libc_sender", sender_unavailable)
+        )
+        stack.enter_context(
+            mock.patch.object(population, "_syscall_sender", sender_unavailable)
+        )
+        numeric = stack.enter_context(
+            mock.patch.object(os, "kill", side_effect=AssertionError(numeric_kill))
+        )
+        stack.enter_context(mock.patch.object(population, "_noted_refusals", set()))
+        yield numeric
+
+
+@contextlib.contextmanager
+def frozen_deadline():
+    """A clock whose second reading is already past every deadline.
+
+    reap() waits up to 5 s for its survivors to disappear. A control that
+    expects survivors should not spend those 5 s waiting for them, so the
+    clock jumps a hundred seconds per reading and the wait ends at once.
+    """
+    tick = {"t": 0.0}
+
+    def monotonic():
+        tick["t"] += 100.0
+        return tick["t"]
+
+    with mock.patch.object(population.time, "monotonic", monotonic):
+        yield
 
 
 class FakePopen:
@@ -253,6 +314,145 @@ def run_mocked():
         assert not kept.alive and successor.alive, "wrong process trimmed"
         out.write("tally=%s" % tally)
 
+    # Missing sender, reap path: the pidfd opens and the identity matches, but
+    # no fd-bound sender exists. Nothing may be sent, the line is refused,
+    # nothing is counted as reaped, the sleeper is left alive and the run
+    # exits nonzero. os.kill is trapped, so a numeric fallback fails the test.
+    def no_sender_reap(out):
+        kernel = FakeKernel()
+        mine = kernel.add(12353, starttime=31337)
+        ledger = ledger_in(tmp, "12353 31337\n")
+        err = io.StringIO()
+        with fake_kernel(kernel, real_sender=True), all_senders_gone(), \
+                frozen_deadline(), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = population.reap(ledger)
+        assert kernel.signals == [], kernel.signals
+        assert mine.alive and mine.signals == [], "sleeper signalled without a sender"
+        assert rc == 1, "a refusal must not exit 0: exit=%d" % rc
+        text = out.getvalue()
+        assert "refused=1" in text, text
+        assert "reaped=0" in text, text
+        assert "unverified=0" in text, text
+        assert "sender=unavailable" in text, text
+        assert "still_alive=1" in text, text
+        assert "refusing to signal" in err.getvalue(), err.getvalue()
+
+    # Missing sender, trim path: same discipline, and the popen is never
+    # waited on, because nothing was signalled.
+    def no_sender_trim(out):
+        kernel = FakeKernel()
+        mine = kernel.add(12354, starttime=4040)
+        own = [
+            population.Spawned(
+                FakePopen(waits_are_unexpected=True),
+                population.Sleeper(12354, 4040),
+            )
+        ]
+        with fake_kernel(kernel, real_sender=True), all_senders_gone(), \
+                contextlib.redirect_stderr(io.StringIO()):
+            tally = population.trim(own, 1)
+        assert kernel.signals == [], kernel.signals
+        assert mine.alive, "trim signalled without a sender"
+        assert tally["refused"] == 1 and tally["reaped"] == 0, tally
+        out.write("tally=%s" % tally)
+
+    # The hold entry point must report the same refusal as a nonzero exit,
+    # since its trim is the other place a recorded pid is signalled.
+    def no_sender_hold(out):
+        kernel = FakeKernel()
+        kernel.add(12401, starttime=11)
+        kernel.add(12402, starttime=12)
+        pending = [population.Sleeper(12401, 11), population.Sleeper(12402, 12)]
+        readings = iter([0, 0, 0])
+        hold_ledger = str(Path(tmp) / "hold-ledger")
+
+        def fake_population():
+            return next(readings, 1000)
+
+        def fake_start(_ledger):
+            sleeper = pending.pop(0)
+            return population.Spawned(FakePopen(waits_are_unexpected=True), sleeper)
+
+        with fake_kernel(kernel, real_sender=True), all_senders_gone(), \
+                mock.patch.object(population, "population", fake_population), \
+                mock.patch.object(population, "start_sleeper", fake_start), \
+                mock.patch.object(population.time, "sleep", lambda _s: None), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = population.hold(2, 1, 0.01, hold_ledger)
+        assert kernel.signals == [], kernel.signals
+        assert all(p.alive for p in kernel.procs.values()), "hold trim signalled"
+        assert rc == 1, "hold must exit nonzero when its trim refuses: exit=%d" % rc
+        text = out.getvalue()
+        assert "trim_refused=2" in text, text
+        assert "trimmed=0" in text, text
+
+    # A sender that exists but fails at delivery is not a delivery: the line
+    # is refused, the count stays at zero and the run exits nonzero.
+    def send_failed(out):
+        kernel = FakeKernel()
+        mine = kernel.add(12355, starttime=505)
+        ledger = ledger_in(tmp, "12355 505\n")
+        err = io.StringIO()
+
+        def refused_send(_pidfd, _signum):
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        with fake_kernel(kernel, real_sender=True), \
+                mock.patch.object(
+                    population, "sender", lambda: ("mocked", refused_send)
+                ), \
+                mock.patch.object(population, "_noted_refusals", set()), \
+                frozen_deadline(), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = population.reap(ledger)
+        assert mine.alive and mine.signals == [], "failed send reported as delivered"
+        assert rc == 1, "an undelivered signal must not exit 0: exit=%d" % rc
+        text = out.getvalue()
+        assert "reaped=0" in text and "refused=1" in text, text
+        assert "Operation not permitted" in err.getvalue(), err.getvalue()
+
+    # The chain itself: the interpreter's own wrapper wins, the fallback is a
+    # wrapper or the raw syscall, and nothing resolves to a numeric kill.
+    def sender_chain(out):
+        name, _send = population.sender()
+        if callable(getattr(signal, "pidfd_send_signal", None)):
+            assert name == "signal.pidfd_send_signal", name
+        with mock.patch.object(signal, "pidfd_send_signal", None):
+            fallback, _send = population.sender()
+        assert fallback == "libc pidfd_send_signal" or fallback.startswith(
+            "pidfd_send_signal syscall"
+        ), fallback
+        out.write("stdlib=%s; without it=%s" % (name, fallback))
+
+    # The syscall number is resolved by architecture and probed: an unknown
+    # machine gets no number, and a number that does not answer EBADF to a
+    # negative descriptor is not this syscall.
+    def syscall_number(out):
+        name, _send = population._syscall_sender()
+        assert name.startswith("pidfd_send_signal syscall"), name
+        machine = os.uname().machine
+        with mock.patch.dict(population.SYS_PIDFD_SEND_SIGNAL, {}, clear=True):
+            try:
+                population._syscall_sender()
+            except population.SenderUnavailable as exc:
+                assert "refusing to guess" in str(exc), exc
+            else:
+                raise AssertionError("an unlisted machine got a number")
+        if machine == "x86_64":
+            # 425 is io_uring_setup here and answers EFAULT, not EBADF.
+            with mock.patch.dict(
+                population.SYS_PIDFD_SEND_SIGNAL, {machine: 425}, clear=False
+            ):
+                try:
+                    population._syscall_sender()
+                except population.SenderUnavailable as exc:
+                    assert "does not behave" in str(exc), exc
+                else:
+                    raise AssertionError("a foreign syscall number was trusted")
+        out.write("%s; unlisted machine refused; wrong number refused" % name)
+
     check("recycled successor gets no signal", recycled)
     check("own live sleeper reaped", owned)
     check("legacy bare-pid ledger untouched", legacy)
@@ -260,6 +460,12 @@ def run_mocked():
     check("non-sleeper identity refused", not_a_sleeper)
     check("no pidfd means no signal", unpinnable)
     check("hold trim keeps identity discipline", trim)
+    check("missing sender refuses reap", no_sender_reap)
+    check("missing sender refuses trim", no_sender_trim)
+    check("missing sender fails --hold closed", no_sender_hold)
+    check("failed send is not a reap", send_failed)
+    check("sender chain has no numeric fallback", sender_chain)
+    check("syscall number resolved and probed", syscall_number)
     shutil.rmtree(tmp, ignore_errors=True)
     if failures:
         print("\n%d mocked control(s) FAILED" % len(failures))
@@ -371,11 +577,21 @@ def run_live():
             assert "reaped=7" in text, text
             assert "gone=1" in text, text
             assert "recycled=1" in text, text
+            assert "refused=0" in text, text
             assert "unverified=0" in text, text
             assert "still_alive=0" in text, text
+            assert "sender=" in text and "unavailable" not in text, text
             return text
 
         check("--reap reaps own sleepers, refuses the stale line", reap_them)
+
+        def mechanism():
+            name = population.sender_name()
+            assert "pidfd_send_signal" in name, name
+            assert ("sender=%s" % name) in state["out"], (state["out"], name)
+            return "delivery here goes through %s" % name
+
+        check("run reports the fd-bound sender it used", mechanism)
 
         def sleepers_gone():
             left = wait_gone(pids)
@@ -414,6 +630,57 @@ def run_live():
             return "trim reaped 2 real sleepers, refused the control: %s" % tally
 
         check("hold trim kills only real sleepers", live_trim)
+
+        # The fallback that replaced the numeric kill, live: with the stdlib
+        # and libc wrappers removed, a real sleeper still dies through the raw
+        # syscall — and no numeric kill is available to reach anything else.
+        def forced_syscall():
+            path = str(Path(tmp) / "syscall-ledger")
+            with open(path, "a") as f:
+                born = population.start_sleeper(f)
+
+            def absent():
+                raise population.SenderUnavailable("forced absent")
+
+            ctypes_libc = mock.patch.object(population, "_libc_sender", absent)
+            stdlib = mock.patch.object(signal, "pidfd_send_signal", None)
+            numeric = mock.patch.object(
+                os, "kill", side_effect=AssertionError("numeric kill attempted")
+            )
+            with ctypes_libc, stdlib, numeric:
+                kind = population.sender_name()
+                status, pidfd = population.signal_owned(born.sleeper)
+            assert status == population.REAPED, status
+            assert kind.startswith("pidfd_send_signal syscall"), kind
+            assert pidfd is not None, "no fd returned for the exit check"
+            os.close(pidfd)
+            rc = born.popen.wait(timeout=5)
+            assert rc == -SIGKILL, rc
+            assert wait_gone([born.sleeper.pid]) == [], "syscall target survived"
+            return "%s delivered; child exited %d" % (kind, rc)
+
+        check("raw syscall delivers SIGKILL to a real owned sleeper", forced_syscall)
+
+        # Fail closed, live: the same real sleeper, with no sender at all.
+        def live_refusal():
+            path = str(Path(tmp) / "refusal-ledger")
+            with open(path, "a") as f:
+                born = population.start_sleeper(f)
+
+            with all_senders_gone():
+                status, pidfd = population.signal_owned(born.sleeper)
+                # The process behind the fd is still our live sleeper.
+                assert status == population.REFUSED, status
+                assert pidfd is not None and not population.exited(pidfd)
+            os.close(pidfd)
+            assert born.popen.poll() is None, "a refused sleeper died anyway"
+            born.popen.kill()
+            assert born.popen.wait(timeout=5) == -SIGKILL
+            return "%s with no sender; sleeper left alive, cleaned up here" % (
+                status,
+            )
+
+        check("missing sender leaves a real sleeper alive", live_refusal)
     finally:
         if control.poll() is None:
             control.kill()

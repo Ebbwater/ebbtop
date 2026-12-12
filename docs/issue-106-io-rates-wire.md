@@ -330,13 +330,23 @@ and `--reap` kills and verifies every recorded sleeper. A ledger line is
 `pid starttime`, where the start time is field 22 of `/proc/<pid>/stat` as read
 right after the fork. Both cleanup paths — `--reap` and `--hold`'s trimming —
 open a pidfd for the recorded pid, re-read that start time and the command
-line, and only then send SIGKILL through the fd; an open pidfd pins the number,
-so the signal cannot reach a process the run did not start. A number the host
-has recycled fails the check, is reported as `recycled=`, and is never
-signalled, and a ledger written without start times is reported as
-`unverified=` rather than signalled blind.
+line, and only then send SIGKILL through the fd. The fd identifies that one
+process for the signal and for the exit check; it does not reserve the number,
+because Linux puts a reaped pid back in the allocator while the fd is still
+open, so the identity re-read is what makes the target the run's own. A number
+the host has recycled fails that check, is reported as `recycled=`, and is
+never signalled, and a ledger written without start times is reported as
+`unverified=` rather than signalled blind. SIGKILL is delivered through
+`signal.pidfd_send_signal`, else the C library's `pidfd_send_signal`, else the
+`pidfd_send_signal` syscall with the number resolved per architecture and
+probed before use; there is no numeric-kill path. When no fd-bound sender is
+available the helper fails closed: it sends nothing, reports `refused=`, leaves
+the sleeper alive and exits nonzero, and the run's summary line names the
+sender it used (`sender=`).
 `io_rates_population_selftest.py` is the control for both paths: mocked by
-default, `--live` for real sleepers against a live unrelated process. The run
+default, `--live` for real sleepers against a live unrelated process, with the
+mocked set also proving that a missing sender sends nothing through reap, trim
+or `--hold` and exits nonzero. The run
 itself is the same scratch instance the section above describes, with
 `EBBTOP_U3_PASS_LOG` set.
 
