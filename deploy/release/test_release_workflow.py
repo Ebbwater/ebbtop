@@ -442,6 +442,21 @@ class StoreTriggerTests(unittest.TestCase):
     def test_it_reads_the_catalog_after_the_submission(self) -> None:
         self.assertIn("--catalog-only", self.text)
 
+    def test_a_pending_catalog_is_recorded_not_failed(self) -> None:
+        # store_publish.py exits 5 for PENDING_CERTIFICATION and 4 for
+        # UNVERIFIED_CATALOG (CATALOG_EXIT); only 6 (FAILED) may fail the
+        # step. pwsh propagates the last native command's exit code, so
+        # without an explicit `exit 0` after accepting 0/4/5 the recorded
+        # pending state fails the run even though the submission was
+        # accepted (run 48868737776: ACCEPTED CommitStarted, catalog exit
+        # 5, run red).
+        steps = self.doc["jobs"]["store-publish"]["steps"]
+        catalog = next(s for s in steps if s.get("id") == "catalog")
+        run = catalog["run"]
+        self.assertIn("$code -eq 6", run)
+        self.assertIn("@(0, 4, 5)", run)
+        self.assertIn("exit 0", run)
+
     def test_the_old_windows_build_trigger_is_gone(self) -> None:
         self.assertNotIn('workflows: ["windows-build"]', self.text)
         self.assertNotIn("EbbTop-Store-msix-", self.text)
