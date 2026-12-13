@@ -18,7 +18,8 @@
 //! payload written before a field existed still decodes (see the
 //! `discovery_without_port_decodes_legacy` test).
 
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +151,259 @@ pub const SCAN_PROBE_GAP_MS: u64 = 450;
 
 /// Most agents one scan reports. A scan is bounded in every dimension.
 pub const SCAN_MAX_HOSTS: usize = 24;
+
+/// Most extra (typed / tailnet) unicast targets one scan probes, on top of
+/// the broadcast+loopback set. A /,26 sweep (62 usable hosts) fits; anything
+/// larger is refused rather than silently truncated.
+pub const SCAN_MAX_EXTRA_TARGETS: usize = 64;
+
+/// Scan window when extra unicast targets are probed: long enough for the
+/// second spaced round below (the agent answers one reply per source per
+/// second, and a broadcast probe just before must not starve round one).
+pub const SCAN_EXTRA_WINDOW_MS: u64 = 2400;
+
+/// Spacing between the two unicast probe rounds, just above the responder's
+/// per-source limit.
+pub const SCAN_EXTRA_PROBE_GAP_MS: u64 = 1100;
+
+/// Unicast probe rounds per extra target.
+pub const SCAN_EXTRA_PROBES: usize = 2;
+
+/// The typed probe targets, split into what could be settled without the
+/// network (literal IPv4 addresses, CIDR-expanded) and what still needs DNS
+/// (hostnames, resolved by the caller on its scan thread).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedProbeTargets {
+    pub ips: Vec<Ipv4Addr>,
+    pub hostnames: Vec<String>,
+}
+
+/// Why a typed probe target was refused. The GUI wraps `Bad` in its
+/// localized sentence; `Ipv6NotSupported` is distinct so the refusal can be
+/// localized as the deferred-feature message it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeTargetError {
+    Bad(String),
+    Ipv6NotSupported(String),
+}
+
+impl fmt::Display for ProbeTargetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProbeTargetError::Bad(m) => write!(f, "{m}"),
+            ProbeTargetError::Ipv6NotSupported(t) => {
+                write!(
+                    f,
+                    "`{t}`: IPv6 probing is not supported yet (use its IPv4/tailnet address)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProbeTargetError {}
+
+fn bad(msg: impl Into<String>) -> ProbeTargetError {
+    ProbeTargetError::Bad(msg.into())
+}
+
+/// Parse what the user typed as extra discovery targets: IPv4 literals,
+/// small IPv4 CIDRs, and hostnames. Pure — no DNS, no sockets — so every
+/// refusal is decided before any packet is sent.
+///
+/// Rules:
+/// * tokens split on commas, semicolons and whitespace; an optional
+///   `ws://`/`wss://`/`udp://` prefix and a trailing `/ws` are stripped;
+/// * an explicit port is allowed only when it is [`DISCOVERY_PORT`] — any
+///   other port (usually the ws port in a pasted URL) is refused with a hint;
+/// * CIDRs must be /26 or smaller and private/tailnet ([`is_private_source`]
+///   of the network address); network/broadcast are excluded except /31–/32;
+/// * a single typed host (literal or hostname) may be any resolvable
+///   address — expansion is what is restricted to private ranges;
+/// * the literal-IP total (and the hostname-token total) may not exceed
+///   [`SCAN_MAX_EXTRA_TARGETS`]; the caller enforces the combined cap after
+///   DNS expansion;
+/// * IPv6 literals are [`ProbeTargetError::Ipv6NotSupported`]: the scan
+///   socket is IPv4-only for now.
+pub fn parse_probe_targets(raw: &str) -> Result<ParsedProbeTargets, ProbeTargetError> {
+    let mut out = ParsedProbeTargets::default();
+    for token_raw in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if token_raw.is_empty() {
+            continue;
+        }
+        let mut token = token_raw;
+        let lower = token.to_ascii_lowercase();
+        for scheme in ["ws://", "wss://", "udp://"] {
+            if lower.starts_with(scheme) {
+                token = &token[scheme.len()..];
+                break;
+            }
+        }
+        if token.contains("://") {
+            return Err(bad(format!(
+                "`{token_raw}`: unsupported scheme; type a bare host, IP or network"
+            )));
+        }
+        if token.starts_with('[') {
+            return Err(ProbeTargetError::Ipv6NotSupported(token_raw.to_string()));
+        }
+        // CIDR (`a.b.c.d/24`) vs trailing path (`host/ws`): the suffix after
+        // the first '/' decides. A digit suffix is a prefix length.
+        let mut cidr: Option<(String, u32)> = None;
+        if let Some(slash) = token.find('/') {
+            let (left, right) = (&token[..slash], &token[slash + 1..]);
+            if !right.is_empty() && right.bytes().all(|b| b.is_ascii_digit()) {
+                let prefix: u32 = right
+                    .parse()
+                    .map_err(|_| bad(format!("`{token_raw}`: bad network prefix `{right}`")))?;
+                cidr = Some((left.to_string(), prefix));
+            } else if right == "ws" || right.is_empty() {
+                token = left;
+            } else {
+                return Err(bad(format!(
+                    "`{token_raw}`: unexpected path `/{right}`; type a host, IP or network"
+                )));
+            }
+        }
+        if let Some((ip_part, prefix)) = cidr {
+            expand_cidr(&mut out, &ip_part, prefix, token_raw)?;
+            continue;
+        }
+        // More than one colon can only be an IPv6 literal (host:port has one).
+        if token.matches(':').count() > 1 {
+            return Err(ProbeTargetError::Ipv6NotSupported(token_raw.to_string()));
+        }
+        let host = match token.split_once(':') {
+            Some((h, port_s)) => {
+                let port: u16 = port_s
+                    .parse()
+                    .map_err(|_| bad(format!("`{token_raw}`: bad port `{port_s}`")))?;
+                if port != DISCOVERY_PORT {
+                    return Err(bad(format!(
+                        "`{token_raw}`: discovery probes UDP {DISCOVERY_PORT}; port {port} \
+                         is not the discovery port — remove the port or use :{DISCOVERY_PORT}"
+                    )));
+                }
+                h
+            }
+            None => token,
+        };
+        if host.is_empty() {
+            return Err(bad(format!("`{token_raw}`: missing host")));
+        }
+        if let Ok(v6) = host.parse::<Ipv6Addr>() {
+            let _ = v6;
+            return Err(ProbeTargetError::Ipv6NotSupported(token_raw.to_string()));
+        }
+        if let Ok(v4) = host.parse::<Ipv4Addr>() {
+            push_literal_ip(&mut out, v4, token_raw)?;
+            continue;
+        }
+        // All digits and dots: an IPv4 attempt that failed, not a hostname.
+        if host.contains('.') && host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Err(bad(format!("`{token_raw}`: not a valid IPv4 address")));
+        }
+        let hostname = validate_hostname(host)
+            .ok_or_else(|| bad(format!("`{token_raw}`: not a valid host, IP or network")))?;
+        if !out.hostnames.contains(&hostname) {
+            if out.hostnames.len() >= SCAN_MAX_EXTRA_TARGETS {
+                return Err(bad(format!(
+                    "too many probe targets (cap {SCAN_MAX_EXTRA_TARGETS})"
+                )));
+            }
+            out.hostnames.push(hostname);
+        }
+    }
+    Ok(out)
+}
+
+fn push_literal_ip(
+    out: &mut ParsedProbeTargets,
+    ip: Ipv4Addr,
+    token_raw: &str,
+) -> Result<(), ProbeTargetError> {
+    if out.ips.contains(&ip) {
+        return Ok(());
+    }
+    if out.ips.len() >= SCAN_MAX_EXTRA_TARGETS {
+        return Err(bad(format!(
+            "`{token_raw}`: too many probe targets (cap {SCAN_MAX_EXTRA_TARGETS})"
+        )));
+    }
+    out.ips.push(ip);
+    Ok(())
+}
+
+fn expand_cidr(
+    out: &mut ParsedProbeTargets,
+    ip_part: &str,
+    prefix: u32,
+    token_raw: &str,
+) -> Result<(), ProbeTargetError> {
+    if ip_part.contains(':') {
+        return Err(ProbeTargetError::Ipv6NotSupported(token_raw.to_string()));
+    }
+    let base: Ipv4Addr = ip_part
+        .parse()
+        .map_err(|_| bad(format!("`{token_raw}`: not a valid IPv4 network")))?;
+    if prefix > 32 {
+        return Err(bad(format!(
+            "`{token_raw}`: network prefix /{prefix} is longer than /32"
+        )));
+    }
+    if prefix < 26 {
+        let count: u64 = 1u64 << (32 - prefix);
+        return Err(bad(format!(
+            "`{token_raw}` covers {count} addresses; probe targets are capped at \
+             {SCAN_MAX_EXTRA_TARGETS} — use a /26 or smaller network, or list hosts"
+        )));
+    }
+    let mask: u32 = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let network = u32::from(base) & mask;
+    let network_ip = Ipv4Addr::from(network);
+    if !is_private_source(IpAddr::V4(network_ip)) {
+        return Err(bad(format!(
+            "`{token_raw}` is not a private/tailnet network; networks are only \
+             probed on private ranges — type a single host to probe it directly"
+        )));
+    }
+    let host_count: u32 = 1u32 << (32 - prefix);
+    let (first, last_exclusive) = if prefix >= 31 {
+        (network, network.saturating_add(host_count))
+    } else {
+        (network + 1, network + host_count - 1)
+    };
+    let mut addr = first;
+    while addr < last_exclusive {
+        push_literal_ip(out, Ipv4Addr::from(addr), token_raw)?;
+        addr += 1;
+    }
+    Ok(())
+}
+
+fn validate_hostname(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+    }
+    Some(host.to_ascii_lowercase())
+}
 
 /// A pairing code as the user typed it: surrounding and internal whitespace
 /// dropped (a paste can carry a newline), then exactly six ASCII digits.
@@ -898,5 +1152,102 @@ mod tests {
         assert_eq!(unique_source_name("host-lab", &taken), "host-lab-3");
         assert_eq!(unique_source_name("  host-lab ", &[]), "host-lab");
         assert_eq!(unique_source_name("", &[]), "host");
+    }
+
+    // ---- Typed probe targets (WS7) ----------------------------------------
+
+    #[test]
+    fn probe_targets_parse_a_mix_of_hosts_ips_and_networks() {
+        let p = parse_probe_targets(
+            "100.64.1.20, host-lab.example; 10.0.0.0/30 ws://192.168.1.5:45978/ws 10.0.0.1",
+        )
+        .expect("mix must parse");
+        assert_eq!(
+            p.ips,
+            vec![
+                v4("100.64.1.20").to_string().parse::<Ipv4Addr>().unwrap(),
+                v4("10.0.0.1").to_string().parse::<Ipv4Addr>().unwrap(),
+                v4("10.0.0.2").to_string().parse::<Ipv4Addr>().unwrap(),
+                v4("192.168.1.5").to_string().parse::<Ipv4Addr>().unwrap(),
+            ]
+        );
+        assert_eq!(p.hostnames, vec!["host-lab.example".to_string()]);
+        // Empty input is a scan with no extras, not an error.
+        assert_eq!(
+            parse_probe_targets("  ,; ").unwrap(),
+            ParsedProbeTargets::default()
+        );
+    }
+
+    #[test]
+    fn probe_target_cidr_bounds_exclude_network_and_broadcast() {
+        // /26 is the largest accepted sweep: 62 usable hosts.
+        let p = parse_probe_targets("100.64.0.0/26").expect("/26 must parse");
+        assert_eq!(p.ips.len(), 62);
+        assert_eq!(p.ips[0], "100.64.0.1".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(p.ips[61], "100.64.0.62".parse::<Ipv4Addr>().unwrap());
+        // /31 and /32 keep every address.
+        let p = parse_probe_targets("10.0.0.0/31 10.0.0.9/32").expect("small nets");
+        assert_eq!(p.ips.len(), 3);
+        // /25 names its own count and the cap.
+        let e = parse_probe_targets("10.0.0.0/25").unwrap_err().to_string();
+        assert!(e.contains("128 addresses"), "{e}");
+        assert!(e.contains(&SCAN_MAX_EXTRA_TARGETS.to_string()), "{e}");
+        assert!(e.contains("/26"), "{e}");
+    }
+
+    #[test]
+    fn probe_target_cap_dedupes_across_tokens() {
+        let many: Vec<String> = (1..=70).map(|n| format!("10.0.0.{n}")).collect();
+        let e = parse_probe_targets(&many.join(" "))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cap 64"), "{e}");
+        let p = parse_probe_targets("10.0.0.1 10.0.0.1,10.0.0.1/32").expect("dupes");
+        assert_eq!(p.ips.len(), 1, "duplicates must collapse: {:?}", p.ips);
+    }
+
+    #[test]
+    fn probe_targets_reject_public_networks_but_allow_a_single_public_host() {
+        let e = parse_probe_targets("8.8.0.0/26").unwrap_err().to_string();
+        assert!(e.contains("not a private"), "{e}");
+        let p = parse_probe_targets("8.8.8.8").expect("single typed host is operator intent");
+        assert_eq!(p.ips.len(), 1);
+    }
+
+    #[test]
+    fn probe_targets_reject_the_ws_port_and_accept_the_discovery_port() {
+        let e = parse_probe_targets("host-lab:45976")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("45978"), "must hint the discovery port: {e}");
+        assert!(e.contains("45976"), "{e}");
+        let p = parse_probe_targets("host-lab:45978").expect(":45978 ok");
+        assert_eq!(p.hostnames, vec!["host-lab".to_string()]);
+    }
+
+    #[test]
+    fn probe_targets_reject_ipv6_with_the_distinct_variant() {
+        for t in ["fd7a:115c:a1e0::1", "[fd7a:115c:a1e0::1]", "[::1]:45978"] {
+            match parse_probe_targets(t) {
+                Err(ProbeTargetError::Ipv6NotSupported(_)) => {}
+                other => panic!("{t} must be Ipv6NotSupported, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn probe_targets_reject_junk() {
+        for t in [
+            "999.1.1.1",
+            "http://host-lab",
+            "host-lab:abc",
+            "10.0.0.0/33",
+            "ho st!",
+        ] {
+            // "ho st!" splits into two tokens; each must be refused or the
+            // whole input must fail somewhere.
+            assert!(parse_probe_targets(t).is_err(), "{t:?} must be refused");
+        }
     }
 }
