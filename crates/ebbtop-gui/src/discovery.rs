@@ -553,7 +553,7 @@ impl Discovery {
                 ui.add_enabled(
                     !self.scanning,
                     egui::TextEdit::singleline(&mut self.extra_target_text)
-                        .desired_width(240.0)
+                        .desired_width(320.0)
                         .hint_text(l10n::text(locale, Key::HintProbeTarget))
                         .char_limit(256),
                 )
