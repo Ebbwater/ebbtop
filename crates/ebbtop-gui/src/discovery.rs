@@ -545,17 +545,21 @@ impl Discovery {
             )
             .wrap(),
         );
-        ui.horizontal(|ui| {
-            ui.label(l10n::text(locale, Key::LabelProbeTarget));
-            ui.add_enabled(
-                !self.scanning,
-                egui::TextEdit::singleline(&mut self.extra_target_text)
-                    .desired_width(240.0)
-                    .hint_text(l10n::text(locale, Key::HintProbeTarget))
-                    .char_limit(256),
-            )
-            .accessible_name(l10n::text(locale, Key::LabelProbeTarget));
-        });
+        egui::Grid::new("probe_target")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(l10n::text(locale, Key::LabelProbeTarget));
+                ui.add_enabled(
+                    !self.scanning,
+                    egui::TextEdit::singleline(&mut self.extra_target_text)
+                        .desired_width(240.0)
+                        .hint_text(l10n::text(locale, Key::HintProbeTarget))
+                        .char_limit(256),
+                )
+                .accessible_name(l10n::text(locale, Key::LabelProbeTarget));
+                ui.end_row();
+            });
         if self.tailnet_peers_probed > 0 {
             ui.label(
                 RichText::new(l10n::fmt(

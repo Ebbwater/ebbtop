@@ -733,9 +733,9 @@ strings! {
         "UDP 廣播探測，加上手动輸入或 Tailscale 對等目標，可取消"
     ),
     ScanScopeNote => (
-        "Broadcast finds agents on this segment only: it does not cross routers, VLANs or a VPN/tailnet. For a tailnet, VPN or another subnet, type an address or small network below (e.g. 100.64.1.20 or 100.64.1.0/26) — online Tailscale peers are included automatically — then Find agents again.",
-        "广播只能找到本网段的代理：无法穿过路由器、VLAN 或 VPN/tailnet。若目标在 tailnet、VPN 或其他子网，请在下方输入地址或小网段（例如 100.64.1.20 或 100.64.1.0/26）——在线的 Tailscale 对等节点会自动包含——然后再次查找代理。",
-        "廣播只能找到本網段的代理程式：無法穿過路由器、VLAN 或 VPN/tailnet。若目標在 tailnet、VPN 或其他子網段，請在下方輸入位址或小網段（例如 100.64.1.20 或 100.64.1.0/26）——線上的 Tailscale 對等節點會自動包含——然後再次尋找代理程式。"
+        "Broadcast finds agents on this segment only: it does not cross routers, VLANs or a VPN/tailnet. For a tailnet, VPN or another subnet, type an address or small network below (e.g. 100.64.1.20 or 100.64.1.0/26) — online Tailscale peers are probed too — then Find agents again.",
+        "广播只能找到本网段的代理：无法穿过路由器、VLAN 或 VPN/tailnet。若目标在 tailnet、VPN 或其他子网，请在下方输入地址或小网段（例如 100.64.1.20 或 100.64.1.0/26）——在线的 Tailscale 对等节点也会探测——然后再次查找代理。",
+        "廣播只能找到本網段的代理程式：無法穿過路由器、VLAN 或 VPN/tailnet。若目標在 tailnet、VPN 或其他子網段，請在下方輸入位址或小網段（例如 100.64.1.20 或 100.64.1.0/26）——線上的 Tailscale 對等節點也會探測——然後再次尋找代理程式。"
     ),
     LabelProbeTarget => ("Address/network to probe", "要探测的地址/网段", "要探測的位址/網段"),
     HintProbeTarget => (
