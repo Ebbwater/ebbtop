@@ -24,6 +24,12 @@ fn pair_prints_a_six_digit_code_and_writes_the_pending_file() {
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(stdout.contains("Pairing code: "), "stdout: {stdout}");
     assert!(stdout.contains("single use"), "stdout: {stdout}");
+    // The state directory the code was written to is printed alongside it,
+    // so a shell/daemon resolution mismatch is visible to the operator.
+    assert!(
+        stdout.contains(&format!("(State directory: {})", dir.path().display())),
+        "stdout does not name the state directory: {stdout}"
+    );
 
     let code = stdout
         .lines()

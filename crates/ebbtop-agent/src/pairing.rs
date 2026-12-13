@@ -1,8 +1,9 @@
 //! ebbtop P3a: pairing-code enrollment.
 //!
 //! `ebbtop-agent --pair` mints a six-digit code, writes it to
-//! `<state>/pairing.json` (mode 600) and prints it once on stdout for the
-//! operator to type into the client. The running agent answers
+//! `<state>/pairing.json` (mode 600) and prints it once on stdout, along
+//! with the state directory it wrote to, for the operator to type into the
+//! client. The running agent answers
 //! `POST /pair` with `{"code":"…"}`; a correct, unexpired, unused code is
 //! consumed and exchanged for a client token written to
 //! `<state>/clients.json` (mode 600).
