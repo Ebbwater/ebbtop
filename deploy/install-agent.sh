@@ -364,6 +364,77 @@ journal_note() {
   fi
 }
 
+# WS1: warn-only NVIDIA driver/library agreement note, printed as one
+# "gpu:" line (and journalled). Never refuses and never fails an
+# install: a host with no NVIDIA device at all installs and monitors
+# normally, it just has no GPU panel. EBBTOP_NVML_SYS_VERSION_FILE and
+# EBBTOP_NVML_LIB_ROOT are fixture seams (test-install-latest.sh);
+# production defaults are /sys/module/nvidia/version and the system
+# library directories the agent's own auto-discovery scans. The same
+# wording lives in deploy/bootstrap/ebbtop-install.sh (nvidia_note).
+gpu_note() {
+  local kfile="${EBBTOP_NVML_SYS_VERSION_FILE:-/sys/module/nvidia/version}"
+  local libroot="${EBBTOP_NVML_LIB_ROOT:-}"
+  local kernel="" installed="" pin="" pinbase="" note=""
+  local have_kernel_lib=0 have_any=0 pinned_match=0
+  local patterns="" cand="" base="" suffix="" target="" tsuffix=""
+  if [[ -r "$kfile" ]]; then
+    kernel="$(head -n 1 "$kfile" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [[ -f "$SVC/agent.env" ]]; then
+    pin="$(grep -m1 '^EBBTOP_AGENT_NVML_LIB=' "$SVC/agent.env" 2>/dev/null | cut -d= -f2- || true)"
+  fi
+  pinbase="${pin##*/}"
+  if [[ -n "$libroot" ]]; then
+    patterns="$libroot/libnvidia-ml.so.* $libroot/*/libnvidia-ml.so.* $libroot/*/*/libnvidia-ml.so.*"
+  else
+    patterns="/usr/lib/libnvidia-ml.so.* /usr/lib/*/libnvidia-ml.so.* /usr/lib/*/*/libnvidia-ml.so.* /usr/lib64/libnvidia-ml.so.* /usr/lib64/*/libnvidia-ml.so.* /usr/local/lib/libnvidia-ml.so.* /usr/local/lib64/libnvidia-ml.so.* /usr/lib/nvidia/libnvidia-ml.so.* /lib/libnvidia-ml.so.* /lib/*/libnvidia-ml.so.* /lib64/libnvidia-ml.so.*"
+  fi
+  for cand in $patterns; do
+    [[ -e "$cand" ]] || continue
+    case "$cand" in */stubs/*) continue ;; esac
+    base="${cand##*/}"
+    suffix="${base#libnvidia-ml.so.}"
+    [[ "$suffix" != "$base" ]] || continue
+    if [[ "$suffix" == "1" ]]; then
+      target="$(readlink "$cand" 2>/dev/null || true)"
+      tsuffix="${target##*/}"
+      tsuffix="${tsuffix#libnvidia-ml.so.}"
+      if [[ "$tsuffix" != "1" && "$tsuffix" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then installed="$tsuffix"; fi
+      continue
+    fi
+    [[ "$suffix" =~ ^[0-9]+(\.[0-9]+)*$ ]] || continue
+    have_any=1
+    if [[ "$suffix" == "$kernel" ]]; then have_kernel_lib=1; fi
+    # "installed" is the soname-resolved version when the .so.1
+    # symlink was seen; otherwise the first versioned file found.
+    if [[ -z "$installed" ]]; then installed="$suffix"; fi
+  done
+  if [[ -n "$kernel" && -n "$pin" && -e "$pin" && "$pinbase" == "libnvidia-ml.so.$kernel" ]]; then
+    have_kernel_lib=1; pinned_match=1; have_any=1
+  elif [[ -n "$pin" && -e "$pin" ]]; then
+    have_any=1
+  fi
+  if [[ -z "$kernel" ]]; then
+    if (( have_any )) || [[ -n "$installed" ]]; then
+      note="userspace NVIDIA library installed (${installed:-unknown}) but no kernel module is loaded: GPU panel empty until a driver loads"
+    else
+      note="no NVIDIA kernel module or userspace library found: GPU panel empty, other metrics unaffected"
+    fi
+  elif (( pinned_match )); then
+    note="NVIDIA driver $kernel matches pinned libnvidia-ml.so.$kernel"
+  elif (( have_kernel_lib )) && [[ "$installed" == "$kernel" ]]; then
+    note="NVIDIA driver $kernel matches libnvidia-ml.so.$kernel on disk"
+  elif (( have_kernel_lib )); then
+    note="driver/library mismatch (kernel $kernel, installed ${installed:-unknown}) but libnvidia-ml.so.$kernel is on disk and the agent auto-discovery will use it"
+  else
+    note="driver/library mismatch (kernel $kernel, installed ${installed:-unknown}) and no userspace library matches the loaded module: GPU metrics need a reboot or a matching driver package; agent monitoring is unaffected"
+  fi
+  echo "gpu: $note"
+  journal_note "gpu: $note"
+  return 0
+}
+
 # A single is-active read is not evidence: during a restart loop systemd
 # reports 'activating' at some instants and 'active' at others. Require an
 # active unit with a numeric, nonzero, unchanged MainPID and zero restarts
@@ -723,6 +794,7 @@ install_prebuilt() {
   else
     echo "linger: ${linger:-unknown} - this unit will NOT start at boot; enable it with: sudo loginctl enable-linger $(id -un)"
   fi
+  gpu_note
 
   # P3a: one hint line, and only when the installed binary can mint a code.
   # The installer never mints a code and never prints a code or token value;
@@ -892,6 +964,7 @@ install_prebuilt_update() {
   echo "binary: $(sha256sum "$SVC/bin/ebbtop-agent" | cut -c1-16)"
   echo "loaded: $(systemctl --user show -p ExecStart --value "$SERVICE_UNIT" | grep -o 'path=[^ ;]*' | cut -d= -f2)"
   if [[ "${linger:-}" == yes ]]; then echo "linger: yes (unit starts at boot)"; fi
+  gpu_note
   if supports_pairing "$SVC/bin/ebbtop-agent"; then
     echo "pair: mint a pairing code on this host with: $SVC/bin/ebbtop-agent --pair"
   fi
@@ -1061,3 +1134,4 @@ echo "active: $(systemctl --user is-active ebbtop-agent.service)"
 echo "listen: $(ss -tlnH "sport = :$PORT" | awk '{print $4}' | paste -sd' ')"
 echo "binary: $(sha256sum "$SVC/bin/ebbtop-agent" | cut -c1-16)"
 echo "loaded: $(systemctl --user show -p ExecStart --value ebbtop-agent.service | grep -o 'path=[^ ;]*')"
+gpu_note
