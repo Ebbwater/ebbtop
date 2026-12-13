@@ -658,7 +658,7 @@ mod tests {
         }
 
         // Kernel-exact first, then newest version first.
-        let got = discover_candidates(&[root.clone()], Some("595.91.07"));
+        let got = discover_candidates(std::slice::from_ref(&root), Some("595.91.07"));
         let got_names = names(&got);
         assert_eq!(got_names[0], "libnvidia-ml.so.595.91.07", "{got_names:?}");
         assert_eq!(
@@ -674,7 +674,7 @@ mod tests {
         );
 
         // No kernel version: pure version-descending order.
-        let got = discover_candidates(&[root.clone()], None);
+        let got = discover_candidates(std::slice::from_ref(&root), None);
         assert_eq!(names(&got)[0], "libnvidia-ml.so.595.91.07");
 
         // Missing roots are skipped, not fatal.
