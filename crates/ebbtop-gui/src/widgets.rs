@@ -278,6 +278,31 @@ pub fn min_height_row(ui: &mut Ui, width: f32) -> (Rect, egui::Response, Ui) {
 
 /// Horizontal meter with left label and right text, e.g. "Used [#####   ] 12.3 GiB".
 pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Color32>) {
+    meter_impl(ui, label, frac, right, color, None);
+}
+
+/// `meter` with an explanation attached on hover. As with
+/// [`panel_with_note`], the note rides the meter as hover text, which also
+/// becomes its AccessKit description, so the visible label/value stay short.
+pub fn meter_with_hover(
+    ui: &mut Ui,
+    label: &str,
+    frac: f32,
+    right: &str,
+    color: Option<Color32>,
+    hover: Option<&str>,
+) {
+    meter_impl(ui, label, frac, right, color, hover);
+}
+
+fn meter_impl(
+    ui: &mut Ui,
+    label: &str,
+    frac: f32,
+    right: &str,
+    color: Option<Color32>,
+    hover: Option<&str>,
+) {
     let h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect);
@@ -313,6 +338,11 @@ pub fn meter(ui: &mut Ui, label: &str, frac: f32, right: &str, color: Option<Col
         format!("{label}: {right}")
     };
     paint_accesskit_label(ui, resp.id, rect, name);
+    // An attached explanation rides the hover-sensed meter as hover text,
+    // which also becomes its AccessKit description (see `panel_with_note`).
+    if let Some(h) = hover.map(str::trim).filter(|h| !h.is_empty()) {
+        let _ = resp.on_hover_text(h);
+    }
 }
 
 /// Short form of a GPU name: the body rows and the panel header both drop

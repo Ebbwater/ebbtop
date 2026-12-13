@@ -177,3 +177,6 @@ would be caught by the font-coverage test, not by this assertion.)
 The pairs are internally consistent with each other and with the first slice.
 They are a language question, not a technical one: a Mainland reader and a
 Taiwan reader should each confirm their own column before release.
+`HoverVram` (the VRAM meter's hover, `crates/ebbtop-gui/src/l10n.rs`) is one
+such pending pair: its zh strings are drafts awaiting that confirmation, and
+the branch carrying them is held for native review (owner hold).

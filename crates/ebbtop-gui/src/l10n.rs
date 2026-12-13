@@ -620,6 +620,16 @@ strings! {
     Peak => ("peak {}", "峰值 {}", "峰值 {}"),
     MeterLoadGpu => ("Load", "负载", "負載"),
     MeterVram => ("VRAM", "显存", "視訊記憶體"),
+    // NVML v1 `used` includes the driver-reserved pool, so it can read
+    // higher than nvidia-smi's "Used" (which excludes it) and matches btop;
+    // the value itself is unchanged, only its definition is explained here.
+    // zh strings are DRAFTS pending native-speaker confirmation per
+    // `docs/l10n-scope.md` — owner hold, do not merge until confirmed.
+    HoverVram => (
+        "NVML used memory including the driver-reserved pool. This can read higher than nvidia-smi's \"Used\", which excludes the reserved pool. It matches btop.",
+        "NVML 已用显存，包括驱动程序保留的内存池。它的数值可能高于 nvidia-smi 的“Used”（不包括保留池），并与 btop 一致。",
+        "NVML 已用視訊記憶體，包括驅動程式保留的記憶體池。它的數值可能高於 nvidia-smi 的「Used」（不包含保留池），並與 btop 一致。"
+    ),
     ComboDisk => ("disk", "磁盘", "磁碟"),
     DiskAuto => ("auto", "自动", "自動"),
 
