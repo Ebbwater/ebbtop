@@ -12,7 +12,7 @@ No subagent edits code in round 1 — reports first, diffs after review.
 |---|---|---|---|---|---|
 | 1 | NVML drift auto-discovery + re-probe + installer preflight | 1 | explore | ses_d8fb21de0ffe81pD8E80qgDCMP | ✅ R2 merged 8c86f64 (+c78f3e4 clippy) |
 | 2 | Multi-GPU enumerate-all + wire `index` + history key fix | 2 | explore | ses_d8fb21dd2fferElRcNahpzTHUd | ✅ R2 client merged a66438f (agent side = WS1) |
-| 3 | VRAM-used definition: GUI label/hover + wontfix wording | 3 | explore | ses_d8fb21dd1ffezWDis6L4E4IBZO | 🔒 R2 held for native review (1153acf, unmerged) |
+| 3 | VRAM-used definition: GUI label/hover + wontfix wording | 3 | explore | ses_d8fb21dd1ffezWDis6L4E4IBZO | ✅ R2 merged 916a5ab (DeepSeek-confirmed) |
 | 4 | Token carrier: query → handshake header (Tier A compat plan) | 4 | explore | ses_d8fb21dbeffeMZR98JfiWbe3Hk | ✅ R2 merged 754cf2a |
 | 5 | TLS transport decision research + #60 pilot plan (Tier C) | 4 (+ #60) | general | ses_d8fb21dbdffeaeDIj6WI310xQj | ✅ R2 merged (f3a36d9, a5ec4c1) |
 | 6 | Signed manifest design (Ed25519, key custody, installer verify) | 5 | general | ses_d8fb21d8affeJHhBz7XvH8Tq7k | ✅ R2 merged 63f40cd; ceremony done 2026-12-13 |
@@ -490,3 +490,21 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   actions: key ceremony (WS6 commands in docs/SIGNING.md), step-7 run on
   kyler-desktop (runbook merged), WS3 native review, then push/PR/release
   decision + cockpit-360 pin bump before WS4 fallback removal.
+- 2026-12-13: **Owner-directed follow-ups done:** (1) DeepSeek subagent
+  (`opencode-go/deepseek-v4-pro`, ses_d8f8cdbd) confirmed both HoverVram zh
+  drafts as-is, lifted hold flags (`b89113c`); WS3 merged via `916a5ab`
+  (post-merge l10n 31 + hover 1 + gpu 3 green) + docs `c2b4ef4` (plan bullet 3
+  wontfix text, README clause). (2) **Key ceremony executed:** offline
+  Ed25519 key generated on l-server (`~/.ssh/ebbtop-release-signing`, mode
+  600, passphrase-less — owner may add via `ssh-keygen -p`, pin unaffected),
+  fingerprint `SHA256:EEK4FQCelLSsaCt84P0Cbm1nRUf6Q+8Bh119jR86z/0` pinned in
+  ebbtop-install.sh, `MIN_SIGNED_TAG=v0.5.3`, SIGNING.md updated; sign+verify
+  smoke green; harness 37/37 with real pin. Committed `d9c9474` and **pushed
+  ebbtop main** (`a6522e3..d9c9474`, prerequisite for the cockpit pin fetch).
+  (4) **Cockpit-360 pin bump done:** rev `0bfde2a` (0.5.0) → `d9c9474` (0.5.2)
+  on branch `feat/ebbtop-full-native`, commit `27998ee` (not pushed):
+  cargo update changed only ebbtop-core, `cargo check -p cockpit-ui` green,
+  feature unification re-verified unchanged, THIRD-PARTY-NOTICES regenerated
+  (license-clean), `?token=` strings updated to header wording. Ebbtop main
+  is ahead 4 locally (WS3 merge + docs, unpushed). Still owner-pending:
+  step-7 run on kyler-desktop, push/release decision, cockpit push.
