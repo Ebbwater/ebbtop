@@ -2231,7 +2231,7 @@ impl App {
                     } else {
                         g.mem_used_bytes as f32 / g.mem_total_bytes as f32
                     };
-                    w::meter(
+                    w::meter_with_hover(
                         ui,
                         l10n::text(loc, Key::MeterVram),
                         vram,
@@ -2241,6 +2241,7 @@ impl App {
                             view::bytes(g.mem_total_bytes)
                         ),
                         Some(w::gpu()),
+                        Some(l10n::text(loc, Key::HoverVram)),
                     );
                     if let Some(ring) = st.gpu_pct.get(&g.history_key()) {
                         let pts: Vec<Point> = ring.iter().copied().collect();
@@ -12119,6 +12120,58 @@ mod tests {
                 painted.texts.iter().any(|t| t.contains(want)),
                 "{loc}: hovering the RSS header painted no explanation: {:?}",
                 painted.texts
+            );
+        }
+    }
+
+    /// WS3: the VRAM meter's hover is the definition of its number. NVML v1
+    /// `used` includes the driver-reserved pool, so it can read higher than
+    /// `nvidia-smi`'s "Used"; the value is unchanged and the explanation
+    /// lands in the AccessKit description, in every locale.
+    #[test]
+    fn vram_meter_hover_explains_the_definition_in_every_locale() {
+        use crate::app::tests::a11y::Walk;
+        use crate::l10n::{self, Key, Locale};
+        for loc in Locale::ALL {
+            let mut app = App::with(
+                Config {
+                    language: loc.id().to_string(),
+                    ..Config::default()
+                },
+                Some("t".into()),
+                TokenSource::Env,
+                None,
+            );
+            app.onboard = None;
+            let now = client::now_ms();
+            fake_state(&app, now);
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1040.0));
+            let label = l10n::text(loc, Key::MeterVram);
+            let prefix = format!("{label}: ");
+            let nodes: Vec<_> = f
+                .nodes
+                .iter()
+                .filter(|n| n.value.as_deref().is_some_and(|v| v.starts_with(&prefix)))
+                .collect();
+            assert_eq!(
+                nodes.len(),
+                1,
+                "{loc}: expected exactly one painted VRAM meter: {:?}",
+                f.tree_text()
+            );
+            let node = nodes[0];
+            assert!(
+                node.value
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with(&prefix)),
+                "{loc}: VRAM meter value lost its localized label: {:?}",
+                node.value
+            );
+            assert_eq!(
+                node.description.as_deref(),
+                Some(l10n::text(loc, Key::HoverVram)),
+                "{loc}: VRAM meter must carry the HoverVram description"
             );
         }
     }

@@ -177,3 +177,8 @@ would be caught by the font-coverage test, not by this assertion.)
 The pairs are internally consistent with each other and with the first slice.
 They are a language question, not a technical one: a Mainland reader and a
 Taiwan reader should each confirm their own column before release.
+`HoverVram` (the VRAM meter's hover, `crates/ebbtop-gui/src/l10n.rs`) zh
+strings were reviewed 2026-12-13 by the DeepSeek reviewer proxy (dispatched
+per the owner's request for a native-review proxy): both zh strings are
+confirmed as accurate, terminologically consistent and script-correct. A
+human native speaker has not yet reviewed them.
