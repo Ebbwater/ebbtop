@@ -6,10 +6,22 @@ current posture, not a plan.
 
 ## The short version
 
-- **GitHub downloads are unsigned.** The Windows executables, the Windows ZIP
-  and the Linux agent archive on [Releases](https://github.com/Ebbwater/ebbtop/releases)
-  carry no Authenticode signature. Integrity comes from the published
+- **GitHub downloads are unsigned** (no Authenticode/App Store-style code
+  signature). The Windows executables, the Windows ZIP and the Linux agent
+  archive on [Releases](https://github.com/Ebbwater/ebbtop/releases) carry
+  no Authenticode signature. Integrity comes from the published
   `SHA256SUMS` over HTTPS (and the archive's own internal manifest).
+- **Publisher authenticity for the agent installer is being closed with an
+  offline maintainer signature (Gap 5).** From the first signed tag, the
+  release `SHA256SUMS` carries a detached Ed25519 signature
+  (`SHA256SUMS.sig`, OpenSSH `ssh-keygen -Y sign`) made with an offline
+  maintainer key that never enters CI. `ebbtop-install.sh` verifies it with
+  the pinned public key and refuses unless the signed digest agrees with
+  the GitHub API digest — fail-closed. **Key ceremony pending:** the pinned
+  key in the installer ships as a marked `REPLACE AT KEY CEREMONY`
+  placeholder (never trusted) and the fingerprint below is TBD until the
+  ceremony replaces both it and `MIN_SIGNED_TAG`; see "Offline release
+  signing".
 - **The Microsoft Store channel is signed by Microsoft.** The Store takes the
   MSIX we submit and re-signs it with a Microsoft certificate during
   publishing. The signer shown to users is Microsoft; the publisher shown on
@@ -34,6 +46,64 @@ change.
 
 The Store channel avoids the problem: Microsoft signs the MSIX, so a Store
 install carries a trusted signature.
+
+## Offline release signing
+
+The threat this closes: a compromised GitHub release entry (assets and the
+API-reported digest replaced together) passes every hash check, because
+hashes alone prove integrity, not who published them. The fix is one
+detached Ed25519 signature over the release-level `SHA256SUMS` — the file
+that already names all twelve user-facing assets — verified by the
+bootstrap installer against a public key pinned in the installer itself.
+
+- **Key:** a single offline maintainer Ed25519 key (passphrase-protected,
+  private half stored outside the repo, never in CI/GitHub secrets).
+  Signing command, run locally and nowhere else:
+  `deploy/release/sign-sums.sh` (see its `--help` for the full ceremony).
+- **Namespace / identity:** `ebbtop-release@ebbwater.github.io` (both the
+  SSH signature namespace and the allowed-signers identity), so signatures
+  for this purpose cannot be confused with git/ssh signing uses.
+- **Pinned public key fingerprint:** `TBD — REPLACE AT KEY CEREMONY`.
+  At the ceremony the owner generates the key
+  (`ssh-keygen -t ed25519 -a 64 -C ebbtop-release@ebbwater.github.io`),
+  records `ssh-keygen -l -f <pub>` here, and in the same commit replaces
+  the `RELEASE_SIGNERS` placeholder and `MIN_SIGNED_TAG` (first signed
+  tag) in `deploy/bootstrap/ebbtop-install.sh`. Until that commit lands,
+  this script copy trusts no signature and pre-ceremony releases take the
+  warned legacy path.
+- **Per release:** after assembly validates (`assemble.sh` +
+  `required_assets.py check`), the maintainer downloads the assembled set
+  and runs `sign-sums.sh --key <offline-key> --pubkey <pinned-line-file>
+  SHA256SUMS` (it self-verifies against the pinned key), then commits
+  only `SHA256SUMS.sig` to `deploy/release/signatures/<tag>.sig` on
+  `main`. The publish job merges it before its contract check and fails
+  closed if absent — the one human step after the tag (see
+  `.github/workflows/release.yml`).
+- **Manual verification** (no EbbTop tooling, stock OpenSSH ≥ 8.0):
+
+  ```bash
+  printf '%s\n' '<the pinned RELEASE_SIGNERS line from ebbtop-install.sh>' > allowed_signers
+  ssh-keygen -Y verify -n ebbtop-release@ebbwater.github.io \
+      -I ebbtop-release@ebbwater.github.io \
+      -f allowed_signers -s SHA256SUMS.sig < SHA256SUMS
+  # exit 0 / silence = good signature by the pinned key; then:
+  sha256sum -c SHA256SUMS   # or: shasum -a 256 -c SHA256SUMS  (macOS)
+  ```
+
+- **Rotation / revocation drill:** generate a successor key, publish its
+  fingerprint here, and ship an installer pinning only the successor
+  (allowed-signers `valid-after`/`valid-before` windows bound each key's
+  use). Old installer copies keep trusting the old key for old releases —
+  that is unrevocable by construction; the mitigation is fetching a
+  current installer. Key loss and key compromise follow the same
+  successor procedure; treat releases signed by a compromised key as
+  untrusted.
+- **Trust-on-first-use caveat:** `curl …/ebbtop-install.sh | bash` executes
+  the installer before it can verify anything, so the one-liner remains
+  TOFU over HTTPS to github.com. The signature check anchors on a trusted
+  installer copy (repo checkout at the tag, or a previously verified
+  download); fetch one before relying on it against a compromised
+  release.
 
 ## The Microsoft Store channel
 
@@ -499,8 +569,8 @@ stops.
 | Artifact | Signature | Integrity |
 |---|---|---|
 | `ebbtop.exe`, `ebbtop-probe.exe`, `EbbTop-Windows-x64.zip`, `install.ps1`, `setup.ps1` (GitHub Releases) | none | `SHA256SUMS` over HTTPS |
-| `ebbtop-agent-linux-x86_64.tar.gz` (GitHub Releases) | none | release digest plus the archive's internal manifest |
-| `ebbtop-agent-macos-arm64.tar.gz` (GitHub Releases, since 0.3.1) | none | release digest plus the archive's internal manifest |
+| `ebbtop-agent-linux-x86_64.tar.gz` (GitHub Releases) | none (code); release `SHA256SUMS` carries the offline maintainer Ed25519 signature from the first signed tag (key ceremony pending, see above) | signed `SHA256SUMS` line, cross-checked against the release digest, plus the archive's internal manifest |
+| `ebbtop-agent-macos-arm64.tar.gz` (GitHub Releases, since 0.3.1) | none (code); same signed `SHA256SUMS` as above | signed `SHA256SUMS` line, cross-checked against the release digest, plus the archive's internal manifest |
 | `EbbTop.app.zip` (macOS, GitHub Releases) | ad-hoc only | `SHA256SUMS` over HTTPS |
 | `EbbTop-<version>-x64.msix` (Microsoft Store) | Microsoft, by Store re-signing at publish time | MSIX block map plus the Store signature |
 | Any artifact not listed above | none | — |
@@ -517,6 +587,15 @@ A GitHub download (PowerShell, from the folder holding the release files):
 
     Get-FileHash ebbtop.exe -Algorithm SHA256   # compare with SHA256SUMS
     Get-AuthenticodeSignature .\ebbtop.exe      # NotSigned is expected
+
+A signed release manifest (Linux/macOS, from the folder holding `SHA256SUMS`
+and `SHA256SUMS.sig`):
+
+    printf '%s\n' '<pinned RELEASE_SIGNERS line>' > allowed_signers
+    ssh-keygen -Y verify -n ebbtop-release@ebbwater.github.io \
+        -I ebbtop-release@ebbwater.github.io \
+        -f allowed_signers -s SHA256SUMS.sig < SHA256SUMS
+    sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
 
 A package before upload:
 

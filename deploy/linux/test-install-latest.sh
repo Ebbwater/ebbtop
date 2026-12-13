@@ -134,6 +134,27 @@ fi
 case "$url" in
   */releases/latest) body="$STATE/api-latest.json" ;;
   */releases/tags/*) body="$STATE/api-tag-${url##*/}.json" ;;
+  *"/SHA256SUMS.sig")
+    # Gap 5 fixture: unless a case planted an explicit signature (tamper
+    # cases), generate the signed sums for whatever download-body is staged
+    # and sign them with the harness fixture key ($STATE/../fixture-key,
+    # created in this harness's temp dir and removed with it).
+    body="$STATE/release-sums.sig"
+    if [[ ! -f "$body" ]]; then
+      d="$(sha256sum "$STATE/download-body" 2>/dev/null | cut -d' ' -f1)"
+      printf '%s  ebbtop-agent-linux-x86_64.tar.gz\n' "$d" > "$STATE/release-sums"
+      ssh-keygen -Y sign -f "$STATE/../fixture-key" \
+          -n ebbtop-release@ebbwater.github.io "$STATE/release-sums" >/dev/null 2>&1
+    fi ;;
+  */SHA256SUMS)
+    body="$STATE/release-sums"
+    if [[ ! -f "$body" ]]; then
+      d="$(sha256sum "$STATE/download-body" 2>/dev/null | cut -d' ' -f1)"
+      printf '%s  ebbtop-agent-linux-x86_64.tar.gz\n' "$d" > "$STATE/release-sums"
+      rm -f "$STATE/release-sums.sig"
+      ssh-keygen -Y sign -f "$STATE/../fixture-key" \
+          -n ebbtop-release@ebbwater.github.io "$STATE/release-sums" >/dev/null 2>&1
+    fi ;;
   */releases/download/*) body="$STATE/download-body" ;;
   *) echo "curl: (22) The requested URL returned error: 404" >&2; exit 22 ;;
 esac
@@ -215,6 +236,25 @@ echo "$HOST_GLIBC" > "$STATE/host-glibc"
 RUN_PATH="$STUB:/usr/bin:/bin"
 RUN_PATH_ARCH="$STUB_ARCH:$STUB:/usr/bin:/bin"
 
+# --- fixture signing key (Gap 5) --------------------------------------------
+# Throwaway Ed25519 keypair generated at harness runtime inside $WORK (the
+# temp tree the EXIT trap removes) -- never a real key, never committed. The
+# installer under test is a COPY of the shipped script with its pinned
+# RELEASE_SIGNERS line sed-substituted for the fixture pubkey (the shipped
+# placeholder must never be trusted; only this copy is signed-verifiable).
+command -v ssh-keygen >/dev/null 2>&1 \
+  || fail setup "ssh-keygen is required to run the signed-manifest cases"
+FIXTURE_KEY="$WORK/fixture-key"
+ssh-keygen -q -t ed25519 -N '' -C ebbtop-fixture -f "$FIXTURE_KEY"
+FIXTURE_PUB="$(awk '{print $1, $2}' "$FIXTURE_KEY.pub")"
+FIXTURE_SIGNERS="ebbtop-release@ebbwater.github.io namespaces=\"ebbtop-release@ebbwater.github.io\" $FIXTURE_PUB"
+FIXTURE_SCRIPT="$WORK/ebbtop-install-fixture.sh"
+sed -e "s|^RELEASE_SIGNERS=.*|RELEASE_SIGNERS='$FIXTURE_SIGNERS'|" \
+    -e "s|^MIN_SIGNED_TAG=.*|MIN_SIGNED_TAG='v0.0.0'|" "$SCRIPT" > "$FIXTURE_SCRIPT"
+grep -qF "$FIXTURE_PUB" "$FIXTURE_SCRIPT" \
+  || fail setup "fixture pubkey substitution did not land in the installer copy"
+SCRIPT="$FIXTURE_SCRIPT"
+
 # --- fixture helpers -------------------------------------------------------
 snapshot() { # $1 = directory; type/mode/size/path plus a hash per file
   local dir="$1"
@@ -243,7 +283,7 @@ new_home() { # $1 = label
   : > "$STATE/ss.log"
   : > "$STATE/curl.log"
   : > "$STATE/curl.urls"
-  rm -f "$STATE/service" "$STATE/no-network" "$STATE/tailscale-fail" "$STATE/tool-called"
+  rm -f "$STATE/service" "$STATE/no-network" "$STATE/tailscale-fail" "$STATE/tool-called" "$STATE/release-sums" "$STATE/release-sums.sig"
 }
 
 RUN_ENV=()
@@ -320,13 +360,49 @@ pkg_digest() { sha256sum "$1" | cut -d' ' -f1; }
 # GitHub-shaped release JSON. Key order, asset order and a look-alike asset name
 # are all deliberately unhelpful: a parser that takes the first digest, assumes
 # alphabetical keys or matches the asset name by prefix must fail here.
-make_api_json() { # <out> <tag> <linux-digest|""|null> <mode: full|no-linux|no-digest>
+make_api_json() { # <out> <tag> <linux-digest|""|null> <mode: full|no-linux|no-digest|no-sig>
   local out="$1" tag="$2" digest="$3" mode="${4:-full}"
   local win='sha256:1111111111111111111111111111111111111111111111111111111111111111'
   local sha='sha256:2222222222222222222222222222222222222222222222222222222222222222'
   local mac='sha256:3333333333333333333333333333333333333333333333333333333333333333'
-  local linux_asset=''
-  if [[ "$mode" == full ]]; then
+  local sums='sha256:4444444444444444444444444444444444444444444444444444444444444444'
+  local siga='sha256:5555555555555555555555555555555555555555555555555555555555555555'
+  local linux_asset='' sums_asset='' sig_asset=''
+  if [[ "$mode" != "no-sig" ]]; then
+    sums_asset=$(
+      cat <<JSON
+    {
+      "url": "https://api.github.com/repos/Ebbwater/ebbtop/releases/assets/6",
+      "name": "SHA256SUMS",
+      "id": 6,
+      "label": null,
+      "uploader": { "login": "Ebbwater", "id": 9001, "type": "User" },
+      "content_type": "text/plain",
+      "state": "uploaded",
+      "digest": "$sums",
+      "size": 1200,
+      "browser_download_url": "https://github.com/Ebbwater/ebbtop/releases/download/$tag/SHA256SUMS"
+    },
+JSON
+    )
+    sig_asset=$(
+      cat <<JSON
+    {
+      "url": "https://api.github.com/repos/Ebbwater/ebbtop/releases/assets/7",
+      "name": "SHA256SUMS.sig",
+      "id": 7,
+      "label": null,
+      "uploader": { "login": "Ebbwater", "id": 9001, "type": "User" },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "digest": "$siga",
+      "size": 334,
+      "browser_download_url": "https://github.com/Ebbwater/ebbtop/releases/download/$tag/SHA256SUMS.sig"
+    },
+JSON
+    )
+  fi
+  if [[ "$mode" == full || "$mode" == "no-sig" ]]; then
     linux_asset=$(
       cat <<JSON
     {
@@ -404,6 +480,8 @@ JSON
       "browser_download_url": "https://github.com/Ebbwater/ebbtop/releases/download/$tag/ebbtop-agent-linux-x86_64.tar.gz.sha256"
     },
 $linux_asset
+$sums_asset
+$sig_asset
     {
       "url": "https://api.github.com/repos/Ebbwater/ebbtop/releases/assets/1",
       "name": "EbbTop-Windows-x64.zip",
@@ -503,6 +581,14 @@ case_happy_latest() {
 
   grep -qF "sha256 matches the release digest ($GOOD_SHA)" "$out" \
     || fail "$name" "no digest verification line: $(cat "$out")"
+  grep -qF 'SHA256SUMS signature verified (ebbtop-release@ebbwater.github.io)' "$out" \
+    || fail "$name" "no signed-manifest verification line: $(cat "$out")"
+  grep -qF "signed SHA256SUMS agrees with the release digest ($GOOD_SHA)" "$out" \
+    || fail "$name" "no signed/API digest cross-check line: $(cat "$out")"
+  grep -qx 'https://github.com/Ebbwater/ebbtop/releases/download/v0.2.9/SHA256SUMS' "$STATE/curl.urls" \
+    || fail "$name" "the release SHA256SUMS was never downloaded: $(curl_urls)"
+  grep -qx 'https://github.com/Ebbwater/ebbtop/releases/download/v0.2.9/SHA256SUMS.sig' "$STATE/curl.urls" \
+    || fail "$name" "SHA256SUMS.sig was never downloaded: $(curl_urls)"
   grep -q 'sha256sum --strict -c SHA256SUMS: 4 files verified' "$out" \
     || fail "$name" "no inner manifest verification line: $(cat "$out")"
   grep -qF 'installed binary is the verified package member' "$out" \
@@ -561,10 +647,15 @@ case_digest_mismatch() {
   grep -qF "$GOOD_SHA" "$out" || fail "$name" "the refusal does not quote the downloaded digest"
   grep -qF 'nothing was installed' "$out" || fail "$name" "the refusal does not state what was left alone"
   [[ ! -e "$FIXHOME/services" ]] || fail "$name" "a service directory was created"
-  # the download did happen: the refusal is the digest check, not a failed fetch
-  grep -q 'releases/download/v0.2.9/ebbtop-agent-linux-x86_64.tar.gz' "$STATE/curl.urls" \
-    || fail "$name" "the asset was never downloaded, so the digest check was not exercised"
-  pass "$name" "a digest that does not match the bytes is refused with both hashes, zero writes, zero service-manager calls, zero ss calls, temp cleaned"
+  # Gap 5: the signed sums are fetched first and disagree with the API
+  # digest, so the refusal happens at the cross-check -- before the archive
+  # itself is downloaded. The sums download proves the check was exercised.
+  grep -q 'releases/download/v0.2.9/SHA256SUMS' "$STATE/curl.urls" \
+    || fail "$name" "the signed sums were never downloaded, so the cross-check was not exercised: $(curl_urls)"
+  if grep -q 'releases/download/v0.2.9/ebbtop-agent-linux-x86_64.tar.gz' "$STATE/curl.urls"; then
+    fail "$name" "the archive was downloaded despite the signed/API digest disagreement"
+  fi
+  pass "$name" "a digest that does not match the signed sums is refused with both hashes at the cross-check, before the archive download, zero writes, zero service-manager calls, zero ss calls, temp cleaned"
 }
 
 # ===========================================================================
@@ -1171,6 +1262,132 @@ case_uninstall_piped() {
   pass "$name" "curl | bash -s -- --uninstall proceeds without a prompt (stdin is the pipe) and removes the agent"
 }
 
+# ===========================================================================
+# Gap 5: signed manifests. Fixture key + installer copy are set up above;
+# the stub curl serves (or generates) SHA256SUMS / SHA256SUMS.sig bodies.
+# ===========================================================================
+case_signed_wrong_sig() {
+  local name=signed-wrong-sig out="$WORK/sigwrong.out" rc=0 before wrong
+  new_home sigwrong
+  make_api_json "$STATE/api-latest.json" v0.2.9 "$GOOD_SHA" full
+  cp "$GOOD_PKG" "$STATE/download-body"
+  # Sums name the right bytes; the signature is over DIFFERENT sums (a valid
+  # signature, but not over these bytes): a compromised release entry
+  # serving a matching digest must still be refused here.
+  printf '%s  ebbtop-agent-linux-x86_64.tar.gz\n' "$GOOD_SHA" > "$STATE/release-sums"
+  wrong="$(printf 'c%.0s' {1..64})"
+  printf '%s  ebbtop-agent-linux-x86_64.tar.gz\n' "$wrong" > "$WORK/other-sums"
+  ssh-keygen -q -Y sign -f "$FIXTURE_KEY" -n ebbtop-release@ebbwater.github.io "$WORK/other-sums"
+  cp "$WORK/other-sums.sig" "$STATE/release-sums.sig"
+  before="$(snapshot "$FIXHOME")"
+
+  run_wrapper "$out" --yes || rc=$?
+  (( rc != 0 )) || fail "$name" "a signature over other bytes was accepted: $(cat "$out")"
+  expect_refusal "$name" "$out" 'SHA256SUMS signature did not verify' "$before" 0
+  if grep -q 'releases/download/v0.2.9/ebbtop-agent-linux-x86_64.tar.gz' "$STATE/curl.urls"; then
+    fail "$name" "the archive was downloaded before the signature refusal: $(curl_urls)"
+  fi
+  pass "$name" "valid API digest with a signature over other bytes is refused before the archive download, zero writes, zero service calls"
+}
+
+case_signed_wrong_digest() {
+  local name=signed-wrong-digest out="$WORK/sigdwrong.out" rc=0 before wrong
+  new_home sigwrongdigest
+  make_api_json "$STATE/api-latest.json" v0.2.9 "$GOOD_SHA" full
+  cp "$GOOD_PKG" "$STATE/download-body"
+  # Signature is VALID over these sums, but the sums disagree with the API
+  # digest: replay/substitution across the two channels is refused.
+  wrong="$(printf 'b%.0s' {1..64})"
+  printf '%s  ebbtop-agent-linux-x86_64.tar.gz\n' "$wrong" > "$STATE/release-sums"
+  ssh-keygen -q -Y sign -f "$FIXTURE_KEY" -n ebbtop-release@ebbwater.github.io "$STATE/release-sums"
+  before="$(snapshot "$FIXHOME")"
+
+  run_wrapper "$out" --yes || rc=$?
+  (( rc != 0 )) || fail "$name" "signed sums disagreeing with the API digest were accepted: $(cat "$out")"
+  expect_refusal "$name" "$out" 'sha256 mismatch for ebbtop-agent-linux-x86_64.tar.gz' "$before" 0
+  grep -qF "$wrong" "$out" || fail "$name" "the refusal does not quote the signed digest: $(cat "$out")"
+  grep -qF "$GOOD_SHA" "$out" || fail "$name" "the refusal does not quote the API digest: $(cat "$out")"
+  if grep -q 'releases/download/v0.2.9/ebbtop-agent-linux-x86_64.tar.gz' "$STATE/curl.urls"; then
+    fail "$name" "the archive was downloaded before the cross-check refusal: $(curl_urls)"
+  fi
+  pass "$name" "a valid signature whose sums disagree with the API digest is refused with both hashes, before the archive download, zero writes"
+}
+
+case_signed_missing_sig() {
+  local name=signed-missing-sig out="$WORK/nosig.out" rc=0 before
+  new_home nosig
+  make_api_json "$STATE/api-latest.json" v0.2.9 "$GOOD_SHA" no-sig
+  cp "$GOOD_PKG" "$STATE/download-body"
+  before="$(snapshot "$FIXHOME")"
+
+  run_wrapper "$out" --yes || rc=$?
+  (( rc != 0 )) || fail "$name" "a release with no SHA256SUMS.sig asset was accepted: $(cat "$out")"
+  expect_refusal "$name" "$out" 'has no SHA256SUMS.sig asset' "$before" 0
+  if grep -q 'releases/download/' "$STATE/curl.urls"; then
+    fail "$name" "an asset was downloaded despite the missing signature: $(curl_urls)"
+  fi
+  pass "$name" "a signed-tag release with no SHA256SUMS.sig asset is refused at resolve, before any download, zero writes"
+}
+
+case_signed_missing_verifier() {
+  local name=signed-no-verifier out="$WORK/noverifier.out" rc=0 before farm t p
+  new_home noverifier
+  make_api_json "$STATE/api-latest.json" v0.2.9 "$GOOD_SHA" full
+  cp "$GOOD_PKG" "$STATE/download-body"
+  # A PATH with the stubs and a symlink farm of the host tools the installer
+  # touches before preflight -- and deliberately no ssh-keygen anywhere.
+  farm="$WORK/farm-noverifier"
+  mkdir -p "$farm"
+  for t in bash env mktemp rm mkdir cat sed grep awk sort cut head tr sha256sum tar stat chmod cp ls wc; do
+    p="$(command -v "$t" 2>/dev/null || true)"
+    [[ -n "$p" && -x "$p" ]] && ln -sf "$p" "$farm/$t"
+  done
+  [[ ! -e "$farm/ssh-keygen" && ! -e "$STUB/ssh-keygen" ]] \
+    || fail "$name" "test setup error: ssh-keygen leaked into the no-verifier PATH"
+  before="$(snapshot "$FIXHOME")"
+
+  RUN_PATH_NOW="$STUB:$farm"
+  run_wrapper "$out" --yes || rc=$?
+  RUN_PATH_NOW=""
+  (( rc != 0 )) || fail "$name" "an install with no ssh-keygen verifier was accepted: $(cat "$out")"
+  expect_refusal "$name" "$out" 'ssh-keygen not found' "$before" 0
+  [[ "$(curl_calls)" == 0 ]] || fail "$name" "curl ran before the missing-verifier refusal: $(curl_urls)"
+  pass "$name" "with no ssh-keygen on PATH the install is refused in preflight, before any network request, zero writes (fail-closed, no openssl fallback)"
+}
+
+case_signed_archive() {
+  local name=signed-archive out="$WORK/signed-archive.out" rc=0 before
+  new_home signedarchive
+  : > "$STATE/no-network"
+  mkdir -p "$WORK/signed-offline"
+  printf '%s  ebbtop-agent-linux-x86_64.tar.gz\n' "$GOOD_SHA" > "$WORK/signed-offline/SHA256SUMS"
+  ssh-keygen -q -Y sign -f "$FIXTURE_KEY" -n ebbtop-release@ebbwater.github.io "$WORK/signed-offline/SHA256SUMS"
+
+  run_wrapper "$out" --archive "$GOOD_PKG" \
+      --archive-sums "$WORK/signed-offline/SHA256SUMS" \
+      --archive-sig "$WORK/signed-offline/SHA256SUMS.sig" --yes || rc=$?
+  (( rc == 0 )) || fail "$name" "signed offline install exited $rc: $(cat "$out")"
+  [[ "$(curl_calls)" == 0 ]] || fail "$name" "curl was called $(curl_calls) time(s) with --archive-sums: $(curl_urls)"
+  grep -qF 'signed SHA256SUMS verified (ebbtop-release@ebbwater.github.io)' "$out" \
+    || fail "$name" "the offline path did not verify the supplied signature: $(cat "$out")"
+  grep -qF "sha256 matches the signed SHA256SUMS ($GOOD_SHA)" "$out" \
+    || fail "$name" "the offline path did not check the archive against the signed sums: $(cat "$out")"
+  [[ -f "$FIXHOME/services/ebbtop-agent/bin/ebbtop-agent" ]] || fail "$name" "nothing was installed"
+
+  # Tampered sums after signing: the signature no longer covers the bytes.
+  new_home signedarchive-tamper
+  : > "$STATE/no-network"
+  printf '%s  ebbtop-agent-linux-x86_64.tar.gz\n' "$(printf 'd%.0s' {1..64})" > "$WORK/signed-offline/SHA256SUMS"
+  before="$(snapshot "$FIXHOME")"
+  rc=0
+  run_wrapper "$out" --archive "$GOOD_PKG" \
+      --archive-sums "$WORK/signed-offline/SHA256SUMS" \
+      --archive-sig "$WORK/signed-offline/SHA256SUMS.sig" --yes || rc=$?
+  (( rc != 0 )) || fail "$name" "tampered signed sums were accepted offline: $(cat "$out")"
+  expect_refusal "$name" "$out" 'supplied SHA256SUMS signature did not verify' "$before" 0
+  pass "$name" "--archive with signed sums installs offline with zero curl calls; sums tampered after signing are refused with zero writes"
+}
+
 case_happy_latest
 case_digest_mismatch
 case_wrong_arch
@@ -1198,6 +1415,11 @@ case_uninstall_purge
 case_uninstall_nothing
 case_uninstall_dry_run
 case_uninstall_piped
+case_signed_wrong_sig
+case_signed_wrong_digest
+case_signed_missing_sig
+case_signed_missing_verifier
+case_signed_archive
 
 # The caller's real installation, if any, was never touched: compare what this
 # harness could have written outside the fixture, measured rather than assumed.
