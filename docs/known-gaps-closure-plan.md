@@ -508,3 +508,14 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   (license-clean), `?token=` strings updated to header wording. Ebbtop main
   is ahead 4 locally (WS3 merge + docs, unpushed). Still owner-pending:
   step-7 run on kyler-desktop, push/release decision, cockpit push.
+- 2026-12-13: **CI watch + macos-agent fix.** Pushed ebbtop main (through
+  `f07a835`) and cockpit `feat/ebbtop-full-native` (`27998ee`) per owner.
+  Ebbtop `ci` + `macos-gui` green on both pushes; `macos-agent` failed
+  (runs 49140803784, 49141844278) solely on WS8's distinct-source HTTP test
+  binding 127.0.0.2/.3 loopback aliases — refused on hosted macOS
+  (`AddrNotAvailable`), allowed on Linux. Fixed in `ce55966` (probe-bind
+  both aliases, skip with note where unavailable; unit tests carry the
+  semantics) and pushed; re-ran all three workflows on `ce55966`:
+  **ci ✓, macos-gui ✓, macos-agent ✓**. Cockpit push triggered no CI
+  (`ci.yml` push is main-only + pull_request; verified locally via
+  `cargo check -p cockpit-ui` instead) — CI evidence comes with its PR.
