@@ -166,3 +166,69 @@ Transport  Plain ws:// with the token in the query string. The agent has no TLS
   no TLS listener, and no peer identity is introduced. Bullets two and three
   of the issue stay research-gated.
 - No site-repo edit: `index.html` and `privacy.html` are handed off above.
+
+## Decision 2026-12-13 (owner): tailnet-only — bullets two and three closed by decision
+
+On 2026-12-13 the owner decided the transport question. **Shared-LAN
+deployments are not a priority; the supported posture is tailnet-only:**
+the agent belongs on a VPN or tailnet tunnel, which is what protects the
+plain `ws://` transport today. The bullet-one warning wording above stays
+as shipped — it names the shared-LAN exposure for the reader matching
+their own network — but no transport work is scheduled to fix that case.
+The legacy-`ws://`-fallback policy question is therefore not applicable
+under this posture and is deferred with it.
+
+Bullets two (transport decision) and three (pilot) of issue 60 are
+**closed by this owner decision, not by implementation.** This supersedes
+the "research-gated" status in "Not done" above for those two bullets.
+No TLS listener, no peer identity, and no pilot run are introduced by
+this decision; the shipped transport is unchanged — plain `ws://`
+monitoring on a private network, with pairing the one TLS-capable hop
+described above.
+
+The carrier-outside-the-URL half of bullet two proceeds independently:
+the WS4 Tier A header-carrier lane moves the credential off the query
+string on its own track. When that merges, the shipped credential
+carrier changes; the transport remains plain `ws://` and no TLS is
+implied by that change.
+
+Research conclusion (full comparison and the preserved pilot design are
+recorded in [`docs/research/transport-decision.md`](research/transport-decision.md),
+decision-outcome section):
+
+- **A. Operator-managed TLS** is standards-sound but mismatched to
+  shipped installs: publicly trusted certificates exist only for FQDNs
+  (`tailscale cert` issues 90-day certificates for
+  `machine.<tailnet>.ts.net`, renewable only by the operator when
+  delivered as files), so IP-addressed tailnet and LAN installs — the
+  installs that exist today — are not covered, and a private CA shifts
+  trust distribution onto every Windows/macOS client.
+- **B. App-managed peer identity (device CA / self-signed, fingerprint
+  pinned at pairing)** was the only option meeting the shared-LAN case
+  without external PKI: identity verified out-of-band before any
+  credential crosses, leaf rotation under a pinned device CA, no
+  hostname required. It is preserved as a pilot design for revival,
+  not implemented.
+- **C. Sidecar terminator (Caddy/nginx/stunnel in front of `ws://`)**
+  remains a viable operator-side interim on a tailnet (Caddy plus
+  `tailscaled` automates the `ts.net` certificates), but it is an extra
+  daemon per host, still needs a TLS-capable client, and degrades the
+  `/pair` per-source rate limit. Not adopted as the product transport.
+- **D. Challenge–response HMAC alone** is rejected: it can keep the
+  token itself off the wire, but it provides no confidentiality or
+  integrity for the payloads and no server authentication against a
+  relay, so it does not meet bullet two on its own.
+
+The preserved pilot, for any revival, is the bullet-three list run
+against disposable peers: successful pairing, unknown identity
+rejected before any credential is sent, certificate/key rotation,
+old-version messaging, no secrets in diagnostics, explicit legacy-config
+handling, read-only scope preserved end to end, and recorded native
+Windows and macOS results before any rollout recommendation.
+
+What remains open: the bullet-one W2 site reflection in the handoff
+above is unchanged and remains an owner/site action (including the
+owner-signed `privacy.html`); it is not closed by this decision.
+Reviving bullets two and three requires a new owner decision
+reversing the tailnet-only posture; the pilot above then runs before
+any rollout.
