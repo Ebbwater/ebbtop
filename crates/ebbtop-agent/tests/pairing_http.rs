@@ -258,6 +258,20 @@ async fn five_wrong_guesses_lock_only_this_source() {
 
 #[tokio::test]
 async fn an_attacker_source_cannot_spend_the_victim_sources_enrollment() {
+    // Hosted macOS runners assign only 127.0.0.1 to loopback, so binding
+    // the 127.0.0.2/.3 aliases fails AddrNotAvailable there (Linux routes
+    // the whole 127/8). The per-source lockout semantics are proven by the
+    // pairing.rs unit tests; this HTTP proof runs where aliases bind.
+    for alias in [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)] {
+        let probe = tokio::net::TcpSocket::new_v4().unwrap();
+        if probe.bind(SocketAddr::new(IpAddr::V4(alias), 0)).is_err() {
+            eprintln!(
+                "loopback alias {alias} unavailable on this host; \
+                 distinct-source HTTP proof skipped (unit tests cover it)"
+            );
+            return;
+        }
+    }
     let h = start().await;
     let pending = h.state.pairing.mint().unwrap();
     let wrong = if pending.code == "000000" {
