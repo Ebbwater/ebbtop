@@ -521,8 +521,9 @@ impl Pairing {
         }
     }
 
-    /// Validate the code locally (a malformed code must not spend one of the
-    /// host's five attempts), then exchange it on a worker thread.
+    /// Validate the code locally (a malformed code must not spend one of
+    /// this address's five attempts against the pending code), then exchange
+    /// it on a worker thread.
     pub fn start(&mut self) {
         if self.busy {
             return;
@@ -877,8 +878,14 @@ mod tests {
             (
                 429,
                 "Too Many Requests",
-                "too many attempts; run ebbtop-agent --pair again",
+                "too many attempts from this address for this pairing code",
                 pairing::PairFailure::LockedOut,
+            ),
+            (
+                429,
+                "Too Many Requests",
+                "too many pair requests; slow down",
+                pairing::PairFailure::RateLimited,
             ),
             (
                 400,

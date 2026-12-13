@@ -196,18 +196,26 @@ pub fn pair_url(base: &str) -> Result<String, String> {
 /// Why a pairing exchange failed, as far as the client can tell. Agents and
 /// client live in different repos but one release, so the classes come from
 /// the accepted `/pair` contract: 404 no pending code, 403 invalid, 403
-/// expired, 429 locked out, 400 malformed.
+/// expired, 429 this source locked out for the code, 429 slow down (the
+/// request-rate limiter, told apart by its fixed body text), 400 malformed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairFailure {
     /// No code is waiting: none was minted, or it was already used.
     NoPendingCode,
     /// A code is waiting and this is not it. A typo does not burn it: the
-    /// host counts wrong guesses and cancels after five.
+    /// host counts wrong guesses *per source address* and locks that
+    /// address out after five; the code stays valid for other addresses.
     InvalidCode,
     /// The code was minted more than the TTL (about five minutes) ago.
     ExpiredCode,
-    /// Five wrong guesses invalidated the code; the host now answers 404.
+    /// This address used its five wrong guesses for the pending code and is
+    /// locked out for it. The code itself is not cancelled: it may still
+    /// work from another address or device until it expires.
     LockedOut,
+    /// The host refused this request for arriving too soon (the `/pair`
+    /// rate limiter). Nothing was counted against any code; retry the same
+    /// code in a few seconds.
+    RateLimited,
     /// The host answered, but not to a `/pair` request it understood.
     BadRequest,
     /// Nothing is reachable at that address.
@@ -228,6 +236,7 @@ impl PairFailure {
             Self::InvalidCode => "invalid-code",
             Self::ExpiredCode => "expired-code",
             Self::LockedOut => "locked-out",
+            Self::RateLimited => "rate-limited",
             Self::BadRequest => "bad-request",
             Self::Unreachable => "unreachable",
             Self::Timeout => "timeout",
@@ -243,6 +252,7 @@ impl PairFailure {
             Self::InvalidCode => "Pairing code not accepted",
             Self::ExpiredCode => "Pairing code expired",
             Self::LockedOut => "Too many wrong codes",
+            Self::RateLimited => "Host asked to slow down",
             Self::BadRequest => "The host did not understand the pairing request",
             Self::Unreachable => "No route to the host",
             Self::Timeout => "The host did not answer in time",
@@ -263,16 +273,25 @@ impl PairFailure {
             }
             Self::InvalidCode => {
                 "Re-type the six digits exactly as the agent host printed them. Five wrong \
-                 guesses cancel the code: if you have already tried several, run \
-                 `ebbtop-agent --pair` on the host for a new one."
+                 guesses from this address lock this address out for that code (the code \
+                 itself stays valid for other addresses): if you have already tried several, \
+                 wait for the code to expire or run `ebbtop-agent --pair` on the host for a \
+                 new one."
             }
             Self::ExpiredCode => {
                 "Codes last about five minutes. Run `ebbtop-agent --pair` on the agent host for a \
                  fresh code and enter it straight away."
             }
             Self::LockedOut => {
-                "The host cancelled that code after five wrong guesses (the deliberate brute-force \
-                 limit). Run `ebbtop-agent --pair` on the agent host for a new code."
+                "This address has used its five tries for that code, so the host refuses \
+                 further attempts from here (the deliberate brute-force limit); the code \
+                 itself may still work from another address or device. Wait for it to \
+                 expire, pair from another address, or run `ebbtop-agent --pair` on the \
+                 agent host for a new code."
+            }
+            Self::RateLimited => {
+                "Wait a few seconds, then enter the same code again. The host limits how \
+                 often pairing requests can arrive; nothing is wrong with the code itself."
             }
             Self::BadRequest => {
                 "The host answered, but refused the request shape. Confirm the address is the \
@@ -303,13 +322,19 @@ impl PairFailure {
 
     /// Classify one `/pair` refusal by HTTP status and body text. The agent's
     /// bodies are fixed strings; the status carries the class even when a
-    /// proxy rewrites the body.
+    /// proxy rewrites the body — with one deliberate exception: both the
+    /// rate limiter and the per-source lockout answer 429, and only the
+    /// limiter's fixed `"slow down"` body separates "retry in a few seconds"
+    /// from "this address is locked out for this code". Matching is on that
+    /// fixed phrase in the (already code-scrubbed) body, never on submitted
+    /// material; an unrecognised 429 body still reads as `LockedOut`.
     pub fn classify_status(status: u16, body: &str) -> Self {
         let b = body.to_ascii_lowercase();
         match status {
             404 => Self::NoPendingCode,
             403 if b.contains("expired") => Self::ExpiredCode,
             403 => Self::InvalidCode,
+            429 if b.contains("slow down") => Self::RateLimited,
             429 => Self::LockedOut,
             400 => Self::BadRequest,
             _ => Self::Ambiguous,
@@ -706,6 +731,20 @@ mod tests {
             PairFailure::ExpiredCode
         );
         assert_eq!(
+            PairFailure::classify_status(
+                429,
+                "too many attempts from this address for this pairing code"
+            ),
+            PairFailure::LockedOut
+        );
+        // the rate limiter's fixed 429 body is its own class: retry the same
+        // code shortly, do not re-mint
+        assert_eq!(
+            PairFailure::classify_status(429, "too many pair requests; slow down"),
+            PairFailure::RateLimited
+        );
+        // an unrecognised 429 body (proxy rewrite, older agent) stays lockout
+        assert_eq!(
             PairFailure::classify_status(429, "too many attempts"),
             PairFailure::LockedOut
         );
@@ -773,6 +812,7 @@ mod tests {
             PairFailure::InvalidCode,
             PairFailure::ExpiredCode,
             PairFailure::LockedOut,
+            PairFailure::RateLimited,
             PairFailure::BadRequest,
             PairFailure::Unreachable,
             PairFailure::Timeout,
@@ -809,6 +849,12 @@ mod tests {
             );
         }
         assert!(!PairFailure::Unreachable.next_action().contains("--pair"));
+        // the slow-down class must not send the user to re-mint: the same
+        // code works once the limiter lets the request through
+        assert!(
+            !PairFailure::RateLimited.next_action().contains("--pair"),
+            "rate-limited must say retry, not re-mint"
+        );
     }
 
     #[test]

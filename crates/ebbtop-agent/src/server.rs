@@ -105,9 +105,10 @@ fn status_for(e: PairError) -> StatusCode {
 /// an error, and not accepted from the query string (a `?code=` request has
 /// no body field and is refused as a bad request). Requests are rate-limited
 /// per source address and globally (the endpoint is unauthenticated by
-/// design; the code is the credential), and the exchange itself runs on the
-/// blocking pool: each wrong guess does a read+write+fsync of
-/// `pairing.json`, which must never stall the async metrics path.
+/// design; the code is the credential), wrong guesses lock out only the
+/// guessing source (see `pairing::PairingStore::exchange`), and the exchange
+/// itself runs on the blocking pool because it does file I/O, which must
+/// never stall the async metrics path.
 async fn pair_handler(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -147,11 +148,13 @@ async fn pair_handler(
     // run it on the blocking pool, not a runtime worker.
     let _guard = state.pair_lock.lock().await;
     let pairing = state.pairing.clone();
+    let source = addr.ip();
     let code = req.code;
     let label = req.label;
-    let outcome =
-        tokio::task::spawn_blocking(move || pairing.exchange(&code, label.as_deref(), now_ms()))
-            .await;
+    let outcome = tokio::task::spawn_blocking(move || {
+        pairing.exchange(source, &code, label.as_deref(), now_ms())
+    })
+    .await;
     match outcome {
         Ok(Ok(rec)) => no_store(
             StatusCode::OK,

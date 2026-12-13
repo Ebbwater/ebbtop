@@ -12,8 +12,11 @@
 //! * never logged — no `println!`/journal line takes a code, and the HTTP
 //!   handler never echoes one back in an error;
 //! * never in a query string — the only transport is the POST body;
-//! * a brute-force guard: five wrong attempts invalidate the pending code, so
-//!   an attacker on the LAN gets 5 tries per minted code, not 10^6.
+//! * a brute-force guard: five wrong attempts from one source address lock
+//!   *that address* out for that code (the code itself stays valid for other
+//!   addresses), so an attacker on the LAN gets 5 tries per minted code per
+//!   address, not 10^6 — and cannot kill a pending enrollment for the legit
+//!   user by guessing wrong.
 //!
 //! Issued tokens are read-only scoped (`read_only`): they authenticate the
 //! same WebSocket gate as the operator's manual token but cannot reach the
@@ -23,6 +26,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -30,11 +34,12 @@ use serde::{Deserialize, Serialize};
 use crate::secret;
 
 /// Digits in a pairing code. Six is short enough to read off a terminal and
-/// long enough with the 5-attempt guard (5 in 10^6 per code).
+/// long enough with the 5-attempt guard (5 in 10^6 per code per source).
 pub const CODE_DIGITS: usize = 6;
 /// Code lifetime. The plan says "about 5 minutes".
 pub const CODE_TTL_MS: u64 = 5 * 60 * 1000;
-/// Wrong guesses allowed against one minted code before it is invalidated.
+/// Wrong guesses allowed per source address against one minted code before
+/// that source (only that source) is locked out for that code.
 pub const MAX_ATTEMPTS: u32 = 5;
 /// Newest client credentials kept; older ones are dropped on issue.
 pub const MAX_CLIENTS: usize = 64;
@@ -45,11 +50,11 @@ pub const SCOPE_READ_ONLY: &str = "read_only";
 pub const SCOPE_FULL: &str = "full";
 
 /// `/pair` rate limits. The endpoint is unauthenticated by design (the code
-/// is the credential), so a flood of wrong guesses must not turn into a
-/// fsync storm on the agent's state directory — each refused guess costs a
-/// read+write+fsync of `pairing.json`, and unbounded requests would stall
-/// the metrics path for real clients. Shape mirrors
-/// `discovery::RateLimit`; the gaps are the strict pair-side values.
+/// is the credential), so a flood of guesses must be cheap to refuse and
+/// must not stall the metrics path for real clients. Shape mirrors
+/// `discovery::RateLimit`; the gaps are the strict pair-side values. Wrong
+/// guesses themselves no longer write `pairing.json` (the per-source
+/// attempt budget lives in memory — see [`PairAttemptTracker`]).
 pub const PAIR_SOURCE_MIN_GAP: Duration = Duration::from_secs(1);
 pub const PAIR_GLOBAL_MIN_GAP: Duration = Duration::from_millis(100);
 pub const PAIR_MAX_TRACKED_SOURCES: usize = 1024;
@@ -119,6 +124,9 @@ pub fn state_dir() -> PathBuf {
 pub struct PendingCode {
     pub code: String,
     pub expires_at_ms: u64,
+    /// Legacy global wrong-guess counter. Kept in the file (mint always
+    /// writes 0) so older/newer agents read the same shape; the live budget
+    /// is per-source and in-memory ([`PairAttemptTracker`]), never this.
     #[serde(default)]
     pub attempts: u32,
 }
@@ -151,11 +159,13 @@ pub enum PairError {
     /// No code was minted (`--pair` not run) or it was already consumed.
     NoPendingCode,
     /// Code was wrong. A second attempt with the right code still works until
-    /// [`MAX_ATTEMPTS`] is reached.
+    /// this source reaches [`MAX_ATTEMPTS`] wrong guesses.
     WrongCode,
     /// Code existed but its TTL passed. It has been removed.
     Expired,
-    /// Too many wrong guesses: the pending code is gone, run `--pair` again.
+    /// This source exhausted its wrong-guess budget for the pending code and
+    /// is locked out for it; the code itself remains valid for other sources
+    /// until it expires, is consumed, or is replaced by a new mint.
     TooManyAttempts,
     /// The agent could not write its state directory.
     StateIo,
@@ -168,7 +178,9 @@ impl PairError {
             PairError::NoPendingCode => "no pending pairing code",
             PairError::WrongCode => "invalid pairing code",
             PairError::Expired => "pairing code expired",
-            PairError::TooManyAttempts => "too many attempts; run ebbtop-agent --pair again",
+            PairError::TooManyAttempts => {
+                "too many attempts from this address for this pairing code"
+            }
             PairError::StateIo => "agent could not write its state directory",
         }
     }
@@ -185,6 +197,126 @@ impl std::error::Error for PairError {}
 /// File-backed pairing state rooted at one directory.
 pub struct PairingStore {
     dir: PathBuf,
+    /// Per-source wrong-guess budget for the pending code. In memory only:
+    /// an agent restart inside the code's TTL resets budgets (the code file,
+    /// its absolute expiry, and the global `/pair` rate limit bound the
+    /// exposure — see [`PairAttemptTracker`]).
+    attempt_tracker: Mutex<PairAttemptTracker>,
+}
+
+/// Journal line for the moment one source locks itself out of the pending
+/// code. Pure so the format is testable like the kill lines; takes only the
+/// source address and the attempt count — never a presented or expected
+/// code, and never a token.
+pub fn journal_pair_lockout_line(source: IpAddr, attempts: u32) -> String {
+    format!("ebbtop pair lockout source={source} attempts={attempts}")
+}
+
+/// Per-source wrong-guess counts for `/pair`, keyed by `(source, code)` where
+/// the code identity is its persisted `expires_at_ms` (minting a replacement
+/// code mints a new identity, so a lockout never carries across a re-mint —
+/// including a re-mint by the separate `--pair` process, whose store is a
+/// different instance; identity comes from the file, not from `mint()`).
+///
+/// Entries live until their code expires (at most [`CODE_TTL_MS`], *not* the
+/// 60 s rate-limit track TTL) and are pruned opportunistically on access;
+/// the map is capped at [`PAIR_MAX_TRACKED_SOURCES`] entries with the same
+/// prune-expired-then-drop-oldest-half rule as [`PairRateLimit`]. Locked
+/// sources neither count nor extend: once at [`MAX_ATTEMPTS`], further tries
+/// change nothing until the identity expires or is consumed.
+#[derive(Debug, Default)]
+struct PairAttemptTracker {
+    per_source: HashMap<(IpAddr, u64), AttemptEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AttemptEntry {
+    wrong: u32,
+    first_seen: Instant,
+}
+
+/// What recording one wrong guess did to a source's budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrongOutcome {
+    /// Counted, source still has tries left.
+    Counted,
+    /// This guess reached [`MAX_ATTEMPTS`]: the lockout transition (journal
+    /// exactly this once, never for later locked tries).
+    NewlyLocked,
+    /// Source was already locked; nothing was counted or extended.
+    AlreadyLocked,
+}
+
+impl PairAttemptTracker {
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.per_source.len()
+    }
+
+    /// Drop entries whose code identity has expired by `at_ms`.
+    fn prune_expired(&mut self, at_ms: u64) {
+        self.per_source.retain(|(_, id), _| *id > at_ms);
+    }
+
+    /// Drop the oldest half by first-seen time (cap backstop, mirroring
+    /// [`PairRateLimit::prune`]).
+    fn drop_oldest_half(&mut self) {
+        let mut ages: Vec<((IpAddr, u64), Instant)> = self
+            .per_source
+            .iter()
+            .map(|(k, v)| (*k, v.first_seen))
+            .collect();
+        ages.sort_by_key(|(_, at)| *at);
+        for (key, _) in ages.into_iter().take(PAIR_MAX_TRACKED_SOURCES / 2) {
+            self.per_source.remove(&key);
+        }
+    }
+
+    /// Is this source locked out for this code identity? Checked before the
+    /// code comparison, so even the correct code is refused once locked.
+    fn is_locked(&mut self, source: IpAddr, code_id: u64, at_ms: u64) -> bool {
+        self.prune_expired(at_ms);
+        self.per_source
+            .get(&(source, code_id))
+            .is_some_and(|e| e.wrong >= MAX_ATTEMPTS)
+    }
+
+    /// Record one wrong guess from `source` against `code_id`.
+    fn record_wrong(&mut self, source: IpAddr, code_id: u64, at_ms: u64) -> WrongOutcome {
+        self.prune_expired(at_ms);
+        let key = (source, code_id);
+        if let Some(entry) = self.per_source.get_mut(&key) {
+            if entry.wrong >= MAX_ATTEMPTS {
+                return WrongOutcome::AlreadyLocked;
+            }
+            entry.wrong += 1;
+            return if entry.wrong >= MAX_ATTEMPTS {
+                WrongOutcome::NewlyLocked
+            } else {
+                WrongOutcome::Counted
+            };
+        }
+        if self.per_source.len() >= PAIR_MAX_TRACKED_SOURCES {
+            self.drop_oldest_half();
+        }
+        self.per_source.insert(
+            key,
+            AttemptEntry {
+                wrong: 1,
+                first_seen: Instant::now(),
+            },
+        );
+        if 1 >= MAX_ATTEMPTS {
+            WrongOutcome::NewlyLocked
+        } else {
+            WrongOutcome::Counted
+        }
+    }
+
+    /// Drop every entry for one code identity (consumed or expired).
+    fn clear_identity(&mut self, code_id: u64) {
+        self.per_source.retain(|(_, id), _| *id != code_id);
+    }
 }
 
 /// Scope of `presented` within one already-read store, or None when no record
@@ -218,7 +350,10 @@ pub struct StoreUnreadable;
 
 impl PairingStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            attempt_tracker: Mutex::new(PairAttemptTracker::default()),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -277,42 +412,70 @@ impl PairingStore {
 
     /// Exchange a presented code for one issued client token.
     ///
+    /// `source` is the peer address of the `/pair` request. Wrong guesses
+    /// count against that source only ([`PairAttemptTracker`]): after
+    /// [`MAX_ATTEMPTS`] of them the source is locked out for this code —
+    /// checked *before* the comparison, so even the right code is refused
+    /// from a locked source — while the pending code itself survives for
+    /// every other source. Wrong guesses write nothing to disk.
+    ///
     /// Order matters: the pending code is deleted *before* the token is
     /// written, so a crash mid-exchange costs a re-pair instead of leaking a
-    /// second token for one code.
+    /// second token for one code. The tracker lock is never held across
+    /// file I/O.
     pub fn exchange(
         &self,
+        source: IpAddr,
         presented: &str,
         label: Option<&str>,
         at_ms: u64,
     ) -> Result<ClientRecord, PairError> {
-        let Some(mut pending) = self.read_pending() else {
+        let Some(pending) = self.read_pending() else {
             return Err(PairError::NoPendingCode);
         };
         let now = at_ms;
+        let code_id = pending.expires_at_ms;
         if now >= pending.expires_at_ms {
             let _ = self.clear_pending();
+            self.attempt_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_identity(code_id);
             return Err(PairError::Expired);
         }
-        if pending.attempts >= MAX_ATTEMPTS {
-            let _ = self.clear_pending();
-            return Err(PairError::TooManyAttempts);
+        {
+            let mut tracker = self
+                .attempt_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tracker.is_locked(source, code_id, now) {
+                return Err(PairError::TooManyAttempts);
+            }
         }
         if !secret::constant_time_eq(&pending.code, presented.trim()) {
-            pending.attempts += 1;
-            if pending.attempts >= MAX_ATTEMPTS {
-                let _ = self.clear_pending();
-                Err(PairError::TooManyAttempts)
-            } else {
-                self.write_private(
-                    &self.pair_file(),
-                    &serde_json::to_vec(&pending).map_err(|_| PairError::StateIo)?,
-                )
-                .map_err(|_| PairError::StateIo)?;
-                Err(PairError::WrongCode)
+            let outcome = {
+                let mut tracker = self
+                    .attempt_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tracker.record_wrong(source, code_id, now)
+            };
+            match outcome {
+                WrongOutcome::Counted => Err(PairError::WrongCode),
+                WrongOutcome::NewlyLocked => {
+                    // Transition only: exactly one journal line per source
+                    // per code, carrying the source and count, never a code.
+                    crate::kill::journal_line(&journal_pair_lockout_line(source, MAX_ATTEMPTS));
+                    Err(PairError::TooManyAttempts)
+                }
+                WrongOutcome::AlreadyLocked => Err(PairError::TooManyAttempts),
             }
         } else {
             self.clear_pending().map_err(|_| PairError::StateIo)?;
+            self.attempt_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_identity(code_id);
             self.issue(label).map_err(|_| PairError::StateIo)
         }
     }
@@ -511,6 +674,21 @@ mod tests {
         (dir, store)
     }
 
+    const ATTACKER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 9));
+    const VICTIM: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 7));
+
+    fn wrong_code_for(code: &str) -> &'static str {
+        if code == "000000" { "111111" } else { "000000" }
+    }
+
+    fn tracked_attempts(store: &PairingStore) -> usize {
+        store
+            .attempt_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked()
+    }
+
     #[test]
     fn pair_rate_limit_is_per_source_and_global() {
         use std::net::IpAddr;
@@ -580,7 +758,7 @@ mod tests {
         let (_dir, store) = store();
         let pending = store.mint().unwrap();
         let rec = store
-            .exchange(&pending.code, Some("laptop"), now_ms())
+            .exchange(VICTIM, &pending.code, Some("laptop"), now_ms())
             .unwrap();
         assert_eq!(rec.scope, SCOPE_READ_ONLY);
         assert_eq!(rec.label.as_deref(), Some("laptop"));
@@ -593,7 +771,9 @@ mod tests {
         // single use: the code file is gone and a replay is refused
         assert!(store.read_pending().is_none());
         assert_eq!(
-            store.exchange(&pending.code, None, now_ms()).unwrap_err(),
+            store
+                .exchange(VICTIM, &pending.code, None, now_ms())
+                .unwrap_err(),
             PairError::NoPendingCode
         );
     }
@@ -602,42 +782,253 @@ mod tests {
     fn wrong_code_is_refused_and_the_code_still_works_afterwards() {
         let (_dir, store) = store();
         let pending = store.mint().unwrap();
+        let on_disk_before = std::fs::read(store.pair_file()).unwrap();
         assert_eq!(
-            store.exchange("000000", None, now_ms()).unwrap_err(),
+            store
+                .exchange(VICTIM, wrong_code_for(&pending.code), None, now_ms())
+                .unwrap_err(),
             PairError::WrongCode
         );
-        assert_eq!(store.read_pending().unwrap().attempts, 1);
+        // a wrong guess writes nothing: the persisted record (legacy global
+        // `attempts` field included) is byte-identical afterwards
+        assert_eq!(std::fs::read(store.pair_file()).unwrap(), on_disk_before);
+        assert_eq!(store.read_pending().unwrap().attempts, 0);
         // a typo does not burn the enrollment
-        let rec = store.exchange(&pending.code, None, now_ms()).unwrap();
+        let rec = store
+            .exchange(VICTIM, &pending.code, None, now_ms())
+            .unwrap();
         assert!(store.authenticate(&rec.token).is_some());
     }
 
     #[test]
-    fn five_wrong_guesses_invalidate_the_pending_code() {
+    fn five_wrong_guesses_lock_only_the_attacker_source() {
         let (_dir, store) = store();
         let pending = store.mint().unwrap();
-        let wrong = if pending.code == "000000" {
-            "111111"
-        } else {
-            "000000"
-        };
+        let wrong = wrong_code_for(&pending.code);
         for n in 1..MAX_ATTEMPTS {
             assert_eq!(
-                store.exchange(wrong, None, now_ms()).unwrap_err(),
-                PairError::WrongCode
+                store.exchange(ATTACKER, wrong, None, now_ms()).unwrap_err(),
+                PairError::WrongCode,
+                "attempt {n}"
             );
-            assert_eq!(store.read_pending().unwrap().attempts, n);
         }
+        // the fifth wrong guess locks the attacker source out…
         assert_eq!(
-            store.exchange(wrong, None, now_ms()).unwrap_err(),
+            store.exchange(ATTACKER, wrong, None, now_ms()).unwrap_err(),
             PairError::TooManyAttempts
         );
-        assert!(store.read_pending().is_none(), "pending code must be gone");
-        // even the right code is dead now
+        // …but the pending code itself survives
+        assert!(
+            store.read_pending().is_some(),
+            "attacker guesses must not delete the pending code"
+        );
+        // locked is locked: even the right code is refused from this source,
+        // and further tries neither count nor revive anything
         assert_eq!(
-            store.exchange(&pending.code, None, now_ms()).unwrap_err(),
+            store
+                .exchange(ATTACKER, &pending.code, None, now_ms())
+                .unwrap_err(),
+            PairError::TooManyAttempts
+        );
+        assert_eq!(
+            store.exchange(ATTACKER, wrong, None, now_ms()).unwrap_err(),
+            PairError::TooManyAttempts
+        );
+        assert!(store.read_pending().is_some());
+    }
+
+    #[test]
+    fn victim_source_still_succeeds_after_attacker_lockout() {
+        let (_dir, store) = store();
+        let pending = store.mint().unwrap();
+        let wrong = wrong_code_for(&pending.code);
+        for _ in 0..MAX_ATTEMPTS {
+            let _ = store.exchange(ATTACKER, wrong, None, now_ms());
+        }
+        // a different source is untouched by the attacker's lockout
+        let rec = store
+            .exchange(VICTIM, &pending.code, None, now_ms())
+            .unwrap();
+        assert_eq!(rec.scope, SCOPE_READ_ONLY);
+        assert!(store.authenticate(&rec.token).is_some());
+        // consumed exactly once, for everyone
+        assert!(store.read_pending().is_none());
+        assert_eq!(
+            store
+                .exchange(ATTACKER, &pending.code, None, now_ms())
+                .unwrap_err(),
             PairError::NoPendingCode
         );
+    }
+
+    #[test]
+    fn attempt_budgets_are_independent_per_source() {
+        let (_dir, store) = store();
+        let pending = store.mint().unwrap();
+        let wrong = wrong_code_for(&pending.code);
+        // attacker spends two, victim spends four — neither sees the other's count
+        for _ in 0..2 {
+            assert_eq!(
+                store.exchange(ATTACKER, wrong, None, now_ms()).unwrap_err(),
+                PairError::WrongCode
+            );
+        }
+        for _ in 0..(MAX_ATTEMPTS - 1) {
+            assert_eq!(
+                store.exchange(VICTIM, wrong, None, now_ms()).unwrap_err(),
+                PairError::WrongCode
+            );
+        }
+        // victim's fifth try is the right code and still works
+        let rec = store
+            .exchange(VICTIM, &pending.code, None, now_ms())
+            .unwrap();
+        assert!(store.authenticate(&rec.token).is_some());
+    }
+
+    #[test]
+    fn lockout_is_scoped_to_the_pending_code() {
+        let (_dir, store) = store();
+        let pending = store.mint().unwrap();
+        let wrong = wrong_code_for(&pending.code);
+        for _ in 0..MAX_ATTEMPTS {
+            let _ = store.exchange(ATTACKER, wrong, None, now_ms());
+        }
+        assert_eq!(
+            store
+                .exchange(ATTACKER, &pending.code, None, now_ms())
+                .unwrap_err(),
+            PairError::TooManyAttempts
+        );
+        // a re-mint replaces the pending code (new identity): the lockout
+        // does not carry across, and the old code is simply wrong now
+        let replacement = PendingCode {
+            code: "654321".into(),
+            expires_at_ms: pending.expires_at_ms + 1_000,
+            attempts: 0,
+        };
+        store
+            .write_private(
+                &store.pair_file(),
+                &serde_json::to_vec(&replacement).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .exchange(VICTIM, &pending.code, None, now_ms())
+                .unwrap_err(),
+            PairError::WrongCode
+        );
+        assert_eq!(
+            store
+                .exchange(ATTACKER, wrong_code_for(&replacement.code), None, now_ms())
+                .unwrap_err(),
+            PairError::WrongCode,
+            "fresh code, fresh budget"
+        );
+        let rec = store
+            .exchange(ATTACKER, &replacement.code, None, now_ms())
+            .unwrap();
+        assert!(store.authenticate(&rec.token).is_some());
+    }
+
+    #[test]
+    fn an_expired_code_prunes_its_attempt_entries() {
+        let (_dir, store) = store();
+        let pending = store.mint().unwrap();
+        let _ = store.exchange(ATTACKER, wrong_code_for(&pending.code), None, now_ms());
+        assert_eq!(tracked_attempts(&store), 1);
+        assert_eq!(
+            store
+                .exchange(ATTACKER, &pending.code, None, pending.expires_at_ms)
+                .unwrap_err(),
+            PairError::Expired
+        );
+        assert_eq!(tracked_attempts(&store), 0, "expired identity pruned");
+    }
+
+    #[test]
+    fn attempt_tracker_never_grows_past_the_cap() {
+        let (_dir, store) = store();
+        let pending = store.mint().unwrap();
+        let wrong = wrong_code_for(&pending.code);
+        for n in 0..(PAIR_MAX_TRACKED_SOURCES + 64) as u32 {
+            let src: IpAddr = format!("10.{}.{}.{}", (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff)
+                .parse()
+                .unwrap();
+            let _ = store.exchange(src, wrong, None, now_ms());
+        }
+        assert!(
+            tracked_attempts(&store) <= PAIR_MAX_TRACKED_SOURCES,
+            "tracked attempts must stay capped: {}",
+            tracked_attempts(&store)
+        );
+    }
+
+    #[test]
+    fn restart_resets_attempt_budgets_but_not_the_code() {
+        let (dir, store) = store();
+        let pending = store.mint().unwrap();
+        let wrong = wrong_code_for(&pending.code);
+        for _ in 0..MAX_ATTEMPTS {
+            let _ = store.exchange(ATTACKER, wrong, None, now_ms());
+        }
+        assert_eq!(
+            store
+                .exchange(ATTACKER, &pending.code, None, now_ms())
+                .unwrap_err(),
+            PairError::TooManyAttempts
+        );
+        // an agent restart is a fresh store on the same directory: budgets
+        // reset, but the persisted code and its absolute expiry do not move
+        drop(store);
+        let restarted = PairingStore::new(dir.path());
+        let on_disk = restarted.read_pending().unwrap();
+        assert_eq!(on_disk.code, pending.code);
+        assert_eq!(on_disk.expires_at_ms, pending.expires_at_ms);
+        assert_eq!(
+            restarted
+                .exchange(ATTACKER, wrong, None, now_ms())
+                .unwrap_err(),
+            PairError::WrongCode,
+            "fresh budget after restart"
+        );
+        let rec = restarted
+            .exchange(ATTACKER, &pending.code, None, now_ms())
+            .unwrap();
+        assert!(restarted.authenticate(&rec.token).is_some());
+    }
+
+    #[test]
+    fn lockout_journals_once_on_the_transition_and_never_carries_code_material() {
+        // a unique source so parallel tests' lockout lines cannot pollute the count
+        const SOURCE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 99, 99, 99));
+        let (_dir, store) = store();
+        let pending = store.mint().unwrap();
+        let wrong = wrong_code_for(&pending.code);
+        for _ in 0..MAX_ATTEMPTS {
+            let _ = store.exchange(SOURCE, wrong, None, now_ms());
+        }
+        // locked tries afterwards journal nothing further
+        for _ in 0..2 {
+            let _ = store.exchange(SOURCE, wrong, None, now_ms());
+        }
+        // the capture sink is process-global and tests run in parallel:
+        // peek (never drain — that would steal a parallel test's lines) and
+        // count only this test's exact line (unique source above)
+        let expected = format!("ebbtop pair lockout source={SOURCE} attempts={MAX_ATTEMPTS}");
+        let lines: Vec<String> = crate::kill::test_journal::peek()
+            .into_iter()
+            .filter(|l| l == &expected)
+            .collect();
+        assert_eq!(lines.len(), 1, "exactly one transition line: {lines:?}");
+        assert_eq!(lines[0], expected);
+        assert_eq!(
+            journal_pair_lockout_line(SOURCE, MAX_ATTEMPTS),
+            "ebbtop pair lockout source=10.99.99.99 attempts=5"
+        );
+        assert!(!lines[0].contains(&pending.code), "code in journal line");
+        assert!(!lines[0].contains(wrong), "presented code in journal line");
     }
 
     #[test]
@@ -652,7 +1043,9 @@ mod tests {
             .write_private(&store.pair_file(), &serde_json::to_vec(&pending).unwrap())
             .unwrap();
         assert_eq!(
-            store.exchange("424242", None, now_ms()).unwrap_err(),
+            store
+                .exchange(VICTIM, "424242", None, now_ms())
+                .unwrap_err(),
             PairError::Expired
         );
         assert!(store.read_pending().is_none());
@@ -666,7 +1059,9 @@ mod tests {
     fn no_minted_code_means_no_enrollment() {
         let (_dir, store) = store();
         assert_eq!(
-            store.exchange("123456", None, now_ms()).unwrap_err(),
+            store
+                .exchange(VICTIM, "123456", None, now_ms())
+                .unwrap_err(),
             PairError::NoPendingCode
         );
     }
@@ -768,7 +1163,9 @@ mod tests {
     fn issued_store_holds_no_code_material() {
         let (_dir, store) = store();
         let pending = store.mint().unwrap();
-        store.exchange(&pending.code, None, now_ms()).unwrap();
+        store
+            .exchange(VICTIM, &pending.code, None, now_ms())
+            .unwrap();
         let raw = std::fs::read_to_string(store.clients_file()).unwrap();
         assert!(!raw.contains(&pending.code));
         for e in [

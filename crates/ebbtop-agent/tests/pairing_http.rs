@@ -5,7 +5,7 @@
 //! agent runs.
 
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use ebbtop_agent::pairing::{CLIENTS_FILE, MAX_ATTEMPTS, PAIR_FILE, SCOPE_READ_ONLY, now_ms};
@@ -59,7 +59,26 @@ async fn start() -> Harness {
 /// One-shot HTTP/1.0 POST. HTTP/1.0 keeps the body close-delimited (no
 /// chunked transfer to decode) which is all these tests need.
 async fn post(addr: SocketAddr, path: &str, body: &str) -> (u16, String, String) {
-    let mut s = TcpStream::connect(addr).await.unwrap();
+    post_on(TcpStream::connect(addr).await.unwrap(), path, body).await
+}
+
+/// Same POST, but the client socket is bound to `local` first, so the agent
+/// sees that loopback alias as the source address. Distinct-source lockout
+/// proof needs two different peer addresses; the whole 127/8 block routes
+/// on loopback.
+async fn post_from(
+    local: Ipv4Addr,
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+) -> (u16, String, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(IpAddr::V4(local), 0)).unwrap();
+    let stream = socket.connect(addr).await.unwrap();
+    post_on(stream, path, body).await
+}
+
+async fn post_on(mut s: TcpStream, path: &str, body: &str) -> (u16, String, String) {
     let req = format!(
         "POST {path} HTTP/1.0\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -201,7 +220,7 @@ async fn a_replayed_code_is_refused_after_the_first_exchange() {
 }
 
 #[tokio::test]
-async fn five_wrong_guesses_lock_the_pending_code() {
+async fn five_wrong_guesses_lock_only_this_source() {
     let h = start().await;
     let pending = h.state.pairing.mint().unwrap();
     let wrong = if pending.code == "000000" {
@@ -214,18 +233,66 @@ async fn five_wrong_guesses_lock_the_pending_code() {
         let (status, _, _) = post(h.addr, "/pair", &body).await;
         assert_eq!(status, 403, "attempt {n}");
     }
+    // the fifth wrong guess locks this source (the harness posts from one
+    // loopback address, so here "this source" is also the only poster)
     let (status, _, text) = post(h.addr, "/pair", &body).await;
     assert_eq!(status, 429);
-    assert!(text.contains("too many attempts"));
-    // even the real code is dead now
-    let (status, _, _) = post(
+    assert!(
+        text.contains("too many attempts from this address"),
+        "body: {text}"
+    );
+    // the pending code itself survives the attacker's guesses…
+    assert!(h.state.pairing.pair_file().exists());
+    assert!(h.state.pairing.read_pending().is_some());
+    // …but this locked source cannot use it, not even with the right code
+    let (status, _, text) = post(
+        h.addr,
+        "/pair",
+        &format!(r#"{{"code":"{}"}}"#, pending.code),
+    )
+    .await;
+    assert_eq!(status, 429, "body: {text}");
+    assert!(h.state.pairing.read_pending().is_some());
+}
+
+#[tokio::test]
+async fn an_attacker_source_cannot_spend_the_victim_sources_enrollment() {
+    let h = start().await;
+    let pending = h.state.pairing.mint().unwrap();
+    let wrong = if pending.code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let attacker = Ipv4Addr::new(127, 0, 0, 2);
+    let victim = Ipv4Addr::new(127, 0, 0, 3);
+    let wrong_body = format!(r#"{{"code":"{wrong}"}}"#);
+    for n in 1..MAX_ATTEMPTS {
+        let (status, _, _) = post_from(attacker, h.addr, "/pair", &wrong_body).await;
+        assert_eq!(status, 403, "attacker attempt {n}");
+    }
+    let (status, _, text) = post_from(attacker, h.addr, "/pair", &wrong_body).await;
+    assert_eq!(status, 429, "attacker fifth wrong guess: {text}");
+    // the victim source still pairs with the very same code
+    let (status, _, body) = post_from(
+        victim,
+        h.addr,
+        "/pair",
+        &format!(r#"{{"code":"{}"}}"#, pending.code),
+    )
+    .await;
+    assert_eq!(status, 200, "victim body: {body}");
+    let resp: PairResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.scope, SCOPE_READ_ONLY);
+    // and the consumed code is gone for the attacker too
+    let (status, _, _) = post_from(
+        attacker,
         h.addr,
         "/pair",
         &format!(r#"{{"code":"{}"}}"#, pending.code),
     )
     .await;
     assert_eq!(status, 404);
-    assert!(!h.state.pairing.pair_file().exists());
 }
 
 #[tokio::test]

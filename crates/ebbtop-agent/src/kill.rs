@@ -188,6 +188,13 @@ pub(crate) mod test_journal {
     pub(crate) fn take() -> Vec<String> {
         std::mem::take(&mut *LINES.lock().unwrap_or_else(|e| e.into_inner()))
     }
+
+    /// Snapshot every line recorded so far without draining: a test that
+    /// only reads its own (uniquely marked) lines must not steal lines a
+    /// parallel test is about to `take`.
+    pub(crate) fn peek() -> Vec<String> {
+        LINES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 pub fn journal_request_line(req: &KillRequest) -> String {
