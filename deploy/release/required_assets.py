@@ -10,18 +10,24 @@ with a named reason, before anything is uploaded.
 Two sets, and the difference between them is the point:
 
 * the PUBLISHED set, exactly what a user downloads, and exactly what the
-  GitHub release may carry. Fourteen names: the twelve SHA256SUMS entries plus
-  SHA256SUMS itself and BUILD.
+  GitHub release may carry. Fifteen names: the twelve SHA256SUMS entries plus
+  SHA256SUMS itself, its detached maintainer signature SHA256SUMS.sig
+  (Gap 5), and BUILD.
 * the RUN-ARTIFACT set, reports that prove how the bytes were produced
   (WACK, the MSIX BUILD stamp, Windows VERSIONINFO, the MSIX sidecar). They
   live in the run, never in the release: publishing them would put unverified
-  files next to the checksummed set and break the "exactly these 14" contract
+  files next to the checksummed set and break the "exactly these 15" contract
   every readback relies on.
 
 Usage:
   required_assets.py define --version 0.5.0 [--json]
   required_assets.py check --dir dist/release --version 0.5.0 --commit <sha>
                             [--json-out manifest.json] [--tag v0.5.0]
+                            [--allow-missing-sig]
+
+`--allow-missing-sig` is only for the assemble stage, before the maintainer
+has signed offline (deploy/release/sign-sums.sh): the publish stage re-runs
+`check` without it, after merging SHA256SUMS.sig, and fails if it is absent.
 
 `check` exits 0 only when the directory holds exactly the published set plus
 the allowed run artifacts, SHA256SUMS names exactly the hashed members, every
@@ -51,6 +57,7 @@ STATIC_MEMBERS = (
     "EbbTop-Windows-x64.zip",
     "LICENSE-OFL.txt",
     "SHA256SUMS",
+    "SHA256SUMS.sig",
     "THIRD-PARTY-NOTICES",
     "ebbtop-agent-linux-x86_64.tar.gz",
     "ebbtop-agent-macos-arm64.tar.gz",
@@ -80,9 +87,12 @@ RUN_ARTIFACT_NAMES = (
     "wack-report.xml",
 )
 
-# SHA256SUMS cannot hash itself, and BUILD is metadata about the other bytes
-# rather than a payload; both are published but neither is a SHA256SUMS line.
-UNHASHED = ("BUILD", "SHA256SUMS")
+# SHA256SUMS cannot hash itself, SHA256SUMS.sig is a signature over
+# SHA256SUMS (hashing it would be circular), and BUILD is metadata about
+# the other bytes rather than a payload; all three are published but none
+# is a SHA256SUMS line.
+UNHASHED = ("BUILD", "SHA256SUMS", "SHA256SUMS.sig")
+SIG_NAME = "SHA256SUMS.sig"
 
 
 class AssetError(Exception):
@@ -106,7 +116,7 @@ def run_artifact_names(version: str) -> tuple[str, ...]:
 
 
 def hashed_names(version: str) -> tuple[str, ...]:
-    """The SHA256SUMS line set: published minus the two unhashed members."""
+    """The SHA256SUMS line set: published minus the unhashed members."""
     return tuple(n for n in published_names(version) if n not in UNHASHED)
 
 
@@ -168,6 +178,7 @@ def check(
     version: str,
     commit: str,
     tag: str | None = None,
+    require_sig: bool = True,
 ) -> dict:
     """Validate the assembled directory; return the manifest to bind later.
 
@@ -188,7 +199,13 @@ def check(
     artifacts = set(run_artifact_names(version))
     actual = {p.name for p in directory.iterdir() if p.is_file()}
 
-    missing = sorted(published - actual)
+    # Assemble-stage only: the maintainer signature does not exist yet.
+    # The returned manifest still names the full published set (the sig's
+    # digest is simply absent from `assets` until the publish-stage check
+    # re-runs with require_sig=True), so the two manifests differ only in
+    # that one digest entry.
+    required = published if require_sig else published - {SIG_NAME}
+    missing = sorted(required - actual)
     if missing:
         raise AssetError(f"missing required asset(s): {', '.join(missing)}")
     unexpected = sorted(actual - published - artifacts)
@@ -215,7 +232,8 @@ def check(
             raise AssetError(f"sha256 mismatch for {name}: {digest} != SHA256SUMS {sums[name]}")
         digests[name] = digest
     for name in UNHASHED:
-        digests[name] = sha256_file(directory / name)
+        if name in actual:
+            digests[name] = sha256_file(directory / name)
 
     marker = read_build(directory / "BUILD")
     if marker.get("version") != version:
@@ -267,6 +285,10 @@ def main(argv: list[str]) -> int:
     checkpoint.add_argument("--commit", required=True)
     checkpoint.add_argument("--tag", default=None)
     checkpoint.add_argument("--json-out", default=None, type=Path)
+    checkpoint.add_argument(
+        "--allow-missing-sig", action="store_true",
+        help="assemble stage only, before offline signing: tolerate a "
+             "missing SHA256SUMS.sig (publish re-checks without this)")
 
     args = parser.parse_args(argv)
     try:
@@ -289,7 +311,8 @@ def main(argv: list[str]) -> int:
                     print(name)
             return 0
 
-        manifest = check(args.dir, args.version, args.commit, tag=args.tag)
+        manifest = check(args.dir, args.version, args.commit, tag=args.tag,
+                         require_sig=not args.allow_missing_sig)
     except AssetError as e:
         print(f"assets: REFUSED {e}", file=sys.stderr)
         return 1

@@ -21,6 +21,16 @@ name: release
 # the tag is the approval. There is no retry action anywhere, and no Store
 # credential name appears in this file, the Store workflow consumes the
 # receipt artifact and is not part of this run.
+#
+# Gap 5 flow break (signed manifests): the one exception to "nothing after
+# the tag needs a human" is the OFFLINE maintainer signature. assemble
+# produces an unsigned set (its contract check runs --allow-missing-sig);
+# the maintainer signs SHA256SUMS locally (deploy/release/sign-sums.sh --
+# the key never enters CI) and commits the .sig to
+# deploy/release/signatures/<tag>.sig on main (or a sign run uploads a
+# release-sums-sig artifact). The publish job merges it before its
+# contract check and FAILS closed if it is absent: a release entry that
+# carries matching asset+digest but no maintainer signature cannot ship.
 on:
   push:
     tags:
@@ -210,7 +220,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # --allow-missing-sig: the offline maintainer signature does not
+          # exist yet (Gap 5 flow break). The publish job merges
+          # SHA256SUMS.sig and re-runs this check WITHOUT the flag; absent
+          # there, publishing fails closed. Local assemble.sh rehearsals
+          # behave the same way.
           env -u PYTHONPATH python3 deploy/release/required_assets.py check \
+            --allow-missing-sig \
             --dir dist/release \
             --version "${{ needs.bind.outputs.version }}" \
             --commit "${{ needs.bind.outputs.commit }}" \
@@ -254,20 +270,64 @@ jobs:
           name: ebbtop-release-${{ needs.bind.outputs.tag }}
           path: dist
 
+      # Gap 5 flow break: merge the OFFLINE maintainer signature before the
+      # contract check. Sources, in order: (1) a release-sums-sig run
+      # artifact if a sign run uploaded one; (2) the .sig the maintainer
+      # committed to deploy/release/signatures/<tag>.sig on main after
+      # running deploy/release/sign-sums.sh locally. Absent from both, this
+      # job FAILS -- no signature, no publish. The signing key is never in
+      # CI; this job only carries the resulting public signature.
+      - name: Fetch the maintainer signature artifact if present
+        id: sig-artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-sums-sig
+          path: dist/release-sig
+
+      - name: Merge SHA256SUMS.sig (required, fail-closed)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.bind.outputs.tag }}"
+          if [[ -f dist/release-sig/SHA256SUMS.sig ]]; then
+            cp dist/release-sig/SHA256SUMS.sig dist/release/SHA256SUMS.sig
+            echo "merged SHA256SUMS.sig from the release-sums-sig artifact"
+          elif gh api -H "Accept: application/vnd.github.raw+json" \
+                "repos/$EBBTOP_REPO/contents/deploy/release/signatures/$tag.sig?ref=main" \
+                > dist/release/SHA256SUMS.sig 2>/dev/null \
+              && [[ -s dist/release/SHA256SUMS.sig ]]; then
+            echo "merged SHA256SUMS.sig from deploy/release/signatures/$tag.sig on main"
+          else
+            rm -f dist/release/SHA256SUMS.sig
+            echo "::error::SHA256SUMS.sig absent -- publish refuses (Gap 5, fail-closed). Maintainer: download the ebbtop-release-$tag artifact from the assemble job, run deploy/release/sign-sums.sh offline over its SHA256SUMS, commit ONLY the .sig to deploy/release/signatures/$tag.sig on main, then re-run this publish job."
+            exit 1
+          fi
+
       - name: Re-validate the delivered bytes
         shell: bash
         # The downloaded artifact is a fresh copy of the bytes; the contract is
         # re-proved here so a corrupted artifact upload cannot reach a release.
+        # No --allow-missing-sig here: the merged signature is required.
         run: |
           set -euo pipefail
+          cp dist/release-manifest.json dist/assemble-manifest.json
           env -u PYTHONPATH python3 deploy/release/required_assets.py check \
             --dir dist/release \
             --version "${{ needs.bind.outputs.version }}" \
             --commit "${{ needs.bind.outputs.commit }}" \
             --tag "${{ needs.bind.outputs.tag }}" \
             --json-out dist/release-manifest.json
-          if [[ "$(sha256sum dist/release-manifest.json | cut -d' ' -f1)" != "${{ needs.assemble.outputs.manifest_sha256 }}" ]]; then
-            echo "::error::the delivered manifest differs from the assembled one"; exit 1
+          # The assemble-stage manifest was written with --allow-missing-sig,
+          # so it lacks the SHA256SUMS.sig digest entry; compare the two
+          # manifests ignoring exactly that entry (every other byte must
+          # still agree, including sha256sums_sha256).
+          publish_digest="$(jq -S 'del(.assets["SHA256SUMS.sig"])' dist/release-manifest.json | sha256sum | cut -d' ' -f1)"
+          assemble_digest="$(jq -S 'del(.assets["SHA256SUMS.sig"])' dist/assemble-manifest.json | sha256sum | cut -d' ' -f1)"
+          if [[ "$publish_digest" != "$assemble_digest" ]]; then
+            echo "::error::the delivered manifest differs from the assembled one (ignoring the SHA256SUMS.sig digest)"; exit 1
           fi
 
       - name: Publish draft-first and verify the public downloads

@@ -379,7 +379,8 @@ ASSET_BYTES = {
 
 
 def hashed_names() -> list[str]:
-    return sorted(n for n in ASSET_BYTES if n not in ("BUILD", "SHA256SUMS"))
+    return sorted(n for n in ASSET_BYTES
+                  if n not in ("BUILD", "SHA256SUMS", "SHA256SUMS.sig"))
 
 
 def build_asset_dir(target: Path, *, overrides: dict | None = None,
@@ -402,6 +403,8 @@ def build_asset_dir(target: Path, *, overrides: dict | None = None,
         digest = hashlib.sha256(data[name]).hexdigest()
         sums.append(f"{digest}  {name}\n")
     (target / "SHA256SUMS").write_bytes("".join(sums).encode())
+    if "SHA256SUMS.sig" not in omit:
+        (target / "SHA256SUMS.sig").write_bytes(b"fixture signature\n")
     if "BUILD" not in omit:
         (target / "BUILD").write_bytes(data["BUILD"])
     for name in extra:
@@ -936,8 +939,12 @@ def case_assemble_real_output(run: Run) -> Result:
     out = repo / "dist" / "release"
     staged = sorted(p.name for p in out.iterdir()) if out.is_dir() else []
 
+    # --allow-missing-sig mirrors the release workflow's assemble stage
+    # (Gap 5): the offline signature is merged later, at publish, whose
+    # check runs without the flag and fails closed if it is absent.
     check = run.shell(
         [sys.executable, str(run.scripts / "required_assets.py"), "check",
+         "--allow-missing-sig",
          "--dir", str(out), "--version", VERSION, "--commit", commit,
          "--tag", TAG],
     )
@@ -952,6 +959,7 @@ def case_assemble_real_output(run: Run) -> Result:
         (out / "rogue-not-declared.bin").write_bytes(b"rogue\n")
     rogue = run.shell(
         [sys.executable, str(run.scripts / "required_assets.py"), "check",
+         "--allow-missing-sig",
          "--dir", str(out), "--version", VERSION, "--commit", commit,
          "--tag", TAG],
     )

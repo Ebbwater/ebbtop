@@ -25,11 +25,23 @@ proves that the bytes it hands over are the bytes the release published.
    macOS: `arm64`, a logged-in launchd user domain.
 3. **Release.** `latest` via the GitHub API, `--version <tag>` to pin,
    `--archive <path>` for a local tarball with no network at all.
-4. **Verify.** The archive's SHA-256 must equal the digest the API reports.
-   Member names are checked **before** extraction (a traversing or unexpected
-   name is refused), then the inner manifest is verified with
-   `sha256sum --strict -c SHA256SUMS` on Linux or
-   `shasum -a 256 --strict -c SHA256SUMS` on macOS.
+4. **Verify.** For a signed release (tag at/above `MIN_SIGNED_TAG`), the
+   release `SHA256SUMS` is fetched with its detached maintainer signature
+   `SHA256SUMS.sig` and verified first (`ssh-keygen -Y verify`, pinned
+   offline key, namespace `ebbtop-release@ebbwater.github.io`); the
+   archive's SHA-256 must then equal both the signed line and the digest
+   the API reports — a compromised release entry can serve a matching
+   digest, but cannot forge the signature. Missing/invalid signature
+   refuses fail-closed (with no `ssh-keygen` on PATH the install is
+   refused in preflight). Member names are checked **before** extraction
+   (a traversing or unexpected name is refused), then the inner manifest
+   is verified with `sha256sum --strict -c SHA256SUMS` on Linux or
+   `shasum -a 256 --strict -c SHA256SUMS` on macOS. A bare `--archive`
+   tarball is publisher-unverified (inner manifest only, warned loudly);
+   pass `--archive-sums`/`--archive-sig` to verify it offline against the
+   signed sums. The pinned key ships as a `REPLACE AT KEY CEREMONY`
+   placeholder until the owner ceremony (see `docs/SIGNING.md`); the
+   `curl | bash` one-liner itself remains trust-on-first-use over HTTPS.
 5. **Bind.** An existing `agent.env` wins; otherwise `EBBTOP_ADDR`; otherwise a
    prompt defaulting to the host's tailnet/LAN address. The packaged installer
    makes the final decision about whether that address is acceptable.

@@ -28,8 +28,13 @@
 #        macOS: Darwin arm64 (not a Rosetta shell), a logged-in launchd domain
 #   2. resolve the release: latest via the GitHub API, --version <tag> to pin,
 #      or --archive <path> for a local tarball with no network at all
-#   3. download the selected archive and refuse it unless its sha256 equals
-#      the digest the API reports for that asset
+#   3. for a signed release (tag >= MIN_SIGNED_TAG): download the release
+#      SHA256SUMS and its detached Ed25519 signature SHA256SUMS.sig, verify
+#      the signature with the pinned maintainer key (ssh-keygen -Y verify),
+#      and refuse unless the digest the signed sums report for the selected
+#      archive equals both the API digest and the downloaded bytes. The API
+#      digest alone is integrity, not authenticity (Gap 5): a compromised
+#      release entry serves a matching digest, but cannot forge the sig.
 #   4. extract it and verify the manifest inside it -- `sha256sum --strict -c
 #      SHA256SUMS` on Linux, `shasum -a 256 --strict -c SHA256SUMS` on macOS --
 #      after checking every member name so nothing is written outside the
@@ -45,6 +50,8 @@
 # Flags:
 #   --version <tag>   pin a published release tag, exactly as tagged (v0.3.1)
 #   --archive <path>  install from a local tarball: no API, no download
+#   --archive-sums <f>   with --archive: release SHA256SUMS to verify offline
+#   --archive-sig <f>    with --archive: its detached signature (SHA256SUMS.sig)
 #   --yes, -y         take the default answer, no prompt (scripted installs)
 #   --dry-run, -n     print the plan, change nothing
 #   --platform <p>    force linux or macos (test fixtures only; otherwise the
@@ -52,6 +59,7 @@
 #   --help, -h        this text
 #
 # Environment:
+#   EBBTOP_REQUIRE_SIGNED=1  refuse a bare --archive install (no signed sums)
 #   EBBTOP_ADDR   bind address for a fresh install, instead of prompting
 #   EBBTOP_PORT   NOT used: the packaged service definition fixes the port and
 #                 this script reports it, so a stray value can never misreport
@@ -76,6 +84,34 @@ REPO_SLUG='Ebbwater/ebbtop'
 API_BASE="https://api.github.com/repos/$REPO_SLUG/releases"
 MIN_GLIBC='2.31'
 DEFAULT_PORT=45976
+
+# --- release signing (Gap 5: signed manifests) ------------------------------
+# Offline maintainer Ed25519 key. The private key never enters CI or this
+# repo: deploy/release/sign-sums.sh signs the release SHA256SUMS on the
+# maintainer's machine and the detached SHA256SUMS.sig rides the release.
+# This script verifies it with the stock ssh-keygen (OpenSSH >= 8.0, present
+# on every supported Linux/macOS host; stock macOS openssl is LibreSSL and
+# cannot verify Ed25519, which is why openssl is not the verifier).
+#
+# REPLACE AT KEY CEREMONY: the RELEASE_SIGNERS line below is a PLACEHOLDER,
+# not a real key. At the key ceremony (see docs/SIGNING.md and
+# deploy/release/sign-sums.sh usage): generate the offline key, publish its
+# fingerprint, and replace the AAAA... blob with the real ssh-ed25519 public
+# key. No fake key is ever trusted: verification against the placeholder
+# always fails, so a signed-tag install refuses rather than falling back.
+SIGNER_IDENTITY='ebbtop-release@ebbwater.github.io'
+SIGNER_NAMESPACE='ebbtop-release@ebbwater.github.io'
+RELEASE_SIGNERS='ebbtop-release@ebbwater.github.io namespaces="ebbtop-release@ebbwater.github.io" ssh-ed25519 AAAAEBBPLACEHOLDERREPLACEATKEYCEREMONY0000000000000000000000000000000000000000000000000'
+# First tag that MUST carry a signed SHA256SUMS (fail-closed at and above
+# this tag: missing/invalid signature, or a signed digest disagreeing with
+# the API digest, refuses the install). Tags below it predate signing and
+# install with a loud warning only; an attacker cannot use that path for a
+# current release because the version is checked against the resolved tag.
+# REPLACE AT KEY CEREMONY, in the same commit as RELEASE_SIGNERS above:
+# set to the first signed release tag. The v9999.0.0 placeholder keeps
+# pre-ceremony releases on the warned legacy path instead of bricking
+# installs; it MUST NOT survive the ceremony.
+MIN_SIGNED_TAG='v9999.0.0'
 
 # Platform facts, filled in by detect_platform. This is the only place in the
 # file that names a platform difference.
@@ -173,6 +209,9 @@ The package is selected from uname -s and uname -m before any download:
 
   --version <tag>   pin a published release tag, exactly as tagged (v0.3.1)
   --archive <path>  install from a local tarball: no API, no download
+  --archive-sums <f>  with --archive: verify the tarball against this signed
+                    release SHA256SUMS instead of trusting the archive alone
+  --archive-sig <f>   with --archive-sums: SHA256SUMS.sig for that file
   --update          a named, idempotent upgrade: stage the new binary, check
                     its version, probe it on loopback and probe the packaged
                     unit before swapping. A failure restores the previous
@@ -189,7 +228,17 @@ The package is selected from uname -s and uname -m before any download:
 
 Environment: EBBTOP_ADDR sets the bind address for a fresh install; EBBTOP_PORT
 is not used, because the packaged service definition fixes the port and this
-script reports the port it actually finds.
+script reports the port it actually finds. EBBTOP_REQUIRE_SIGNED=1 refuses a
+bare --archive install that carries no signed sums.
+
+Signed releases (tag at or above MIN_SIGNED_TAG, set at the key ceremony):
+the download is refused unless SHA256SUMS carries a valid detached
+signature (SHA256SUMS.sig, ssh-keygen -Y verify, pinned maintainer key)
+whose digest for the archive equals the release API digest. A bare
+--archive tarball is NOT publisher-verified: only the manifest inside it
+is checked. Note the curl|bash one-liner itself is trust-on-first-use over
+HTTPS; fetch a trusted copy of this script (repo at the tag) for the
+signature check to anchor on.
 
 The install itself is the packaged install-agent.sh --prebuilt from the
 release archive. No token is ever printed.
@@ -198,6 +247,15 @@ USAGE
 
 # --- refusal helpers -------------------------------------------------------
 refuse() { wz_err "$*"; exit 1; }
+
+# The signed-manifest verifier is stock ssh-keygen (OpenSSH >= 8.0 has
+# -Y verify). It is checked in preflight, before any network access, so a
+# host without it is refused with one line -- never a silent skip, and never
+# an openssl fallback (stock macOS openssl is LibreSSL without Ed25519).
+require_verifier() {
+  command -v ssh-keygen >/dev/null 2>&1 \
+    || refuse "ssh-keygen not found: this installer verifies the signed release SHA256SUMS (SHA256SUMS.sig) with 'ssh-keygen -Y verify'; install openssh-client and re-run -- refusing without a verifier (no download was made)"
+}
 
 # --- versions --------------------------------------------------------------
 # Prints this host's glibc version, or nothing when it is not glibc.
@@ -419,6 +477,25 @@ manifest_verify() {
   printf '%s: %s files verified\n' "$tool" "$n"
 }
 
+# --- signed release manifest (Gap 5) ----------------------------------------
+# verify_release_signature <sums-file> <sig-file>: 0 iff the detached
+# signature verifies over the sums bytes under the pinned maintainer key.
+# ssh-keygen reads the message on stdin and exits 0 only for an authorized
+# signer in the allowed-signers file with a matching namespace.
+verify_release_signature() {
+  local sums="$1" sig="$2" signers="$WORK/allowed_signers"
+  printf '%s\n' "$RELEASE_SIGNERS" > "$signers"
+  ssh-keygen -Y verify -n "$SIGNER_NAMESPACE" -I "$SIGNER_IDENTITY" \
+      -f "$signers" -s "$sig" < "$sums" >"$WORK/sigverify.log" 2>&1
+}
+
+# signed_digest_of <sums-file> <asset-name>: the digest a (verified) sums
+# file reports for one bare asset name, or nothing. Handles both the
+# "<hex>  <name>" and "<hex> *<name>" line shapes.
+signed_digest_of() {
+  awk -v want="$2" '$2 == want || $2 == ("*" want) { print $1; exit }' "$1"
+}
+
 file_size() {
   if stat -c %s "$1" >/dev/null 2>&1; then stat -c %s "$1"; else stat -f %z "$1"; fi
 }
@@ -552,6 +629,9 @@ preflight_linux() {
   fi
   wz_ok "x86_64"
 
+  require_verifier
+  wz_ok "ssh-keygen (signed-manifest verifier)"
+
   glib="$(host_glibc)"
   if [[ -z "$glib" ]]; then
     refuse "this package needs glibc $MIN_GLIBC or newer: this host's C library is not glibc (musl or unknown)"
@@ -578,6 +658,9 @@ preflight_macos() {
   fi
   wz_ok "Apple Silicon (arm64)"
 
+  require_verifier
+  wz_ok "ssh-keygen (signed-manifest verifier)"
+
   ver="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
   wz_ok "macOS $ver"
 
@@ -597,15 +680,29 @@ preflight() {
 
 # --- release resolution -----------------------------------------------------
 # Sets: TAG DOWNLOAD_URL EXPECT_SHA256 ASSET_SIZE ARCHIVE SOURCE_KIND
+#       SUMS_URL SUMS_SIG_URL SIGNED_REQUIRED (release path)
 resolve_release() {
   local json url tag size digest
   if [[ -n "$ARCHIVE_PATH" ]]; then
     [[ -f "$ARCHIVE_PATH" ]] || refuse "--archive $ARCHIVE_PATH does not exist"
     [[ -r "$ARCHIVE_PATH" ]] || refuse "--archive $ARCHIVE_PATH is not readable"
+    if [[ -n "$ARCHIVE_SUMS_PATH" || -n "$ARCHIVE_SIG_PATH" ]]; then
+      [[ -n "$ARCHIVE_SUMS_PATH" && -n "$ARCHIVE_SIG_PATH" ]] \
+        || refuse "--archive-sums and --archive-sig must be given together (the signed release SHA256SUMS and its SHA256SUMS.sig)"
+      [[ -f "$ARCHIVE_SUMS_PATH" ]] || refuse "--archive-sums $ARCHIVE_SUMS_PATH does not exist"
+      [[ -r "$ARCHIVE_SUMS_PATH" ]] || refuse "--archive-sums $ARCHIVE_SUMS_PATH is not readable"
+      [[ -f "$ARCHIVE_SIG_PATH" ]] || refuse "--archive-sig $ARCHIVE_SIG_PATH does not exist"
+      [[ -r "$ARCHIVE_SIG_PATH" ]] || refuse "--archive-sig $ARCHIVE_SIG_PATH is not readable"
+    elif [[ "${EBBTOP_REQUIRE_SIGNED:-0}" == 1 ]]; then
+      refuse "EBBTOP_REQUIRE_SIGNED=1: a bare --archive install is refused without signed sums; pass --archive-sums <release SHA256SUMS> --archive-sig <SHA256SUMS.sig>, or unset EBBTOP_REQUIRE_SIGNED"
+    fi
     ARCHIVE="$ARCHIVE_PATH"
     SOURCE_KIND=archive
     TAG=''
     DOWNLOAD_URL=''
+    SUMS_URL=''
+    SUMS_SIG_URL=''
+    SIGNED_REQUIRED=0
     EXPECT_SHA256=''
     ASSET_SIZE="$(file_size "$ARCHIVE_PATH" 2>/dev/null || echo 0)"
     return 0
@@ -650,6 +747,29 @@ resolve_release() {
   esac
   [[ "$EXPECT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
     || refuse "release $tag reports a malformed digest for $ASSET ('$digest'); refusing"
+
+  # Signed-manifest assets (Gap 5). At/above MIN_SIGNED_TAG the signature is
+  # mandatory and fail-closed; below it the release predates signing and we
+  # proceed with the API digest only, loudly (see print_plan/fetch).
+  SUMS_URL="$(printf '%s\n' "$json" | json_asset_field 'SHA256SUMS' browser_download_url)"
+  SUMS_SIG_URL="$(printf '%s\n' "$json" | json_asset_field 'SHA256SUMS.sig' browser_download_url)"
+  if version_ge "${tag#v}" "${MIN_SIGNED_TAG#v}"; then
+    SIGNED_REQUIRED=1
+  else
+    SIGNED_REQUIRED=0
+  fi
+  if (( SIGNED_REQUIRED )); then
+    [[ -n "$SUMS_URL" && -n "$SUMS_SIG_URL" ]] \
+      || refuse "release $tag has no SHA256SUMS.sig asset: signed releases (tag >= $MIN_SIGNED_TAG) must carry SHA256SUMS and SHA256SUMS.sig; refusing (use --archive with a tarball you verified, or pin an older unsigned release)"
+    case "$SUMS_URL" in
+      https://github.com/"$REPO_SLUG"/releases/download/*) ;;
+      *) refuse "release $tag points SHA256SUMS at '$SUMS_URL', which is not a https://github.com/$REPO_SLUG/releases/download/ URL; refusing" ;;
+    esac
+    case "$SUMS_SIG_URL" in
+      https://github.com/"$REPO_SLUG"/releases/download/*) ;;
+      *) refuse "release $tag points SHA256SUMS.sig at '$SUMS_SIG_URL', which is not a https://github.com/$REPO_SLUG/releases/download/ URL; refusing" ;;
+    esac
+  fi
   ASSET_SIZE="${size:-0}"
   TAG="$tag"
   ARCHIVE=''
@@ -759,12 +879,23 @@ print_plan() {
     wz_kv release "local archive (offline: no API, no download)"
     wz_kv asset "$ARCHIVE"
     wz_kv sha256 "$(sha256_of "$ARCHIVE" | cut -d' ' -f1)"
-    wz_note "no publisher digest is available offline; the manifest inside the archive is verified"
+    if [[ -n "$ARCHIVE_SUMS_PATH" ]]; then
+      wz_kv signer "$SIGNER_IDENTITY (signed sums supplied)"
+      wz_note "the archive is refused unless its sha256 equals the signed SHA256SUMS line for $ASSET"
+    else
+      wz_warn "publisher authenticity NOT verified for this local archive: no publisher digest is available offline; only the manifest inside the archive is verified (pass --archive-sums/--archive-sig for a signed check)"
+    fi
   else
     wz_kv release "$TAG${PIN:+ (pinned)}"
     wz_kv asset "$ASSET ($(human_size "$ASSET_SIZE"))"
     wz_kv digest "sha256:$EXPECT_SHA256"
-    wz_note "the download is refused unless its sha256 equals that digest"
+    if [[ "$SIGNED_REQUIRED" == 1 ]]; then
+      wz_kv signer "$SIGNER_IDENTITY (SHA256SUMS.sig)"
+      wz_note "the download is refused unless its sha256 equals that digest AND the signed SHA256SUMS agrees with it"
+    else
+      wz_warn "release $TAG predates signed manifests (MIN_SIGNED_TAG=$MIN_SIGNED_TAG): only the API digest is checked, publisher authenticity is not verified"
+      wz_note "the download is refused unless its sha256 equals that digest"
+    fi
   fi
   if [[ "$FRESH" == 1 ]]; then
     wz_kv bind "$BIND (fresh install)"
@@ -820,13 +951,51 @@ MEMBERS
 }
 
 fetch_and_verify() {
-  local got
+  local got signed_digest sig_detail
   wz_step "fetch and verify"
   if [[ "$SOURCE_KIND" == archive ]]; then
     ARCHIVE="$ARCHIVE_PATH"
     wz_ok "local archive $ARCHIVE"
+    if [[ -n "$ARCHIVE_SUMS_PATH" ]]; then
+      if ! verify_release_signature "$ARCHIVE_SUMS_PATH" "$ARCHIVE_SIG_PATH"; then
+        sig_detail="$(tail -n 1 "$WORK/sigverify.log" 2>/dev/null || true)"
+        refuse "supplied SHA256SUMS signature did not verify (${sig_detail:-ssh-keygen reported no detail}) - refusing, nothing was installed and no unit or token was written"
+      fi
+      wz_ok "signed SHA256SUMS verified ($SIGNER_IDENTITY)"
+      signed_digest="$(signed_digest_of "$ARCHIVE_SUMS_PATH" "$ASSET")"
+      [[ "$signed_digest" =~ ^[0-9a-f]{64}$ ]] \
+        || refuse "signed SHA256SUMS has no usable sha256 line for $ASSET; refusing"
+      got="$(sha256_of "$ARCHIVE")"
+      if [[ "$got" != "$signed_digest" ]]; then
+        refuse "sha256 mismatch for $ASSET: the signed SHA256SUMS reports $signed_digest, the local archive is $got - refusing, nothing was installed and no unit or token was written"
+      fi
+      wz_ok "sha256 matches the signed SHA256SUMS ($signed_digest)"
+    else
+      wz_warn "publisher authenticity NOT verified for this local archive: only the manifest inside it is checked"
+    fi
   else
     ARCHIVE="$WORK/$ASSET"
+    if [[ "$SIGNED_REQUIRED" == 1 ]]; then
+      local sums_file="$WORK/SHA256SUMS.release" sig_file="$WORK/SHA256SUMS.sig"
+      wz_info "GET $SUMS_URL"
+      curl -fSL --proto '=https' -o "$sums_file" "$SUMS_URL" \
+        || refuse "download failed: $SUMS_URL (the signed release manifest is required for $TAG)"
+      wz_info "GET $SUMS_SIG_URL"
+      curl -fSL --proto '=https' -o "$sig_file" "$SUMS_SIG_URL" \
+        || refuse "download failed: $SUMS_SIG_URL (the signed release manifest is required for $TAG)"
+      if ! verify_release_signature "$sums_file" "$sig_file"; then
+        sig_detail="$(tail -n 1 "$WORK/sigverify.log" 2>/dev/null || true)"
+        refuse "SHA256SUMS signature did not verify for release $TAG (${sig_detail:-ssh-keygen reported no detail}) - refusing, nothing was installed and no unit or token was written"
+      fi
+      wz_ok "SHA256SUMS signature verified ($SIGNER_IDENTITY)"
+      signed_digest="$(signed_digest_of "$sums_file" "$ASSET")"
+      [[ "$signed_digest" =~ ^[0-9a-f]{64}$ ]] \
+        || refuse "signed SHA256SUMS for release $TAG has no usable sha256 line for $ASSET; refusing"
+      if [[ "$signed_digest" != "$EXPECT_SHA256" ]]; then
+        refuse "sha256 mismatch for $ASSET: the signed SHA256SUMS reports $signed_digest, the release API reports $EXPECT_SHA256 - refusing, nothing was installed and no unit or token was written"
+      fi
+      wz_ok "signed SHA256SUMS agrees with the release digest ($EXPECT_SHA256)"
+    fi
     wz_info "GET $DOWNLOAD_URL"
     curl -fSL --proto '=https' -o "$ARCHIVE" "$DOWNLOAD_URL" \
       || refuse "download failed: $DOWNLOAD_URL"
@@ -1293,11 +1462,16 @@ run_uninstall() {
 
 # --- main -------------------------------------------------------------------
 ARCHIVE_PATH=''
+ARCHIVE_SUMS_PATH=''
+ARCHIVE_SIG_PATH=''
 PIN=''
 BIND=''
 FRESH=0
 TAG=''
 DOWNLOAD_URL=''
+SUMS_URL=''
+SUMS_SIG_URL=''
+SIGNED_REQUIRED=0
 EXPECT_SHA256=''
 ASSET_SIZE=0
 ARCHIVE=''
@@ -1318,6 +1492,16 @@ while (( $# )); do
       ARCHIVE_PATH="$2"; shift 2 ;;
     --archive=*)
       ARCHIVE_PATH="${1#*=}"; shift ;;
+    --archive-sums)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "$PROG: --archive-sums needs a path to the release SHA256SUMS file" >&2; exit 2; }
+      ARCHIVE_SUMS_PATH="$2"; shift 2 ;;
+    --archive-sums=*)
+      ARCHIVE_SUMS_PATH="${1#*=}"; shift ;;
+    --archive-sig)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "$PROG: --archive-sig needs a path to SHA256SUMS.sig" >&2; exit 2; }
+      ARCHIVE_SIG_PATH="$2"; shift 2 ;;
+    --archive-sig=*)
+      ARCHIVE_SIG_PATH="${1#*=}"; shift ;;
     --platform)
       [[ $# -ge 2 && -n "$2" ]] || { echo "$PROG: --platform needs linux or macos" >&2; exit 2; }
       PLATFORM_FORCE="$2"; shift 2 ;;
@@ -1339,8 +1523,12 @@ done
   || { echo "$PROG: --version '$PIN' is not a plain release tag" >&2; exit 2; }
 [[ -z "$ARCHIVE_PATH" || -z "$PIN" ]] \
   || { echo "$PROG: --archive installs a local tarball and --version pins a release on the network; use one" >&2; exit 2; }
-if [[ "$ACTION" == uninstall && ( -n "$ARCHIVE_PATH" || -n "$PIN" ) ]]; then
-  echo "$PROG: --uninstall removes an installed agent and needs no download; drop --archive/--version" >&2
+if [[ -n "$ARCHIVE_SUMS_PATH" || -n "$ARCHIVE_SIG_PATH" ]]; then
+  [[ -n "$ARCHIVE_PATH" && -n "$ARCHIVE_SUMS_PATH" && -n "$ARCHIVE_SIG_PATH" ]] \
+    || { echo "$PROG: --archive-sums/--archive-sig verify a --archive tarball offline; give --archive, --archive-sums and --archive-sig together" >&2; exit 2; }
+fi
+if [[ "$ACTION" == uninstall && ( -n "$ARCHIVE_PATH" || -n "$PIN" || -n "$ARCHIVE_SUMS_PATH" || -n "$ARCHIVE_SIG_PATH" ) ]]; then
+  echo "$PROG: --uninstall removes an installed agent and needs no download; drop --archive/--version/--archive-sums/--archive-sig" >&2
   exit 2
 fi
 

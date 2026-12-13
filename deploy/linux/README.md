@@ -275,16 +275,36 @@ process table decoded from the protobuf reply, and one process-detail frame.
 Containers have no driver, so a GPU count there is not evidence; the script's
 optional `EBBTOP_SMOKE_HOST_GPU=1` stage checks GPU collection on the host.
 
-## Integrity is not authenticity — known gap
+## Integrity is not authenticity — signed manifests (Gap 5)
 
 `SHA256SUMS` travels **inside** the archive it describes. It proves that the
 bytes were not corrupted or edited after packaging; it does **not** prove who
 produced them. A tampered archive can ship a matching, self-consistent
-`SHA256SUMS`. The checks above make a modified member or a repacked archive fail
-closed, but only an independently trusted publisher identity (a signature or a
-manifest fetched over an authenticated channel) turns integrity into
-**authenticity**. How users obtain and verify the manifest is a publication gate
-that is **not** solved here; until it is, treat the archive as unauthenticated.
+`SHA256SUMS`.
+
+The bootstrap installer closes this for signed releases: it downloads the
+release-level `SHA256SUMS` with its detached offline-maintainer Ed25519
+signature (`SHA256SUMS.sig`, namespace
+`ebbtop-release@ebbwater.github.io`), verifies it with the stock
+`ssh-keygen -Y verify` against the public key pinned in
+`ebbtop-install.sh`, and refuses unless the signed digest for the archive
+equals both the GitHub API digest and the downloaded bytes. A compromised
+release entry can serve a matching digest; it cannot forge the signature
+(the key never enters CI — see `deploy/release/sign-sums.sh` and
+`docs/SIGNING.md`). Missing verifier, missing/invalid signature, or a
+signed/API digest disagreement all refuse fail-closed, before the archive
+is downloaded. Releases below `MIN_SIGNED_TAG` predate signing and install
+with a warning only.
+
+Status: model implemented, **key ceremony pending** — the pinned key is a
+marked `REPLACE AT KEY CEREMONY` placeholder (fingerprint TBD in
+`docs/SIGNING.md`) and must be replaced, together with `MIN_SIGNED_TAG`,
+before the first signed release is tagged. A bare `--archive` tarball
+remains publisher-unverified (inner manifest only); verify it offline with
+`--archive-sums`/`--archive-sig`, or manually per `docs/SIGNING.md`. The
+`curl | bash` one-liner itself is trust-on-first-use over HTTPS — fetch a
+trusted installer copy (repo at the tag) for the signature check to anchor
+on.
 
 ## Building and testing the package
 

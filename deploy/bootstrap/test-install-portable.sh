@@ -245,6 +245,25 @@ printf '%s\n' "$url" >> "$STATE/curl.urls"
 case "$url" in
   */releases/latest) body="$STATE/api-latest.json" ;;
   */releases/tags/*) body="$STATE/api-tag-${url##*/}.json" ;;
+  *"/SHA256SUMS.sig")
+    # Gap 5 fixture: generate + sign the sums for the staged download-body
+    # with the harness fixture key ($STATE/../fixture-key, in $WORK temp).
+    body="$STATE/release-sums.sig"
+    if [ ! -f "$body" ]; then
+      d="$( (sha256sum "$STATE/download-body" 2>/dev/null || shasum -a 256 "$STATE/download-body") | cut -d' ' -f1)"
+      printf '%s  ebbtop-agent-macos-arm64.tar.gz\n' "$d" > "$STATE/release-sums"
+      ssh-keygen -Y sign -f "$STATE/../fixture-key" \
+          -n ebbtop-release@ebbwater.github.io "$STATE/release-sums" >/dev/null 2>&1
+    fi ;;
+  */SHA256SUMS)
+    body="$STATE/release-sums"
+    if [ ! -f "$body" ]; then
+      d="$( (sha256sum "$STATE/download-body" 2>/dev/null || shasum -a 256 "$STATE/download-body") | cut -d' ' -f1)"
+      printf '%s  ebbtop-agent-macos-arm64.tar.gz\n' "$d" > "$STATE/release-sums"
+      rm -f "$STATE/release-sums.sig"
+      ssh-keygen -Y sign -f "$STATE/../fixture-key" \
+          -n ebbtop-release@ebbwater.github.io "$STATE/release-sums" >/dev/null 2>&1
+    fi ;;
   */releases/download/*) body="$STATE/download-body" ;;
   *) echo "curl: (22) 404" >&2; exit 22 ;;
 esac
@@ -381,6 +400,20 @@ JSON
     },
 $asset
     {
+      "name": "SHA256SUMS",
+      "id": 6,
+      "state": "uploaded",
+      "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "browser_download_url": "https://github.com/Ebbwater/ebbtop/releases/download/$tag/SHA256SUMS"
+    },
+    {
+      "name": "SHA256SUMS.sig",
+      "id": 7,
+      "state": "uploaded",
+      "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "browser_download_url": "https://github.com/Ebbwater/ebbtop/releases/download/$tag/SHA256SUMS.sig"
+    },
+    {
       "name": "EbbTop-Windows-x64.zip",
       "id": 1,
       "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
@@ -422,6 +455,21 @@ for member in install-agent.sh ebbtop-agent.plist; do
   fi
 done
 GOOD_SHA="$(pkg_digest "$GOOD_PKG")"
+
+# Gap 5 fixture signing key: throwaway keypair in $WORK temp (removed by the
+# EXIT trap), pubkey sed-substituted into a COPY of the installer. From here
+# on $SCRIPT names the copy; the shipped file keeps its PLACEHOLDER pin.
+command -v ssh-keygen >/dev/null 2>&1 \
+  || { echo "setup: ssh-keygen is required for the signed-manifest cases" >&2; exit 1; }
+FIXTURE_KEY="$WORK/fixture-key"
+ssh-keygen -q -t ed25519 -N '' -C ebbtop-fixture -f "$FIXTURE_KEY"
+FIXTURE_PUB="$(awk '{print $1, $2}' "$FIXTURE_KEY.pub")"
+FIXTURE_SIGNERS="ebbtop-release@ebbwater.github.io namespaces=\"ebbtop-release@ebbwater.github.io\" $FIXTURE_PUB"
+FIXTURE_SCRIPT="$WORK/ebbtop-install-fixture.sh"
+sed -e "s|^RELEASE_SIGNERS=.*|RELEASE_SIGNERS='$FIXTURE_SIGNERS'|" \
+    -e "s|^MIN_SIGNED_TAG=.*|MIN_SIGNED_TAG='v0.0.0'|" "$SCRIPT" > "$FIXTURE_SCRIPT"
+grep -qF "$FIXTURE_PUB" "$FIXTURE_SCRIPT" || { echo "setup: fixture pubkey substitution failed" >&2; exit 1; }
+SCRIPT="$FIXTURE_SCRIPT"
 
 # --- drivers ----------------------------------------------------------------
 # new_case <name> -> sets CASE, CASE_HOME, CASE_WORK, clears the stub state.
@@ -626,6 +674,8 @@ case_fresh_install() {
     fail "$name" "the installer probed loopback on a tailnet-bound install"; return
   fi
 
+  grep -qF 'SHA256SUMS signature verified (ebbtop-release@ebbwater.github.io)' "$out" \
+    || { fail "$name" "the macOS path did not verify the signed SHA256SUMS: $(tail -8 "$out")"; return; }
   grep -qF 'address    ws://100.64.0.5:45976/ws' "$out" \
     || { fail "$name" "the pairing address is not the tailnet bind: $(grep 'address' "$out" | head -1)"; return; }
   grep -qF 'authenticated probe of the running agent: probe: ok' "$out" \
@@ -742,6 +792,7 @@ case_failed_upgrade_rollback() {
   make_mac_pkg "$bad" 0.3.1-not-serving "$MAC_INSTALLER" "$MAC_PLIST" "$WORK/mac-stage-bad" "candidate 0.3.1"
   make_mac_api "$STUB_STATE/api-latest.json" v0.3.1 "$(pkg_digest "$bad")"
   cp "$bad" "$STUB_STATE/download-body"
+  rm -f "$STUB_STATE/release-sums" "$STUB_STATE/release-sums.sig"  # candidate bytes: regenerate the signed fixture sums
 
   out="$WORK/rb2.out"; rc=0
   run_script "$(command -v bash)" "$out" --yes || rc=$?
@@ -784,6 +835,7 @@ case_activation_failure() {
   make_mac_pkg "$unbootable" 0.3.1-refuse-boot "$MAC_INSTALLER" "$MAC_PLIST" "$WORK/mac-stage-unbootable"
   make_mac_api "$STUB_STATE/api-latest.json" v0.3.1 "$(pkg_digest "$unbootable")"
   cp "$unbootable" "$STUB_STATE/download-body"
+  rm -f "$STUB_STATE/release-sums" "$STUB_STATE/release-sums.sig"  # candidate bytes: regenerate the signed fixture sums
 
   out="$WORK/act2.out"; rc=0
   run_script "$(command -v bash)" "$out" --yes || rc=$?

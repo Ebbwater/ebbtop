@@ -287,6 +287,22 @@ install -m 644 "$WACK" "$OUT/wack-report.xml"
     ebbtop-install.sh "EbbTop-${VERSION}-x64.msix" > SHA256SUMS )
 ( cd "$OUT" && sha256sum --strict --quiet -c SHA256SUMS )
 
+# Gap 5: the detached maintainer signature over this SHA256SUMS
+# (deploy/release/sign-sums.sh) is produced OFFLINE, after assembly, and
+# merged into dist/release by the publish job -- assemble.sh never holds a
+# signing key and never touches CI credentials. An externally produced
+# SHA256SUMS.sig already present in $OUT (e.g. a local assemble over
+# identical bytes) is accepted as-is and left untouched: the sums bytes
+# above are deterministic for a given asset set, so a pre-existing sig
+# over them stays valid. Its absence is fine here (unsigned local
+# assembly for rehearsal) but NOT at publish: required_assets.py check
+# without --allow-missing-sig, and the publish job's merge step, fail.
+if [[ -f "$OUT/SHA256SUMS.sig" ]]; then
+  log "externally produced SHA256SUMS.sig accepted in $OUT (offline maintainer signature; verified at publish/install time, never here)"
+else
+  log "no SHA256SUMS.sig yet: unsigned assembly (local rehearsal only -- the publish path requires the offline signature, see docs/SIGNING.md)"
+fi
+
 log "asset set in $OUT"
 ls -l "$OUT"
 log "manifest:"
