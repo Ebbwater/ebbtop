@@ -88,6 +88,24 @@ pub struct GpuMetrics {
     /// payload (without the field) still decodes.
     #[serde(default)]
     pub temperature_c: Option<f32>,
+    /// ebbtop: agent-side device index (NVML index; 0 from single-GPU
+    /// paths). Defaults to 0 so an older agent's payload (without the
+    /// field) still decodes as the first GPU.
+    #[serde(default)]
+    pub index: u32,
+}
+
+impl GpuMetrics {
+    /// History key for this GPU: `"{index}:{name}"`. Two identical-model
+    /// GPUs share a name but never an index, so keying on the name alone
+    /// would merge their rings (see `history.rs`); the index keeps them
+    /// apart while the name keeps a device whose index is reused by a
+    /// different model from inheriting the old model's history. Shared
+    /// by `history.rs` (insertion) and the GUI (lookup) so the two
+    /// cannot drift.
+    pub fn history_key(&self) -> String {
+        format!("{}:{}", self.index, self.name)
+    }
 }
 
 /// ebbtop: cumulative bytes since boot for one whole disk.
@@ -709,6 +727,31 @@ mod tests {
             r#""gpus":[{"name":"NVIDIA GeForce GTX 1650","utilization_gpu_pct":37,"mem_used_bytes":1,"mem_total_bytes":2}]}"#);
         let m = decode_metrics(Frame::Text(&without)).unwrap();
         assert_eq!(m.gpus.unwrap()[0].temperature_c, None);
+    }
+
+    /// Multi-GPU: `index` is additive like `temperature_c`. An older agent
+    /// omits it and the GPU decodes as index 0 (the first GPU, the only one
+    /// such an agent reports); a multi-GPU agent supplies distinct indices
+    /// for identical-model devices, and `history_key` keeps them apart.
+    #[test]
+    fn gpu_metrics_index_is_additive_and_keys_history() {
+        let without = METRICS.replace(r#""gpus":null}"#,
+            r#""gpus":[{"name":"NVIDIA GeForce GTX 1650","utilization_gpu_pct":37,"mem_used_bytes":1,"mem_total_bytes":2}]}"#);
+        let m = decode_metrics(Frame::Text(&without)).unwrap();
+        let g = &m.gpus.as_ref().unwrap()[0];
+        assert_eq!(g.index, 0);
+        assert_eq!(g.history_key(), "0:NVIDIA GeForce GTX 1650");
+
+        let with = METRICS.replace(r#""gpus":null}"#,
+            r#""gpus":[{"name":"NVIDIA GeForce RTX 4070","utilization_gpu_pct":10,"mem_used_bytes":1,"mem_total_bytes":2,"temperature_c":40.0,"index":0},{"name":"NVIDIA GeForce RTX 4070","utilization_gpu_pct":90,"mem_used_bytes":2,"mem_total_bytes":2,"temperature_c":70.0,"index":1}]}"#);
+        let m = decode_metrics(Frame::Text(&with)).unwrap();
+        let gpus = m.gpus.as_ref().unwrap();
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[1].index, 1);
+        assert_eq!(gpus[0].history_key(), "0:NVIDIA GeForce RTX 4070");
+        assert_eq!(gpus[1].history_key(), "1:NVIDIA GeForce RTX 4070");
+        assert_ne!(gpus[0].history_key(), gpus[1].history_key());
     }
 
     #[test]
