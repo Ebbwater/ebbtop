@@ -170,12 +170,28 @@ bash ./install-agent.sh --uninstall --purge    # also delete the token and the p
 `--uninstall` stops and disables the unit, removes the unit file, the installed
 binary and its `.bak`, and leaves `~/services/ebbtop-agent` in place:
 `agent.env`, `ebbtop.token` and the pairing state are kept byte-identical, so the
-next install reuses them and clients keep working.
+next install reuses them and clients keep working. Keeping the pairing state on a
+plain uninstall is deliberate: enrolled (read-only) clients survive it exactly as
+the operator token does. There is no clients-only deletion — revoking enrolled
+clients without losing the operator token means deleting `pairing.json` and
+`clients.json` from the state directory by hand; `--purge` is the
+credential-removal operation.
+
+A fresh install pins `EBBTOP_STATE_DIR=<state directory>` into `agent.env`, so the
+unit (`EnvironmentFile`), a plain-shell `--pair` (which prints the state directory
+it wrote to) and the running daemon all resolve the same `pairing.json` /
+`clients.json` location, and the daemon logs its resolved state directory at
+startup. An existing `agent.env` is still never rewritten, so hosts installed
+before the pin keep resolving by the `EBBTOP_STATE_DIR`-else-`$HOME` fallback.
 
 `--purge` deletes that directory as well — token, environment file and pairing
 state — after which enrolled clients lose access. When `EBBTOP_STATE_DIR` points
 somewhere else (the agent's `--pair` and `/pair` honour it), `--purge` deletes
-only `pairing.json` and `clients.json` there and touches no other file.
+only `pairing.json` and `clients.json` there and touches no other file. The
+purge-time resolution is, in order: `EBBTOP_STATE_DIR` in the uninstaller's own
+environment, then the last plain `EBBTOP_STATE_DIR` line in `agent.env`, then the
+default state directory; the `plan:` line names the resolved directory whenever
+it differs from `~/services/ebbtop-agent`.
 
 Both modes count what they act on and never print a token, a pairing code or any
 file content:

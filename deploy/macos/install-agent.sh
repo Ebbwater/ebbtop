@@ -617,11 +617,43 @@ status_agent() {
 }
 
 # --- uninstall --------------------------------------------------------------
-uninstall_agent() {
-  local purge="$1" tok_present=0 pair_present=0
+# Resolved pairing-state directory: this process's EBBTOP_STATE_DIR (which
+# is also $SVC here), then the last plain EBBTOP_STATE_DIR line in agent.env
+# (the fresh-install pin; the agent applies the last assignment), then $SVC.
+# Read line by line, never sourced/eval'd; quoted or escaped values are not
+# plain assignments and are ignored, as an empty value is. Bash 3.2-safe.
+pairing_dir() {
+  local dir="" line key value
+  if [[ -n "${EBBTOP_STATE_DIR:-}" ]]; then
+    printf '%s\n' "$EBBTOP_STATE_DIR"
+    return 0
+  fi
+  if [[ -f "$ENVFILE" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:blank:]]*}"}"
+      [[ -z "$line" ]] && continue
+      case "$line" in '#'*) continue ;; ';'*) continue ;; esac
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"
+      key="${key%"${key##*[![:blank:]]}"}"
+      [[ "$key" == EBBTOP_STATE_DIR ]] || continue
+      value="${line#*=}"
+      value="${value#"${value%%[![:blank:]]*}"}"
+      value="${value%"${value##*[![:blank:]]}"}"
+      case "$value" in ''|*\"*|*\'*|*\\*) continue ;; esac
+      dir="$value"
+    done < "$ENVFILE"
+  fi
+  printf '%s\n' "${dir:-$SVC}"
+}
 
+uninstall_agent() {
+  local purge="$1" tok_present=0 pair_present=0 pdir pair_file
+
+  pdir="$(pairing_dir)"
   [[ -f "$TOKENFILE" ]] && tok_present=1
-  [[ -f "$SVC/pairing.json" || -f "$SVC/clients.json" ]] && pair_present=1
+  if [[ -f "$pdir/pairing.json" || -f "$pdir/clients.json" ]]; then pair_present=1; fi
 
   if [[ ! -f "$PLIST" && ! -f "$BIN" && "$tok_present" -eq 0 ]]; then
     echo "nothing to remove on this host (no $PLIST, no $BIN, no token)"
@@ -634,13 +666,24 @@ uninstall_agent() {
   echo "pairing: $pair_present state file(s) present"
   if (( purge )); then
     echo "plan: bootout the LaunchAgent, remove the plist and the binary, then delete $SVC (the token and pairing state go with it; enrolled clients lose access)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      echo "plan: pairing state resolved in $pdir: only pairing.json/clients.json are deleted there"
+    fi
   else
     echo "plan: bootout the LaunchAgent, remove the plist and the binary; keep $SVC (token, bind address and pairing state)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      echo "plan: pairing state in $pdir is also kept"
+    fi
   fi
 
   unload_agent
   rm -f -- "$PLIST" "$BIN" "$BAK"
   if (( purge )); then
+    if [[ "$pdir" != "$SVC" ]]; then
+      for pair_file in pairing.json clients.json; do
+        if [[ -f "$pdir/$pair_file" ]]; then rm -f -- "$pdir/$pair_file"; fi
+      done
+    fi
     rm -rf -- "$SVC"
   fi
 

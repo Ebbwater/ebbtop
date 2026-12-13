@@ -244,6 +244,8 @@ case_no_toolchain() {
   grep -qF "$tok" "$out" && fail "$name" "installer printed the token"
   grep -qx "EBBTOP_BIND=100.64.0.5" "$FIXHOME/services/ebbtop-agent/agent.env" \
     || fail "$name" "agent.env does not carry the configured bind address"
+  grep -qx "EBBTOP_STATE_DIR=$FIXHOME/services/ebbtop-agent" "$FIXHOME/services/ebbtop-agent/agent.env" \
+    || fail "$name" "a fresh agent.env does not pin EBBTOP_STATE_DIR to the state directory (pairing state would resolve by HOME fallback)"
   grep -q '^commit=' "$pkg/BUILD" || fail "$name" "BUILD does not record the commit"
   grep -q '^version=' "$pkg/BUILD" || fail "$name" "BUILD does not record the version"
   ( PATH=/usr/bin:/bin; command -v cargo >/dev/null && exit 1 || exit 0 ) \
@@ -518,13 +520,17 @@ case_rollback() {
 # ===========================================================================
 BASE_COMMIT=cba41e6ca3a989d234a3ea16723c69b5cf17331e
 
-masked_snapshot() { # $1 = home; token values are masked, everything else raw
+masked_snapshot() { # $1 = home; token values are masked, everything else raw.
+  # The EBBTOP_STATE_DIR pin line is excluded from agent.env's masked hash:
+  # the candidate writes it and the base does not, by design (its presence
+  # is asserted directly by the no-toolchain and purge cases).
   local h="$1" f
-  ( cd "$h" && find . -mindepth 1 -printf '%y %m %s %P\n' | LC_ALL=C sort )
+  ( cd "$h" && find . -mindepth 1 -printf '%y %m %s %P\n' | LC_ALL=C sort \
+      | sed -E 's#^f ([0-9]+) [0-9]+ (services/ebbtop-agent/agent\.env)$#f \1 <size> \2#' )
   ( cd "$h" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do
       case "$f" in
         ./services/ebbtop-agent/agent.env|./services/ebbtop-agent/ebbtop.token)
-          printf '%s %s\n' "$f" "$(sed -E 's/[0-9a-f]{64}/<token>/g' "$f" | sha256sum | cut -d' ' -f1)" ;;
+          printf '%s %s\n' "$f" "$(sed -E 's/[0-9a-f]{64}/<token>/g; /^EBBTOP_STATE_DIR=/d' "$f" | sha256sum | cut -d' ' -f1)" ;;
         *)
           printf '%s %s\n' "$f" "$(sha256sum < "$f" | cut -d' ' -f1)" ;;
       esac
@@ -1119,7 +1125,37 @@ case_pairing_and_purge() {
   grep -q '135791\|beefcafe' "$out" && fail uninstall-state "--purge printed pairing state content"
   note "EBBTOP_STATE_DIR override: the two pairing files deleted, an unrelated file in that directory kept"
 
-  pass uninstall-state "uninstall removes the unit and the binary and keeps the token and the pairing state untouched; only --uninstall --purge deletes them (pairing.json and clients.json in the default and in an overridden EBBTOP_STATE_DIR), counting files and never printing their contents"
+  # --- EBBTOP_STATE_DIR only in agent.env: --purge resolves the pin itself,
+  #     with no shell variable, and still deletes only the two pairing files
+  #     there. The appended line also pins last-assignment-wins over the
+  #     fresh-install pin the installer wrote.
+  new_home purge-pin
+  set_addr 100.64.0.5
+  run_installer "$WORK/pkg-pair" --prebuilt > "$WORK/purge-pin-install.out" 2>&1 \
+    || fail uninstall-state "install before the agent.env-pin purge failed: $(cat "$WORK/purge-pin-install.out")"
+  svc="$FIXHOME/services/ebbtop-agent"
+  grep -qx "EBBTOP_STATE_DIR=$svc" "$svc/agent.env" \
+    || fail uninstall-state "fresh install did not pin EBBTOP_STATE_DIR=$svc into agent.env"
+  mkdir -p "$FIXHOME/pinned-state"
+  printf '%s\n' "$code_sentinel"   > "$FIXHOME/pinned-state/pairing.json"
+  printf '%s\n' "$client_sentinel" > "$FIXHOME/pinned-state/clients.json"
+  printf 'unrelated\n' > "$FIXHOME/pinned-state/keepme.txt"
+  printf 'EBBTOP_STATE_DIR=%s\n' "$FIXHOME/pinned-state" >> "$svc/agent.env"
+  set_addr ""
+  run_installer "$WORK/pkg-pair" --uninstall --purge > "$out" 2>&1 \
+    || fail uninstall-state "uninstall --purge with an agent.env-only pin failed: $(cat "$out")"
+  [[ ! -e "$FIXHOME/pinned-state/pairing.json" ]] || fail uninstall-state "pairing.json survived --purge under the agent.env pin"
+  [[ ! -e "$FIXHOME/pinned-state/clients.json" ]] || fail uninstall-state "clients.json survived --purge under the agent.env pin"
+  [[ -f "$FIXHOME/pinned-state/keepme.txt" ]] || fail uninstall-state "--purge deleted an unrelated file in the pinned state dir"
+  [[ ! -e "$svc" ]] || fail uninstall-state "the service directory survived --purge with an agent.env pin"
+  grep -q 'pairing: 2 state file(s) deleted' "$out" \
+    || fail uninstall-state "an agent.env-pinned state dir was not counted as 2 deleted pairing files: $(cat "$out")"
+  grep -qF "pairing state resolved in $FIXHOME/pinned-state" "$out" \
+    || fail uninstall-state "the plan line did not name the pinned state dir: $(cat "$out")"
+  grep -q '135791\|beefcafe' "$out" && fail uninstall-state "--purge printed pairing state content"
+  note "agent.env-only pin: --purge resolves it with no shell variable, deletes only the two pairing files there, and the plan line names the dir"
+
+  pass uninstall-state "uninstall removes the unit and the binary and keeps the token and the pairing state untouched; only --uninstall --purge deletes them (pairing.json and clients.json in the default, in a shell-overridden EBBTOP_STATE_DIR, and in an agent.env-pinned one), counting files and never printing their contents"
 }
 
 case_no_toolchain

@@ -993,9 +993,42 @@ ebb_uninstall_loaded() { # <launchd label>  (macOS only)
   launchctl print "gui/$(id -u)/$1" >/dev/null 2>&1
 }
 
-ebb_pairing_files() { # <state dir> — the enrolled-client files, EBBTOP_STATE_DIR moves them
-  local dir="$1" f
-  [[ -n "${EBBTOP_STATE_DIR:-}" ]] && dir="$EBBTOP_STATE_DIR"
+ebb_pairing_dir() { # resolved pairing-state dir: shell env, then the last
+  # plain EBBTOP_STATE_DIR line in $SVC/agent.env (the fresh-install pin;
+  # systemd/the agent apply the last assignment), then $SVC. Read line by
+  # line, never sourced/eval'd; quoted or escaped values are not plain
+  # assignments and are ignored, as an empty value is. Bash 3.2-safe.
+  local dir="" line key value envfile="$SVC/agent.env"
+  if [[ -n "${EBBTOP_STATE_DIR:-}" ]]; then
+    printf '%s\n' "$EBBTOP_STATE_DIR"
+    return 0
+  fi
+  if [[ -n "${ENVFILE:-}" ]]; then envfile="$ENVFILE"; fi
+  if [[ -f "$envfile" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:blank:]]*}"}"
+      [[ -z "$line" ]] && continue
+      case "$line" in '#'*) continue ;; ';'*) continue ;; esac
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"
+      key="${key%"${key##*[![:blank:]]}"}"
+      [[ "$key" == EBBTOP_STATE_DIR ]] || continue
+      value="${line#*=}"
+      value="${value#"${value%%[![:blank:]]*}"}"
+      value="${value%"${value##*[![:blank:]]}"}"
+      case "$value" in ''|*\"*|*\'*|*\\*) continue ;; esac
+      dir="$value"
+    done < "$envfile"
+  fi
+  printf '%s\n' "${dir:-$SVC}"
+  return 0
+}
+
+ebb_pairing_files() { # <state dir, advisory> — the enrolled-client files in
+  # the resolved pairing dir (ebb_pairing_dir); EBBTOP_STATE_DIR moves them
+  local dir f
+  dir="$(ebb_pairing_dir)"
   for f in pairing.json clients.json; do
     [[ -f "$dir/$f" ]] && printf '%s\n' "$dir/$f"
   done
@@ -1011,12 +1044,13 @@ ebb_collect_pairs() { # <state dir> <array-name>
 }
 
 uninstall_linux() {
-  local purge="$1" unit old_unit bin st en listen
+  local purge="$1" unit old_unit bin st en listen pdir
   unit="$HOME/.config/systemd/user/ebbtop-agent.service"
   old_unit="$HOME/.config/systemd/user/kmon-agent.service"
   bin="$SVC/bin/ebbtop-agent"
+  pdir="$(ebb_pairing_dir)"
   local -a pairs=()
-  ebb_collect_pairs "$SVC" pairs
+  ebb_collect_pairs "$pdir" pairs
 
   if [[ ! -e "$unit" && ! -e "$old_unit" && ! -e "$bin" && ! -f "$TOKENFILE" \
         && ! -f "$SVC/kmon.token" && ${#pairs[@]} -eq 0 ]]; then
@@ -1029,8 +1063,14 @@ uninstall_linux() {
   wz_kv pairing "${#pairs[@]} state file(s) present"
   if [[ "$purge" == 1 ]]; then
     wz_note "plan: stop and disable the unit, remove the unit file and the binary, then delete $SVC and the pairing state (the token goes with it; clients lose access)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      wz_note "plan: pairing state resolved in $pdir: only pairing.json/clients.json are deleted there"
+    fi
   else
     wz_note "plan: stop and disable the unit, remove the unit file and the binary; keep $SVC (token, settings and pairing state)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      wz_note "plan: pairing state in $pdir is also kept"
+    fi
   fi
   if [[ "${WZ_DRY:-0}" == 1 ]]; then
     wz_note "dry run: nothing changed"
@@ -1066,12 +1106,13 @@ uninstall_linux() {
 }
 
 uninstall_macos() {
-  local purge="$1" plist bin label i
+  local purge="$1" plist bin label i pdir
   plist="$HOME/Library/LaunchAgents/com.ebbwater.ebbtop-agent.plist"
   label="com.ebbwater.ebbtop-agent"
   bin="$SVC/bin/ebbtop-agent"
+  pdir="$(ebb_pairing_dir)"
   local -a pairs=()
-  ebb_collect_pairs "$SVC" pairs
+  ebb_collect_pairs "$pdir" pairs
 
   if [[ ! -f "$plist" && ! -e "$bin" && ! -f "$TOKENFILE" && ${#pairs[@]} -eq 0 ]]; then
     wz_info "nothing to remove on this host (no $plist, no $bin, no token or pairing state)"
@@ -1083,8 +1124,14 @@ uninstall_macos() {
   wz_kv pairing "${#pairs[@]} state file(s) present"
   if [[ "$purge" == 1 ]]; then
     wz_note "plan: bootout the LaunchAgent, remove the plist and the binary, then delete $SVC (the token and pairing state go with it; enrolled clients lose access)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      wz_note "plan: pairing state resolved in $pdir: only pairing.json/clients.json are deleted there"
+    fi
   else
     wz_note "plan: bootout the LaunchAgent, remove the plist and the binary; keep $SVC (token, bind address and pairing state)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      wz_note "plan: pairing state in $pdir is also kept"
+    fi
   fi
   if [[ "${WZ_DRY:-0}" == 1 ]]; then
     wz_note "dry run: nothing changed"
