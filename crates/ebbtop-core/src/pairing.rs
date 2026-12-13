@@ -132,7 +132,8 @@ pub fn is_private_source(ip: IpAddr) -> bool {
 
 /// Digits in a pairing code. The agent mints exactly six; anything else
 /// never reaches the network, so a typo cannot spend one of the five
-/// attempts the host allows before it cancels the code.
+/// wrong guesses the host allows per source address before locking
+/// that address out for this code.
 pub const PAIR_CODE_DIGITS: usize = 6;
 
 /// Largest datagram a discovery reply may be. The responder's reply is a
