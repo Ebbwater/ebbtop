@@ -623,8 +623,9 @@ strings! {
     // NVML v1 `used` includes the driver-reserved pool, so it can read
     // higher than nvidia-smi's "Used" (which excludes it) and matches btop;
     // the value itself is unchanged, only its definition is explained here.
-    // zh strings are DRAFTS pending native-speaker confirmation per
-    // `docs/l10n-scope.md` — owner hold, do not merge until confirmed.
+    // zh strings reviewed 2026-12-13 by the DeepSeek reviewer proxy
+    // (owner-requested native-review proxy); a human native speaker has not
+    // yet confirmed them.
     HoverVram => (
         "NVML used memory including the driver-reserved pool. This can read higher than nvidia-smi's \"Used\", which excludes the reserved pool. It matches btop.",
         "NVML 已用显存，包括驱动程序保留的内存池。它的数值可能高于 nvidia-smi 的“Used”（不包括保留池），并与 btop 一致。",
