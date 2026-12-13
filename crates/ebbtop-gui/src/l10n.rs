@@ -830,9 +830,9 @@ strings! {
     ),
     PairInvalidCodeHeadline => ("Pairing code not accepted", "配对码未被接受", "配對碼未被接受"),
     PairInvalidCodeNextAction => (
-        "Re-type the six digits exactly as the agent host printed them. Five wrong guesses cancel the code: if you have already tried several, run `ebbtop-agent --pair` on the host for a new one.",
-        "请按代理主机打印的六位数字原样重新输入。猜错五次后配对码会作废：如果已经试过几次，请在主机上运行 `ebbtop-agent --pair` 获取新的配对码。",
-        "請按代理主機列印的六位數字原樣重新輸入。猜錯五次後配對碼會失效：如果已經試過幾次，請在主機上執行 `ebbtop-agent --pair` 取得新的配對碼。"
+        "Re-type the six digits exactly as the agent host printed them. Five wrong guesses from this address lock this address out for that code (the code itself stays valid for other addresses): if you have already tried several, wait for the code to expire or run `ebbtop-agent --pair` on the host for a new one.",
+        "请按代理主机打印的六位数字原样重新输入。同一地址猜错五次后，该地址将被锁定而无法再试此配对码（配对码本身对其他地址仍有效）：如果已经试过几次，请等待配对码过期，或在主机上运行 `ebbtop-agent --pair` 获取新的配对码。",
+        "請按代理主機列印的六位數字原樣重新輸入。同一位址猜錯五次後，該位址將被鎖定而無法再試此配對碼（配對碼本身對其他位址仍有效）：如果已經試過幾次，請等待配對碼過期，或在主機上執行 `ebbtop-agent --pair` 取得新的配對碼。"
     ),
     PairExpiredCodeHeadline => ("Pairing code expired", "配对码已过期", "配對碼已過期"),
     PairExpiredCodeNextAction => (
@@ -842,9 +842,19 @@ strings! {
     ),
     PairLockedOutHeadline => ("Too many wrong codes", "配对码错误次数过多", "配對碼錯誤次數過多"),
     PairLockedOutNextAction => (
-        "The host cancelled that code after five wrong guesses (the deliberate brute-force limit). Run `ebbtop-agent --pair` on the agent host for a new code.",
-        "猜错五次后主机会作废该配对码（这是有意设置的防暴力破解限制）。请在代理主机上运行 `ebbtop-agent --pair` 获取新配对码。",
-        "猜錯五次後主機會作廢該配對碼（這是刻意設定的防暴力破解限制）。請在代理主機上執行 `ebbtop-agent --pair` 取得新配對碼。"
+        "This address has used its five tries for that code, so the host refuses further attempts from here (the deliberate brute-force limit); the code itself may still work from another address or device. Wait for it to expire, pair from another address, or run `ebbtop-agent --pair` on the agent host for a new code.",
+        "该地址针对此配对码的五次尝试已用完，主机将拒绝该地址的后续尝试（这是有意的防暴力破解限制）；配对码本身可能仍可从其他地址或设备使用。请等待其过期、从其他地址配对，或在代理主机上运行 `ebbtop-agent --pair` 获取新的配对码。",
+        "該位址針對此配對碼的五次嘗試已用完，主機將拒絕該位址的後續嘗試（這是有意的防暴力破解限制）；配對碼本身可能仍可從其他位址或裝置使用。請等待其過期、從其他位址配對，或在代理主機上執行 `ebbtop-agent --pair` 取得新的配對碼。"
+    ),
+    PairRateLimitedHeadline => (
+        "Host asked to slow down",
+        "主机要求放慢请求速度",
+        "主機要求放慢請求速度"
+    ),
+    PairRateLimitedNextAction => (
+        "Wait a few seconds, then enter the same code again. The host limits how often pairing requests can arrive; nothing is wrong with the code itself.",
+        "请等待几秒钟，然后再次输入同一个配对码。主机限制了配对请求的频率；配对码本身没有问题。",
+        "請等待幾秒鐘，然後再次輸入同一個配對碼。主機限制了配對請求的頻率；配對碼本身沒有問題。"
     ),
     PairBadRequestHeadline => (
         "The host did not understand the pairing request",
@@ -997,6 +1007,7 @@ pub fn pair_failure_keys(kind: ebbtop_core::pairing::PairFailure) -> (Key, Key) 
         P::InvalidCode => (Key::PairInvalidCodeHeadline, Key::PairInvalidCodeNextAction),
         P::ExpiredCode => (Key::PairExpiredCodeHeadline, Key::PairExpiredCodeNextAction),
         P::LockedOut => (Key::PairLockedOutHeadline, Key::PairLockedOutNextAction),
+        P::RateLimited => (Key::PairRateLimitedHeadline, Key::PairRateLimitedNextAction),
         P::BadRequest => (Key::PairBadRequestHeadline, Key::PairBadRequestNextAction),
         P::Unreachable => (Key::PairUnreachableHeadline, Key::PairUnreachableNextAction),
         P::Timeout => (Key::PairTimeoutHeadline, Key::PairTimeoutNextAction),
