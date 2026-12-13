@@ -17,6 +17,8 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{MissedTickBehavior, timeout};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{Request, header};
 
 /// Inbound message cap for the client's WebSocket. Real agent frames are
 /// 10-100 KB compressed (inflate is capped at 32 MiB in `wire`), and the
@@ -298,16 +300,49 @@ pub fn token_warning(cleaned: &str) -> Option<String> {
     }
 }
 
-/// Build the connect URL with the token as a query parameter (agent contract).
-/// The base is normalized first (see [`normalize_base_url`]), so a bare
-/// hostname works everywhere a full URL does.
-pub fn connect_url(base: &str, token: Option<&str>) -> anyhow::Result<url::Url> {
+/// Build the connect URL. The base is normalized first (see
+/// [`normalize_base_url`]), so a bare hostname works everywhere a full URL
+/// does.
+///
+/// The `token` argument is retained for source compatibility but is
+/// deliberately **not** placed in the URL: since Tier A the credential
+/// travels in the `Authorization: Bearer` handshake header (see
+/// `connect_request`), never in the query string. Any `token` pair already
+/// present in a pasted base URL is stripped, so this URL is safe to log or
+/// echo and cannot trip the agent's carrier-conflict refusal. Callers that
+/// connect must use [`connect_request`]; this function only normalizes.
+pub fn connect_url(base: &str, _token: Option<&str>) -> anyhow::Result<url::Url> {
     let normalized = normalize_base_url(base)?;
     let mut u = url::Url::parse(&normalized)?;
-    if let Some(t) = token.filter(|t| !t.is_empty()) {
-        u.query_pairs_mut().append_pair("token", t);
+    if u.query().is_some() {
+        let kept: Vec<(String, String)> = u
+            .query_pairs()
+            .filter(|(k, _)| k != "token")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        u.set_query(None);
+        for (k, v) in &kept {
+            u.query_pairs_mut().append_pair(k, v);
+        }
     }
     Ok(u)
+}
+
+/// Build the WebSocket handshake request: a normalized URL (never carrying
+/// the token) plus, when a token is present, an
+/// `Authorization: Bearer <token>` header. Converting the URL string via
+/// `IntoClientRequest` builds the same standard handshake headers the old
+/// `connect_async(url.as_str())` path built; only the credential carrier
+/// changes. A token that is not a valid header value (e.g. contains CR/LF)
+/// fails here, before any socket is opened.
+fn connect_request(base: &str, token: Option<&str>) -> anyhow::Result<Request<()>> {
+    let url = connect_url(base, None)?;
+    let mut req = url.as_str().into_client_request()?;
+    if let Some(t) = token.filter(|t| !t.is_empty()) {
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {t}").parse()?);
+    }
+    Ok(req)
 }
 
 /// One-shot connection check: connect, fetch one metrics snapshot, close.
@@ -324,10 +359,10 @@ pub async fn probe_once(
     deadline: Duration,
 ) -> Result<ProbeOk, String> {
     let r: anyhow::Result<ProbeOk> = async {
-        let url = connect_url(base, token)?;
+        let req = connect_request(base, token)?;
         let (mut ws, _) = timeout(
             deadline,
-            tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config()), false),
+            tokio_tungstenite::connect_async_with_config(req, Some(ws_config()), false),
         )
         .await
         .map_err(|_| anyhow::anyhow!("connect timed out"))??;
@@ -617,10 +652,10 @@ async fn session<F: FnMut(Event)>(
     got_data: &mut bool,
     kill_rx: Option<&mut UnboundedReceiver<KillJob>>,
 ) -> anyhow::Result<()> {
-    let url = connect_url(&cfg.url, cfg.token.as_deref())?;
+    let req = connect_request(&cfg.url, cfg.token.as_deref())?;
     let (mut ws, _) = timeout(
         cfg.connect_timeout,
-        tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config()), false),
+        tokio_tungstenite::connect_async_with_config(req, Some(ws_config()), false),
     )
     .await
     .map_err(|_| anyhow::anyhow!("connect timed out"))??;
@@ -981,14 +1016,52 @@ mod tests {
     }
 
     #[test]
-    fn token_is_query_encoded() {
+    fn token_is_not_carried_in_connect_url() {
+        // Tier A: the URL never carries the token, whatever the caller passes.
         let u = connect_url("ws://h:1/ws", Some("a b&c")).unwrap();
-        assert_eq!(u.as_str(), "ws://h:1/ws?token=a+b%26c");
+        assert_eq!(u.as_str(), "ws://h:1/ws");
         assert_eq!(
             connect_url("ws://h:1/ws", None).unwrap().as_str(),
             "ws://h:1/ws"
         );
         assert!(connect_url("http://h/ws", None).is_err());
+    }
+
+    #[test]
+    fn connect_url_strips_a_pasted_query_token() {
+        // A pasted `?token=` in the base must not reintroduce the query
+        // carrier (and must not trip the agent's conflict rule); other
+        // query pairs are preserved.
+        let u = connect_url("ws://h:1/ws?token=old-secret&x=1", Some("old-secret")).unwrap();
+        assert_eq!(u.as_str(), "ws://h:1/ws?x=1");
+        assert!(!u.as_str().contains("old-secret"));
+        let u = connect_url("ws://h:1/ws?token=only", None).unwrap();
+        assert_eq!(u.as_str(), "ws://h:1/ws");
+    }
+
+    #[test]
+    fn connect_request_carries_the_token_in_the_header_not_the_url() {
+        let req = connect_request("ws://h:1/ws", Some("a b&c")).unwrap();
+        assert_eq!(req.uri().to_string(), "ws://h:1/ws");
+        assert!(!req.uri().to_string().contains("a+b%26c"));
+        assert_eq!(
+            req.headers().get(header::AUTHORIZATION).unwrap(),
+            "Bearer a b&c"
+        );
+
+        for token in [None, Some("")] {
+            let req = connect_request("ws://h:1/ws", token).unwrap();
+            assert_eq!(req.uri().to_string(), "ws://h:1/ws");
+            assert!(req.headers().get(header::AUTHORIZATION).is_none());
+        }
+
+        // A pasted query token is stripped even when a header token is sent.
+        let req = connect_request("ws://h:1/ws?token=pasted", Some("header-tok")).unwrap();
+        assert_eq!(req.uri().to_string(), "ws://h:1/ws");
+        assert_eq!(
+            req.headers().get(header::AUTHORIZATION).unwrap(),
+            "Bearer header-tok"
+        );
     }
 
     #[test]
@@ -1021,7 +1094,7 @@ mod tests {
     #[test]
     fn connect_url_accepts_bare_host() {
         let u = connect_url("myserver", Some("t")).unwrap();
-        assert_eq!(u.as_str(), "ws://myserver:45976/ws?token=t");
+        assert_eq!(u.as_str(), "ws://myserver:45976/ws");
     }
 
     #[test]
