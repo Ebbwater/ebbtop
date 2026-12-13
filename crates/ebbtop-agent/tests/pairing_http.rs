@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const MANUAL_TOKEN: &str = "manual-operator-token-for-tests";
 
@@ -274,6 +275,39 @@ async fn ws_connect(
     ws
 }
 
+/// Connect with explicit carriers: `auth` is the raw `Authorization` header
+/// value, `query` the raw `?token=` value. The query form stays the helper
+/// above (`ws_connect`); this exists to pin the Tier A carrier rules.
+async fn ws_connect_carriers(
+    addr: SocketAddr,
+    auth: Option<&str>,
+    query: Option<&str>,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+    let url = match query {
+        Some(t) => format!("ws://{addr}/ws?token={t}"),
+        None => format!("ws://{addr}/ws"),
+    };
+    let mut req = url.as_str().into_client_request().unwrap();
+    if let Some(a) = auth {
+        req.headers_mut()
+            .insert("Authorization", a.parse().unwrap());
+    }
+    let (ws, _resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws
+}
+
+/// A refused carrier completes the upgrade then closes (never a 401): the
+/// first read is a Close, EOF, or the deadline — never a data frame.
+async fn assert_closed(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) {
+    let got = timeout(Duration::from_secs(3), ws.next()).await;
+    assert!(
+        matches!(got, Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Err(_)),
+        "refused carrier must not keep the connection: {got:?}"
+    );
+}
+
 /// Read one frame within a short deadline.
 async fn next_frame(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
@@ -352,6 +386,147 @@ async fn a_wrong_or_missing_token_is_closed() {
     assert!(
         matches!(got, Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Err(_)),
         "missing token must not keep the connection: {got:?}"
+    );
+}
+
+// ---- Tier A carriers: header first, query fallback for one release -------
+
+#[tokio::test]
+async fn header_manual_token_keeps_full_scope() {
+    let h = start().await;
+    let auth = format!("Bearer {MANUAL_TOKEN}");
+    let mut ws = ws_connect_carriers(h.addr, Some(&auth), None).await;
+    ws.send(Message::Text("get_metrics".into())).await.unwrap();
+    assert!(next_frame(&mut ws).await.is_some(), "no metrics reply");
+    // Full scope, as with the query carrier: a malformed kill reaches the
+    // kill handler instead of a scope refusal.
+    ws.send(Message::Text("kill".into())).await.unwrap();
+    let m = next_frame(&mut ws).await.expect("no kill reply");
+    let Message::Text(t) = m else {
+        panic!("kill reply must be text")
+    };
+    assert!(t.contains("bad request grammar"), "{t}");
+}
+
+#[tokio::test]
+async fn header_issued_token_authenticates_but_cannot_kill() {
+    let h = start().await;
+    let rec = h.state.pairing.issue(Some("laptop")).unwrap();
+    let auth = format!("Bearer {}", rec.token);
+    let mut ws = ws_connect_carriers(h.addr, Some(&auth), None).await;
+    ws.send(Message::Text("get_metrics".into())).await.unwrap();
+    assert!(
+        next_frame(&mut ws).await.is_some(),
+        "issued header token must reach metrics"
+    );
+    ws.send(Message::Text("kill:1:0:TERM".into()))
+        .await
+        .unwrap();
+    let m = next_frame(&mut ws).await.expect("no kill reply");
+    let Message::Text(t) = m else {
+        panic!("kill reply must be text")
+    };
+    let v = json(&t);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "read-only token scope");
+}
+
+#[tokio::test]
+async fn core_probe_once_authenticates_by_header() {
+    // The production core client (ebbtop-probe / GUI path) against the real
+    // router: its credential must arrive as a header, since it no longer
+    // puts one in the URL.
+    let h = start().await;
+    let base = format!("ws://{}/ws", h.addr);
+    let ok = ebbtop_core::client::probe_once(&base, Some(MANUAL_TOKEN), Duration::from_secs(5))
+        .await
+        .expect("core probe_once must authenticate against the real agent");
+    assert_eq!(ok.hostname, h.state.hostname);
+}
+
+#[tokio::test]
+async fn query_fallback_still_authenticates_for_one_release() {
+    // FALLBACK (remove with Step 7, after the cockpit-360 pin bump): an old
+    // client carrying only `?token=` keeps working against this agent.
+    let h = start().await;
+    let rec = h.state.pairing.issue(Some("laptop")).unwrap();
+
+    let mut ws = ws_connect_carriers(h.addr, None, Some(MANUAL_TOKEN)).await;
+    ws.send(Message::Text("get_metrics".into())).await.unwrap();
+    assert!(
+        next_frame(&mut ws).await.is_some(),
+        "query manual token refused"
+    );
+
+    let mut ws = ws_connect_carriers(h.addr, None, Some(&rec.token)).await;
+    ws.send(Message::Text("get_metrics".into())).await.unwrap();
+    assert!(
+        next_frame(&mut ws).await.is_some(),
+        "query issued token refused"
+    );
+}
+
+#[tokio::test]
+async fn equal_header_and_query_carriers_are_accepted() {
+    let h = start().await;
+    let auth = format!("Bearer {MANUAL_TOKEN}");
+    let mut ws = ws_connect_carriers(h.addr, Some(&auth), Some(MANUAL_TOKEN)).await;
+    ws.send(Message::Text("get_metrics".into())).await.unwrap();
+    assert!(
+        next_frame(&mut ws).await.is_some(),
+        "equal carriers refused"
+    );
+}
+
+#[tokio::test]
+async fn differing_header_and_query_carriers_are_rejected_both_ways() {
+    let h = start().await;
+    let rec = h.state.pairing.issue(Some("laptop")).unwrap();
+
+    // Valid header + wrong query: refused, the header does not win silently.
+    let auth = format!("Bearer {MANUAL_TOKEN}");
+    let mut ws = ws_connect_carriers(h.addr, Some(&auth), Some("definitely-wrong")).await;
+    assert_closed(&mut ws).await;
+
+    // Wrong header + valid query: refused, no fallback to the query.
+    let mut ws =
+        ws_connect_carriers(h.addr, Some("Bearer definitely-wrong"), Some(MANUAL_TOKEN)).await;
+    assert_closed(&mut ws).await;
+
+    // Read-only header + operator query must not upgrade scope.
+    let auth = format!("Bearer {}", rec.token);
+    let mut ws = ws_connect_carriers(h.addr, Some(&auth), Some(MANUAL_TOKEN)).await;
+    assert_closed(&mut ws).await;
+}
+
+#[tokio::test]
+async fn malformed_header_is_rejected_even_with_a_valid_query() {
+    let h = start().await;
+    for bad in [
+        format!("Token {MANUAL_TOKEN}"),
+        "Bearer".to_string(),
+        "Bearer ".to_string(),
+        format!("Basic {MANUAL_TOKEN}"),
+    ] {
+        let mut ws = ws_connect_carriers(h.addr, Some(&bad), Some(MANUAL_TOKEN)).await;
+        assert_closed(&mut ws).await;
+    }
+}
+
+#[tokio::test]
+async fn wrong_header_token_is_closed_and_lowercase_bearer_is_accepted() {
+    let h = start().await;
+
+    let mut ws = ws_connect_carriers(h.addr, Some("Bearer definitely-wrong"), None).await;
+    assert_closed(&mut ws).await;
+
+    // Scheme comparison is case-insensitive, as on `/agent-upgrade`.
+    let auth = format!("bearer {MANUAL_TOKEN}");
+    let mut ws = ws_connect_carriers(h.addr, Some(&auth), None).await;
+    ws.send(Message::Text("get_metrics".into())).await.unwrap();
+    assert!(
+        next_frame(&mut ws).await.is_some(),
+        "lowercase bearer refused"
     );
 }
 

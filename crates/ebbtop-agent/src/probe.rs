@@ -15,8 +15,9 @@
 //! already links.
 //!
 //! The token is read from a file or `EBBTOP_TOKEN`, never from argv, and it
-//! is sent in the request line of a loopback/TCP connection — exactly what
-//! the desktop client does. Nothing here prints the token.
+//! is sent as the `Authorization: Bearer` handshake header of a
+//! loopback/TCP connection — exactly what the desktop client does since
+//! Tier A. Nothing here prints the token.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -236,6 +237,38 @@ pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
+/// The WebSocket upgrade request bytes. The token travels in the
+/// `Authorization: Bearer` handshake header, never in the request path.
+/// A token containing CR/LF is refused before any network I/O: spliced raw
+/// into a hand-written handshake it would be header injection, and the
+/// refusal names no token material.
+pub fn handshake_request(addr: &str, token: Option<&str>) -> Result<String, String> {
+    let auth = match token.filter(|t| !t.is_empty()) {
+        Some(t) => {
+            if t.contains('\r') || t.contains('\n') {
+                return Err(
+                    "token contains a newline; refusing to send it in a handshake header".into(),
+                );
+            }
+            format!("Authorization: Bearer {t}\r\n")
+        }
+        None => String::new(),
+    };
+    // A fixed, well-formed key: the response is checked against it, so a
+    // wrong Accept header (a proxy, a different server) is a refusal.
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    Ok(format!(
+        "GET /ws HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         {auth}\
+         \r\n"
+    ))
+}
+
 /// One probe. Blocking; the caller runs it on a thread that does not serve
 /// anything (the binary only reaches this from `--probe`).
 pub fn run(cfg: &ProbeConfig) -> ProbeOutcome {
@@ -250,19 +283,10 @@ pub fn run(cfg: &ProbeConfig) -> ProbeOutcome {
     // A fixed, well-formed key: the response is checked against it, so a
     // wrong Accept header (a proxy, a different server) is a refusal.
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
-    let path = match cfg.token.as_deref() {
-        Some(t) if !t.is_empty() => format!("/ws?token={t}"),
-        _ => "/ws".to_string(),
+    let req = match handshake_request(&addr, cfg.token.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return ProbeOutcome::Failed(e),
     };
-    let req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: {addr}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         \r\n"
-    );
     if let Err(e) = stream.write_all(req.as_bytes()) {
         return ProbeOutcome::Failed(format!("write handshake: {e}"));
     }
@@ -499,6 +523,31 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
+    }
+
+    #[test]
+    fn handshake_request_carries_the_token_in_the_header_not_the_path() {
+        let req = handshake_request("127.0.0.1:45976", Some("supersecret")).unwrap();
+        assert!(req.starts_with("GET /ws HTTP/1.1\r\n"), "{req:?}");
+        assert!(!req.contains("?token="), "{req:?}");
+        assert!(
+            req.contains("Authorization: Bearer supersecret\r\n"),
+            "{req:?}"
+        );
+        assert!(req.ends_with("\r\n\r\n"), "{req:?}");
+
+        for token in [None, Some("")] {
+            let req = handshake_request("127.0.0.1:45976", token).unwrap();
+            assert!(req.starts_with("GET /ws HTTP/1.1\r\n"), "{req:?}");
+            assert!(!req.contains("Authorization"), "{req:?}");
+        }
+
+        // CR/LF in a token is header injection into a hand-written request:
+        // refused before any I/O, and the refusal echoes no token material.
+        let err = handshake_request("127.0.0.1:45976", Some("bad\r\nInjected: x"))
+            .expect_err("CRLF token must be refused");
+        assert!(!err.contains("bad"), "{err}");
+        assert!(!err.contains("Injected"), "{err}");
     }
 
     #[test]
