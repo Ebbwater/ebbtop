@@ -221,6 +221,24 @@ static TEMP: crate::state::TtlCell<Option<f32>> = crate::state::TtlCell::new();
 static GPUS: crate::state::TtlCell<Option<Vec<crate::gpu::GpuMetrics>>> =
     crate::state::TtlCell::new();
 
+/// WS1: a negative GPU probe result is re-tried after this long, so a
+/// driver loaded after agent start (or a matching userspace library
+/// installed after a driver upgrade, without a reboot) is picked up
+/// without restarting the agent. The worker applies its own backoff
+/// on top (see `gpu::probe_backoff`).
+const GPU_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a GPU collect is due: always when a GPU was present (the
+/// 1.5s TTL cell above governs the actual rate) or never probed, and
+/// once `GPU_REPROBE_INTERVAL` has elapsed since the last negative
+/// probe. Pure so the gate tests without sleeping.
+fn gpu_probe_due(checked: bool, present: bool, elapsed: Option<Duration>) -> bool {
+    if present || !checked {
+        return true;
+    }
+    elapsed.is_none_or(|e| e >= GPU_REPROBE_INTERVAL)
+}
+
 // Gate on `state.components` refreshes (hwmon scans). Both
 // collect_fast_metrics and collect_disks need fresh sensor values; without
 // this they each paid the hwmon syscall cost on their own cadence. 1s keeps
@@ -415,26 +433,30 @@ pub async fn collect_fast_metrics(state: &AppState) -> Metrics {
         cache.infos.clone()
     };
 
-    // GPUs: negative-probe cache short-circuits GPU-less hosts; otherwise the
-    // TTL cache answers, and only a stale miss reaches the worker thread.
-    let gpus = if !gpu_enabled()
-        || (state.gpu_checked.load(std::sync::atomic::Ordering::Acquire)
-            && !state.gpu_present.load(std::sync::atomic::Ordering::Relaxed))
-    {
+    // GPUs: the negative-probe cache short-circuits GPU-less hosts only
+    // until GPU_REPROBE_INTERVAL elapses (WS1); otherwise the TTL cache
+    // answers, and only a stale miss reaches the worker thread. Every
+    // due collect re-stamps the flags unconditionally, so a GPU that
+    // appears later flips gpu_present back to true.
+    let gpu_elapsed = state.gpu_last_probe.lock().await.elapsed();
+    let gpu_due = gpu_probe_due(
+        state.gpu_checked.load(std::sync::atomic::Ordering::Acquire),
+        state.gpu_present.load(std::sync::atomic::Ordering::Relaxed),
+        Some(gpu_elapsed),
+    );
+    let gpus = if !gpu_enabled() || !gpu_due {
         None
     } else if let Some(cached) = GPUS.get_fresh(TTL) {
         cached
     } else {
         let v = collect_all_gpus().await;
-        // First probe records presence; subsequent calls rely on the flags.
-        if !state
+        state
             .gpu_checked
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            state
-                .gpu_present
-                .store(v.is_some(), std::sync::atomic::Ordering::Release);
-        }
+            .store(true, std::sync::atomic::Ordering::Release);
+        state
+            .gpu_present
+            .store(v.is_some(), std::sync::atomic::Ordering::Release);
+        *state.gpu_last_probe.lock().await = std::time::Instant::now();
         GPUS.set(v.clone());
         v
     };
@@ -2181,5 +2203,22 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
             rows[0].io_read_bps, None,
             "a priming pass yields no rates to stamp"
         );
+    }
+
+    /// WS1: the negative GPU cache expires after GPU_REPROBE_INTERVAL,
+    /// never-probed and present always collect, and an unknown stamp
+    /// counts as due. Fabricated durations: no sleeping.
+    #[test]
+    fn gpu_probe_due_uses_reprobe_interval() {
+        let fresh = Duration::from_secs(59);
+        let stale = Duration::from_secs(60);
+        assert!(gpu_probe_due(false, false, Some(Duration::ZERO)));
+        assert!(gpu_probe_due(false, false, None));
+        assert!(!gpu_probe_due(true, false, Some(fresh)));
+        assert!(gpu_probe_due(true, false, Some(stale)));
+        assert!(gpu_probe_due(true, false, Some(Duration::from_secs(3600))));
+        assert!(gpu_probe_due(true, false, None));
+        assert!(gpu_probe_due(true, true, Some(Duration::ZERO)));
+        assert!(gpu_probe_due(false, true, Some(Duration::ZERO)));
     }
 }

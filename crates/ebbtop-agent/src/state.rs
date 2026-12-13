@@ -89,9 +89,13 @@ pub struct AppState {
     /// Serialises `/agent-upgrade` requests so two pushes cannot both stage
     /// and both start a unit.
     pub upgrade_lock: Arc<tokio::sync::Mutex<()>>,
-    // GPU negative cache (probe once). gpu_checked=true after first attempt; gpu_present reflects result.
+    // GPU negative cache (WS1: time-aware, re-probed via
+    // `metrics::gpu_probe_due`). gpu_checked=true after first attempt;
+    // gpu_present reflects the last due probe; gpu_last_probe stamps it
+    // (io_last precedent below).
     pub gpu_checked: Arc<AtomicBool>,
     pub gpu_present: Arc<AtomicBool>,
+    pub gpu_last_probe: Arc<Mutex<Instant>>,
 
     // Lightweight on-demand caches (TTL based) to cap CPU under bursty polling.
     pub cache_metrics: Arc<Mutex<CacheEntry<crate::types::Metrics>>>,
@@ -248,6 +252,7 @@ impl AppState {
             upgrade_lock: Arc::new(tokio::sync::Mutex::new(())),
             gpu_checked: Arc::new(AtomicBool::new(false)),
             gpu_present: Arc::new(AtomicBool::new(false)),
+            gpu_last_probe: Arc::new(Mutex::new(Instant::now())),
             cache_metrics: Arc::new(Mutex::new(CacheEntry::new())),
             cache_disks: Arc::new(Mutex::new(CacheEntry::new())),
             cache_processes: Arc::new(Mutex::new(CacheEntry::new())),

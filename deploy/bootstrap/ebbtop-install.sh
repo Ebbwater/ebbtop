@@ -468,6 +468,81 @@ show_state() {
   fi
 }
 
+# WS1: warn-only NVIDIA driver/library agreement note. Never refuses:
+# a host with no NVIDIA device at all installs and monitors normally,
+# it just has no GPU panel. EBBTOP_NVML_SYS_VERSION_FILE and
+# EBBTOP_NVML_LIB_ROOT are fixture seams (deploy/linux/
+# test-install-latest.sh); production defaults are
+# /sys/module/nvidia/version and the system library directories the
+# agent's own auto-discovery scans. The same wording lives in
+# deploy/install-agent.sh (gpu_note). Bash 3.2 rules apply (see the
+# header): no arrays, no mapfile.
+nvidia_note() {
+  local kfile="${EBBTOP_NVML_SYS_VERSION_FILE:-/sys/module/nvidia/version}"
+  local libroot="${EBBTOP_NVML_LIB_ROOT:-}"
+  local kernel="" installed="" pin="" pinbase="" note="" level=ok
+  local have_kernel_lib=0 have_any=0 pinned_match=0
+  local patterns="" cand="" base="" suffix="" target="" tsuffix=""
+  if [[ -r "$kfile" ]]; then
+    kernel="$(head -n 1 "$kfile" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [[ -f "$ENVFILE" ]]; then
+    pin="$(grep -m1 '^EBBTOP_AGENT_NVML_LIB=' "$ENVFILE" 2>/dev/null | cut -d= -f2- || true)"
+  fi
+  pinbase="${pin##*/}"
+  if [[ -n "$libroot" ]]; then
+    patterns="$libroot/libnvidia-ml.so.* $libroot/*/libnvidia-ml.so.* $libroot/*/*/libnvidia-ml.so.*"
+  else
+    patterns="/usr/lib/libnvidia-ml.so.* /usr/lib/*/libnvidia-ml.so.* /usr/lib/*/*/libnvidia-ml.so.* /usr/lib64/libnvidia-ml.so.* /usr/lib64/*/libnvidia-ml.so.* /usr/local/lib/libnvidia-ml.so.* /usr/local/lib64/libnvidia-ml.so.* /usr/lib/nvidia/libnvidia-ml.so.* /lib/libnvidia-ml.so.* /lib/*/libnvidia-ml.so.* /lib64/libnvidia-ml.so.*"
+  fi
+  for cand in $patterns; do
+    [[ -e "$cand" ]] || continue
+    case "$cand" in */stubs/*) continue ;; esac
+    base="${cand##*/}"
+    suffix="${base#libnvidia-ml.so.}"
+    [[ "$suffix" != "$base" ]] || continue
+    if [[ "$suffix" == "1" ]]; then
+      target="$(readlink "$cand" 2>/dev/null || true)"
+      tsuffix="${target##*/}"
+      tsuffix="${tsuffix#libnvidia-ml.so.}"
+      if [[ "$tsuffix" != "1" && "$tsuffix" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then installed="$tsuffix"; fi
+      continue
+    fi
+    [[ "$suffix" =~ ^[0-9]+(\.[0-9]+)*$ ]] || continue
+    have_any=1
+    if [[ "$suffix" == "$kernel" ]]; then have_kernel_lib=1; fi
+    # "installed" is the soname-resolved version when the .so.1
+    # symlink was seen; otherwise the first versioned file found.
+    if [[ -z "$installed" ]]; then installed="$suffix"; fi
+  done
+  if [[ -n "$kernel" && -n "$pin" && -e "$pin" && "$pinbase" == "libnvidia-ml.so.$kernel" ]]; then
+    have_kernel_lib=1; pinned_match=1; have_any=1
+  elif [[ -n "$pin" && -e "$pin" ]]; then
+    have_any=1
+  fi
+  if [[ -z "$kernel" ]]; then
+    if (( have_any )) || [[ -n "$installed" ]]; then
+      note="userspace NVIDIA library installed (${installed:-unknown}) but no kernel module is loaded: GPU panel empty until a driver loads"; level=warn
+    else
+      note="no NVIDIA kernel module or userspace library found: GPU panel empty, other metrics unaffected"; level=info
+    fi
+  elif (( pinned_match )); then
+    note="NVIDIA driver $kernel matches pinned libnvidia-ml.so.$kernel"
+  elif (( have_kernel_lib )) && [[ "$installed" == "$kernel" ]]; then
+    note="NVIDIA driver $kernel matches libnvidia-ml.so.$kernel on disk"
+  elif (( have_kernel_lib )); then
+    note="driver/library mismatch (kernel $kernel, installed ${installed:-unknown}) but libnvidia-ml.so.$kernel is on disk and the agent auto-discovery will use it"; level=warn
+  else
+    note="driver/library mismatch (kernel $kernel, installed ${installed:-unknown}) and no userspace library matches the loaded module: GPU metrics need a reboot or a matching driver package; agent monitoring is unaffected"; level=warn
+  fi
+  case "$level" in
+    warn) wz_warn "$note" ;;
+    info) wz_info "$note" ;;
+    *)    wz_ok "$note" ;;
+  esac
+  return 0
+}
+
 # --- preflight --------------------------------------------------------------
 preflight_linux() {
   local arch glib
@@ -490,6 +565,9 @@ preflight_linux() {
     refuse "no systemd user manager: $RUNTIME_DIR/systemd is missing, so 'systemctl --user' cannot run (enable a user session or run this on a host with systemd)"
   fi
   wz_ok "systemd user manager"
+
+  # WS1: advisory only (see nvidia_note) -- never refuses the install.
+  nvidia_note
 }
 
 preflight_macos() {
@@ -815,7 +893,7 @@ run_packaged_installer() {
 
 # --- verify and report ------------------------------------------------------
 verify_and_report_linux() {
-  local state listen linger ver commit floor pair_addr problems=0
+  local state listen linger gpu ver commit floor pair_addr problems=0
   ver="$(sed -n 's/^version=//p' "$PKG/BUILD" | head -n 1)"
   commit="$(sed -n 's/^commit=//p' "$PKG/BUILD" | head -n 1)"
   floor="$(sed -n 's/^glibc_floor=//p' "$PKG/BUILD" | head -n 1)"
@@ -842,6 +920,7 @@ verify_and_report_linux() {
   state="$(sed -n 's/^active: //p' "$WORK/install.log" | tail -n 1)"
   listen="$(sed -n 's/^listen: //p' "$WORK/install.log" | tail -n 1)"
   linger="$(sed -n 's/^linger: //p' "$WORK/install.log" | tail -n 1)"
+  gpu="$(sed -n 's/^gpu: //p' "$WORK/install.log" | tail -n 1)"
   [[ -n "$state" ]] || state="unknown"
   if [[ "$state" == active ]]; then
     wz_ok "ebbtop-agent.service is $state"
@@ -851,6 +930,7 @@ verify_and_report_linux() {
   fi
   if [[ -n "$listen" ]]; then wz_kv listen "$listen"; fi
   if [[ -n "$linger" ]]; then wz_kv linger "$linger"; fi
+  if [[ -n "$gpu" ]]; then wz_kv gpu "$gpu"; fi
   wz_kv package "${TAG:-local archive} version $ver${commit:+, commit ${commit:0:8}}${floor:+, glibc floor $floor}"
 
   if [[ -f "$TOKENFILE" ]]; then

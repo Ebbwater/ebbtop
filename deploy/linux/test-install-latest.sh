@@ -643,6 +643,85 @@ case_glibc_at_floor() {
 }
 
 # ===========================================================================
+# 5c. WS1 NVIDIA driver/library agreement is advisory only: matched,
+#     mismatch-with-matching-lib-on-disk, mismatch-without, and no
+#     NVIDIA at all must all pass preflight (dry-run) with one note.
+# ===========================================================================
+nvidia_fixture() { # $1 = label, $2 = kernel version ("" = absent), rest = lib versions on disk
+  local label="$1" kval="$2" first=""
+  shift 2
+  NVML_ROOT="$STATE/nvml-$label"
+  rm -rf -- "$NVML_ROOT"; mkdir -p "$NVML_ROOT"
+  NVML_KERNEL_FILE="$STATE/nvml-$label-kernel"
+  if [[ -n "$kval" ]]; then
+    printf '%s\n' "$kval" > "$NVML_KERNEL_FILE"
+  else
+    NVML_KERNEL_FILE="$STATE/nvml-$label-kernel-absent"
+  fi
+  local v
+  for v in "$@"; do
+    [[ -n "$first" ]] || first="$v"
+    : > "$NVML_ROOT/libnvidia-ml.so.$v"
+  done
+  if [[ -n "$first" ]]; then
+    ln -s "libnvidia-ml.so.$first" "$NVML_ROOT/libnvidia-ml.so.1"
+  fi
+}
+
+nvidia_case_setup() { # $1 = label; sets RUN_ENV from nvidia_fixture globals
+  new_home "$1"
+  make_api_json "$STATE/api-latest.json" v0.2.9 "$GOOD_SHA" full
+  cp "$GOOD_PKG" "$STATE/download-body"
+  RUN_ENV=("EBBTOP_NVML_SYS_VERSION_FILE=$NVML_KERNEL_FILE" "EBBTOP_NVML_LIB_ROOT=$NVML_ROOT")
+}
+
+nvidia_expect_note() { # $1 = case, $2 = out, $3 = expected substring, $4 = before-snapshot
+  local name="$1" out="$2" pattern="$3" before="$4" rc=0
+  run_wrapper "$out" --yes --dry-run || rc=$?
+  RUN_ENV=()
+  (( rc == 0 )) || fail "$name" "refused at preflight (rc=$rc): $(cat "$out")"
+  grep -qF -- "$pattern" "$out" || fail "$name" "note does not mention '$pattern': $(grep -E '^(   (ok|warn|info|fail)   )' "$out" || true)"
+  if grep -q '^   fail ' "$out"; then fail "$name" "preflight refused a host it must install: $(grep '^   fail ' "$out")"; fi
+  [[ "$(snapshot "$FIXHOME")" == "$before" ]] || fail "$name" "the fixture home changed"
+}
+
+case_nvidia_match() {
+  local name=nvidia-match out="$WORK/nvidia-match.out" before
+  nvidia_fixture match 595.91.07 595.91.07
+  nvidia_case_setup nvidia-match
+  before="$(snapshot "$FIXHOME")"
+  nvidia_expect_note "$name" "$out" "NVIDIA driver 595.91.07 matches libnvidia-ml.so.595.91.07 on disk" "$before"
+  pass "$name" "kernel 595.91.07 with matching userspace lib is reported ok at preflight and not refused"
+}
+
+case_nvidia_mismatch_found() {
+  local name=nvidia-mismatch-found out="$WORK/nvidia-found.out" before
+  nvidia_fixture found 595.91.07 580.196.07 595.91.07
+  nvidia_case_setup nvidia-found
+  before="$(snapshot "$FIXHOME")"
+  nvidia_expect_note "$name" "$out" "driver/library mismatch (kernel 595.91.07, installed 580.196.07) but libnvidia-ml.so.595.91.07 is on disk" "$before"
+  pass "$name" "mismatched soname with a matching versioned lib on disk warns (never refuses) and names auto-discovery"
+}
+
+case_nvidia_mismatch_missing() {
+  local name=nvidia-mismatch-missing out="$WORK/nvidia-missing.out" before
+  nvidia_fixture missing 595.91.07 580.196.07
+  nvidia_case_setup nvidia-missing
+  before="$(snapshot "$FIXHOME")"
+  nvidia_expect_note "$name" "$out" "driver/library mismatch (kernel 595.91.07, installed 580.196.07) and no userspace library matches the loaded module: GPU metrics need a reboot" "$before"
+  pass "$name" "mismatch with no matching userspace lib warns with the reboot requirement and still installs"
+}
+
+case_nvidia_absent() {
+  local name=nvidia-absent out="$WORK/nvidia-absent.out" before
+  nvidia_fixture absent ""
+  nvidia_case_setup nvidia-absent
+  before="$(snapshot "$FIXHOME")"
+  nvidia_expect_note "$name" "$out" "no NVIDIA kernel module or userspace library found: GPU panel empty, other metrics unaffected" "$before"
+  pass "$name" "a host with no NVIDIA at all passes preflight with an informational note"
+}
+
+# ===========================================================================
 # 6. --dry-run: the plan is printed, nothing is downloaded or written.
 # ===========================================================================
 case_dry_run() {
@@ -1177,6 +1256,10 @@ case_wrong_arch
 case_no_user_manager
 case_glibc_low
 case_glibc_at_floor
+case_nvidia_match
+case_nvidia_mismatch_found
+case_nvidia_mismatch_missing
+case_nvidia_absent
 case_dry_run
 case_version_pin
 case_offline_archive
