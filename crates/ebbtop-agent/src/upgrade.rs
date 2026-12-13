@@ -463,6 +463,35 @@ impl AcceptedReply {
     }
 }
 
+/// The `Authorization` header parsed as a Bearer credential. `Absent` and
+/// `Malformed` are distinguished because the WebSocket gate treats a present
+/// but malformed header as authoritative (its query fallback must not be
+/// consulted), while the upgrade endpoint refuses both identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bearer<'a> {
+    Absent,
+    Malformed,
+    Token(&'a str),
+}
+
+/// Parse `Authorization: Bearer <token>` exactly as the upgrade endpoint
+/// always has: first header value, scheme compared case-insensitively, token
+/// trimmed, empty token malformed. No token material is logged or echoed.
+pub fn bearer_token(headers: &HeaderMap) -> Bearer<'_> {
+    let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Bearer::Absent;
+    };
+    let (scheme, token) = raw.split_once(' ').unwrap_or((raw, ""));
+    let token = token.trim();
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return Bearer::Malformed;
+    }
+    Bearer::Token(token)
+}
+
 /// Handle one `POST /agent-upgrade`. Journals exactly one line per request,
 /// plus one line if the deferred start fails after the reply.
 pub async fn run(
@@ -498,17 +527,9 @@ async fn run_inner(
     // 1. Operator credential only, and only one that is not also a paired
     //    credential. The token is compared by the same constant-time helper
     //    the WebSocket gate uses and is never logged.
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    let Some(raw) = presented else {
+    let Bearer::Token(token) = bearer_token(headers) else {
         return Err(Refusal::BadHeader);
     };
-    let (scheme, token) = raw.split_once(' ').unwrap_or((raw, ""));
-    let token = token.trim();
-    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
-        return Err(Refusal::BadHeader);
-    }
     match state.authenticate_operator(Some(token)) {
         OperatorAuth::Operator => {}
         OperatorAuth::ReadOnly => return Err(Refusal::ReadOnly),

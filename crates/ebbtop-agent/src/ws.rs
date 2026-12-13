@@ -3,6 +3,7 @@
 use axum::{
     extract::ws::{Message, WebSocket},
     extract::{Query, State, WebSocketUpgrade},
+    http::HeaderMap,
     response::Response,
 };
 use flate2::{Compression, write::GzEncoder};
@@ -37,12 +38,18 @@ static COMPRESSION_CACHE: OnceCell<Mutex<CompressionCache>> = OnceCell::new();
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    // The operator's manual token keeps its original compare (see
-    // `AppState::authenticate`); a token issued by `/pair` is accepted from
-    // the same query parameter but only as read-only.
-    let Some(scope) = state.authenticate(q.get("token").map(String::as_str)) else {
+    // Tier A: the handshake `Authorization: Bearer` header is the carrier;
+    // the `?token=` query parameter remains as a one-release fallback for
+    // old clients (see `AppState::authenticate_carriers` for the conflict
+    // rule). The scope decision itself is unchanged, and a refusal keeps
+    // the original disposition: complete the upgrade, then close.
+    let Some(scope) = state.authenticate_carriers(
+        crate::upgrade::bearer_token(&headers),
+        q.get("token").map(String::as_str),
+    ) else {
         return ws.on_upgrade(|socket| async move {
             let _ = socket.close().await;
         });

@@ -181,10 +181,11 @@ async def one(request):
     # message that goes into the WebSocket frame below, and shadowing it would
     # send the handshake text as the request.
     http_head = (
-        "GET /ws?token=%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+        "Authorization: Bearer %s\r\n"
         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
         "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    ) % (token, port, key)
+    ) % (port, token, key)
     writer.write(http_head.encode())
     await writer.drain()
 

@@ -271,7 +271,7 @@ impl AppState {
     /// Decide what a connection may do, from the token it presented.
     ///
     /// The operator's manual token keeps exactly the behaviour it had before
-    /// P3a (`Some(expected)` and an equal query token) — but the compare is
+    /// P3a (`Some(expected)` and an equal presented token) — but the compare is
     /// length-independent constant time (the same helper `/pair` uses), so the
     /// network-facing gate does not leak a prefix match. The only addition is
     /// the enrollment store: a token issued through `/pair` authenticates as
@@ -293,6 +293,36 @@ impl AppState {
             // Tokenless (loopback-only, enforced at startup): read-only.
             (None, _) => Some(AuthScope::ReadOnly),
             _ => None,
+        }
+    }
+
+    /// Decide the WebSocket gate from the two credential carriers (Tier A).
+    ///
+    /// The handshake `Authorization: Bearer` header is authoritative; the
+    /// `?token=` query parameter is a one-release fallback for old clients,
+    /// consulted only when the header is absent. A present-but-malformed
+    /// header, or header and query tokens that differ, is refused without
+    /// trying the other carrier — trying both under `authenticate`'s
+    /// operator priority would let one carrier silently upgrade the scope
+    /// the other presented. Equal carriers accept. A tokenless agent keeps
+    /// its read-only-for-anyone behaviour before any conflict check.
+    /// Query fallback removal is a later release, sequenced after the
+    /// cockpit-360 `ebbtop-core` pin bump (see the WS4 report).
+    pub fn authenticate_carriers(
+        &self,
+        header: crate::upgrade::Bearer<'_>,
+        query: Option<&str>,
+    ) -> Option<AuthScope> {
+        if self.auth_token.is_none() {
+            return Some(AuthScope::ReadOnly);
+        }
+        match header {
+            crate::upgrade::Bearer::Malformed => None,
+            crate::upgrade::Bearer::Token(t) => match query {
+                Some(q) if !secret::constant_time_eq(t, q) => None,
+                _ => self.authenticate(Some(t)),
+            },
+            crate::upgrade::Bearer::Absent => self.authenticate(query),
         }
     }
 }
@@ -493,6 +523,82 @@ mod tests {
         assert_eq!(st.authenticate(Some("anything")), Some(AuthScope::ReadOnly));
         // The kill path is never reachable without a configured token.
         assert!(!st.authenticate(None).unwrap().allows_kill());
+    }
+
+    #[test]
+    fn carrier_resolution_prefers_the_header_and_never_tries_both() {
+        use crate::upgrade::Bearer;
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_pairing_dir(dir.path());
+        st.auth_token = Some("manual".into());
+        let rec = st.pairing.issue(Some("laptop")).unwrap();
+
+        // Header only: operator full, paired read-only (scope unchanged).
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Token("manual"), None),
+            Some(AuthScope::Full)
+        );
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Token(&rec.token), None),
+            Some(AuthScope::ReadOnly)
+        );
+        // Query fallback (one release): same decisions from the query alone.
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Absent, Some("manual")),
+            Some(AuthScope::Full)
+        );
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Absent, Some(&rec.token)),
+            Some(AuthScope::ReadOnly)
+        );
+        // Equal carriers accept; differing carriers are refused in both
+        // directions — never an operator upgrade via the other carrier.
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Token("manual"), Some("manual")),
+            Some(AuthScope::Full)
+        );
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Token("manual"), Some("wrong")),
+            None
+        );
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Token("wrong"), Some("manual")),
+            None
+        );
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Token(&rec.token), Some("manual")),
+            None
+        );
+        // A malformed header is authoritative: a valid query does not rescue it.
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Malformed, Some("manual")),
+            None
+        );
+        assert_eq!(st.authenticate_carriers(Bearer::Malformed, None), None);
+        // Neither carrier with a configured token refuses, as before.
+        assert_eq!(st.authenticate_carriers(Bearer::Absent, None), None);
+    }
+
+    #[test]
+    fn carrier_resolution_tokenless_shortcut_precedes_conflict() {
+        use crate::upgrade::Bearer;
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_pairing_dir(dir.path());
+        st.auth_token = None;
+        // Tokenless loopback behaviour is preserved exactly: read-only for
+        // any presentation, conflicting carriers included.
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Malformed, Some("anything")),
+            Some(AuthScope::ReadOnly)
+        );
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Token("a"), Some("b")),
+            Some(AuthScope::ReadOnly)
+        );
+        assert_eq!(
+            st.authenticate_carriers(Bearer::Absent, None),
+            Some(AuthScope::ReadOnly)
+        );
     }
 
     #[test]

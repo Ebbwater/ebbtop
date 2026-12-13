@@ -27,13 +27,17 @@ import time
 # ---- minimal WebSocket client (RFC 6455, text/binary, client-masked) ----
 
 class Ws:
-    def __init__(self, host, port, path, timeout=10.0):
+    def __init__(self, host, port, path, timeout=10.0, token=None):
+        if token and ("\r" in token or "\n" in token):
+            raise ValueError("token contains a newline; refusing header injection")
+        auth = f"Authorization: Bearer {token}\r\n" if token else ""
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.settimeout(timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         req = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
+            f"{auth}"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -215,7 +219,7 @@ def main():
         watch[int(pid)] = label or str(pid)
 
     out = open(args.out, "w") if args.out else None
-    ws = Ws(args.host, args.port, f"/ws?token={token}")
+    ws = Ws(args.host, args.port, "/ws", token=token)
     frames = []
     prev_sampled = None
     prev_writer = object()

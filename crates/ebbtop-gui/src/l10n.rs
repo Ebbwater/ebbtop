@@ -803,9 +803,9 @@ strings! {
     // Wording is kept to two short sentences per line: the wizard is a fixed
     // 560 pt window, so every extra clause is another wrapped row at 480x420.
     NetNoteTransport => (
-        "Plain ws:// with the token in the query string. No TLS in this build: the client and the agent both lack it, so wss:// cannot connect.",
-        "明文 ws://，令牌通过查询字符串发送。本构建没有 TLS：客户端与代理都没有，因此无法连接 wss://。",
-        "明文 ws://，權杖透過查詢字串傳送。本組建沒有 TLS：用戶端與代理程式都沒有，因此無法連線 wss://。"
+        "Plain ws:// with the token in the handshake Authorization header. No TLS in this build: the client and the agent both lack it, so wss:// cannot connect.",
+        "明文 ws://，令牌通过握手 Authorization 头发送。本构建没有 TLS：客户端与代理都没有，因此无法连接 wss://。",
+        "明文 ws://，權杖透過握手 Authorization 標頭傳送。本組建沒有 TLS：用戶端與代理程式都沒有，因此無法連線 wss://。"
     ),
     NetNotePrivate => (
         "A VPN or tailnet tunnel protects this; on a shared LAN (office, hotel, cafe) anyone on that segment can read the token and the pairing code.",

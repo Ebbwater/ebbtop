@@ -232,3 +232,23 @@ owner-signed `privacy.html`); it is not closed by this decision.
 Reviving bullets two and three requires a new owner decision
 reversing the tailnet-only posture; the pilot above then runs before
 any rollout.
+
+## Tier A supersession (credential carrier only)
+
+The "No protocol change" bullet above is superseded in one respect by the
+Tier A carrier change: the ws token now travels in the handshake
+`Authorization: Bearer` header instead of the URL query string, on both the
+core client and the agent's own `--probe`. The agent accepts the header
+first and the query as a one-release fallback for old clients (a malformed
+header, or header and query tokens that differ, is refused; the refusal
+disposition — complete the upgrade, then close — and the read-only scope
+resolution are unchanged, and `/agent-upgrade` remains header-only). The
+query fallback is removed in the **next** release, sequenced after the
+cockpit-360 `ebbtop-core` pin bump: until that bump lands, a pinned old
+core is exactly the old client the fallback exists for. Nothing else in
+this note changes: the transport is still plain `ws://` with no TLS
+listener and no peer identity, so a header on plaintext ws is still
+readable by anyone on the segment — the carrier change removes the token
+from URLs and URL-shaped logs, it does not encrypt it. The site-repo
+handoff above now also needs the carrier sentence updated when the site
+owner revises those pages.
