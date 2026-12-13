@@ -128,8 +128,10 @@ async fn main() -> anyhow::Result<()> {
                     let used = ebbtop_core::view::bytes(g.mem_used_bytes);
                     let total = ebbtop_core::view::bytes(g.mem_total_bytes);
                     println!(
-                        "gpu: {} util={}% vram={used}/{total} temp={temp}",
-                        g.name, g.utilization_gpu_pct
+                        "gpu: G{index} {name} util={}% vram={used}/{total} temp={temp}",
+                        g.utilization_gpu_pct,
+                        index = g.index,
+                        name = g.name,
                     );
                 }
             }

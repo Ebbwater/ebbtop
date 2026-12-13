@@ -175,9 +175,10 @@ pub struct State {
     pub cpu: Ring<Point>,
     pub mem_pct: Ring<Point>,
     pub swap_pct: Ring<Point>,
-    /// GPU utilization history, one ring per GPU name.
+    /// GPU utilization history, one ring per GPU (`GpuMetrics::history_key`,
+    /// i.e. `"{index}:{name}"` — name alone would merge identical models).
     pub gpu_pct: HashMap<String, Ring<Point>>,
-    /// GPU VRAM % history, one ring per GPU name (same clock as gpu_pct).
+    /// GPU VRAM % history, same keys and clock as `gpu_pct`.
     pub gpu_mem_pct: HashMap<String, Ring<Point>>,
     pub net: HashMap<String, Ring<NetRate>>,
     /// Per-disk I/O rates, bytes/s (rx = read, tx = written).
@@ -385,11 +386,11 @@ impl State {
         if let Some(gpus) = &m.gpus {
             for g in gpus {
                 self.gpu_pct
-                    .entry(g.name.clone())
+                    .entry(g.history_key())
                     .or_insert_with(|| Ring::new(HISTORY_LEN))
                     .push((t, g.utilization_gpu_pct as f64));
                 self.gpu_mem_pct
-                    .entry(g.name.clone())
+                    .entry(g.history_key())
                     .or_insert_with(|| Ring::new(HISTORY_LEN))
                     .push((t, pct(g.mem_used_bytes, g.mem_total_bytes)));
             }
@@ -406,11 +407,14 @@ impl State {
             let seen: Vec<String> = m.disk_io.iter().map(|d| d.name.clone()).collect();
             bound_names(&mut self.disk_io, &seen);
         }
+        // The `seen` keys must be the same `history_key()`s the rings are
+        // keyed by above, or `bound_names`' retain would drop every live
+        // GPU ring as "absent from the newest sample".
         if self.gpu_pct.len() > MAX_TRACKED_NAMES {
             let seen: Vec<String> = m
                 .gpus
                 .as_ref()
-                .map(|g| g.iter().map(|g| g.name.clone()).collect())
+                .map(|g| g.iter().map(|g| g.history_key()).collect())
                 .unwrap_or_default();
             bound_names(&mut self.gpu_pct, &seen);
         }
@@ -418,7 +422,7 @@ impl State {
             let seen: Vec<String> = m
                 .gpus
                 .as_ref()
-                .map(|g| g.iter().map(|g| g.name.clone()).collect())
+                .map(|g| g.iter().map(|g| g.history_key()).collect())
                 .unwrap_or_default();
             bound_names(&mut self.gpu_mem_pct, &seen);
         }
@@ -757,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_history_kept_per_name_and_ignores_cache_repeats() {
+    fn gpu_history_kept_per_index_and_ignores_cache_repeats() {
         let mut s = State::default();
         let gpu = |pct| GpuMetrics {
             name: "NVIDIA GeForce GTX 1650".into(),
@@ -765,6 +769,7 @@ mod tests {
             mem_used_bytes: 1 << 30,
             mem_total_bytes: 4 << 30,
             temperature_c: Some(56.0),
+            index: 0,
         };
         let mut a = metrics(1_000, 0);
         a.gpus = Some(vec![gpu(10)]);
@@ -791,16 +796,140 @@ mod tests {
             },
             0,
         ); // cache repeat
-        let ring = &s.gpu_pct["NVIDIA GeForce GTX 1650"];
+        let ring = &s.gpu_pct["0:NVIDIA GeForce GTX 1650"];
         assert_eq!(
             ring.iter().map(|p| p.1).collect::<Vec<_>>(),
             vec![10.0, 50.0]
         );
-        let mring = &s.gpu_mem_pct["NVIDIA GeForce GTX 1650"];
+        let mring = &s.gpu_mem_pct["0:NVIDIA GeForce GTX 1650"];
         assert_eq!(
             mring.iter().map(|p| p.1).collect::<Vec<_>>(),
             vec![25.0, 25.0]
         );
+    }
+
+    /// Multi-GPU: two identical-model GPUs in one frame must keep separate
+    /// rings. Keyed on name alone they would push two points per sample
+    /// into one ring (and both GUI boxes would draw that merged series).
+    #[test]
+    fn gpu_history_separates_identical_models_by_index() {
+        let mut s = State::default();
+        let gpu = |index: u32, pct, used_gib: u64| GpuMetrics {
+            name: "NVIDIA GeForce RTX 4070".into(),
+            utilization_gpu_pct: pct,
+            mem_used_bytes: used_gib << 30,
+            mem_total_bytes: 4 << 30,
+            temperature_c: None,
+            index,
+        };
+        let frame = |t, a, b| {
+            let mut m = metrics(t, 0);
+            m.gpus = Some(vec![gpu(0, a, 1), gpu(1, b, 3)]);
+            m
+        };
+        s.apply(
+            Event::Metrics {
+                m: frame(1_000, 10, 90),
+                recv_ms: 1_010,
+            },
+            0,
+        );
+        let second = frame(2_000, 50, 70);
+        s.apply(
+            Event::Metrics {
+                m: second.clone(),
+                recv_ms: 2_010,
+            },
+            0,
+        );
+        s.apply(
+            Event::Metrics {
+                m: second,
+                recv_ms: 2_400,
+            },
+            0,
+        ); // cache repeat: no extra points
+        assert_eq!(s.gpu_pct.len(), 2);
+        assert_eq!(s.gpu_mem_pct.len(), 2);
+        let vals = |ring: &Ring<Point>| ring.iter().map(|p| p.1).collect::<Vec<_>>();
+        assert_eq!(
+            vals(&s.gpu_pct["0:NVIDIA GeForce RTX 4070"]),
+            vec![10.0, 50.0]
+        );
+        assert_eq!(
+            vals(&s.gpu_pct["1:NVIDIA GeForce RTX 4070"]),
+            vec![90.0, 70.0]
+        );
+        assert_eq!(
+            vals(&s.gpu_mem_pct["0:NVIDIA GeForce RTX 4070"]),
+            vec![25.0, 25.0]
+        );
+        assert_eq!(
+            vals(&s.gpu_mem_pct["1:NVIDIA GeForce RTX 4070"]),
+            vec![75.0, 75.0]
+        );
+    }
+
+    /// The `index:name` keys must go through the same bound as bare names:
+    /// a hostile agent fabricating hundreds of GPU indices per frame stays
+    /// capped, and rings for devices absent from the newest sample are the
+    /// ones evicted first (the `seen` lists use the same keys as insertion,
+    /// or `bound_names`' retain would drop the live rings instead).
+    #[test]
+    fn fabricated_gpu_key_flood_is_bounded_and_keeps_current() {
+        let mut s = State::default();
+        let frame = |t: u64, range: std::ops::Range<u32>| {
+            let mut m = metrics(t, 0);
+            m.gpus = Some(
+                range
+                    .map(|index| GpuMetrics {
+                        name: "RTX".into(),
+                        utilization_gpu_pct: 1,
+                        mem_used_bytes: 1,
+                        mem_total_bytes: 2,
+                        temperature_c: None,
+                        index,
+                    })
+                    .collect(),
+            );
+            m
+        };
+        s.apply(
+            Event::Metrics {
+                m: frame(1_000, 0..200),
+                recv_ms: 1_000,
+            },
+            0,
+        );
+        s.apply(
+            Event::Metrics {
+                m: frame(2_000, 200..400),
+                recv_ms: 2_000,
+            },
+            0,
+        );
+        for (label, map) in [("gpu_pct", &s.gpu_pct), ("gpu_mem_pct", &s.gpu_mem_pct)] {
+            assert!(
+                map.len() <= MAX_TRACKED_NAMES,
+                "{label} rings must stay capped, got {}",
+                map.len()
+            );
+            assert!(
+                !map.is_empty(),
+                "{label} must keep rings for the current sample"
+            );
+            // Every survivor belongs to the newest frame (indices 200..400);
+            // frame-1 keys were retained-out first.
+            assert!(
+                map.keys().all(|k| k
+                    .split(':')
+                    .next()
+                    .and_then(|i| i.parse::<u32>().ok())
+                    .is_some_and(|i| (200..400).contains(&i))),
+                "{label} survivors must all be current-sample keys: {:?}",
+                map.keys().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

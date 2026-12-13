@@ -2203,7 +2203,7 @@ impl App {
                     let short = w::short_gpu_name(&g.name);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("G{i} {short}"))
+                            RichText::new(format!("G{} {short}", g.index))
                                 .monospace()
                                 .strong()
                                 .color(w::text()),
@@ -2242,7 +2242,7 @@ impl App {
                         ),
                         Some(w::gpu()),
                     );
-                    if let Some(ring) = st.gpu_pct.get(&g.name) {
+                    if let Some(ring) = st.gpu_pct.get(&g.history_key()) {
                         let pts: Vec<Point> = ring.iter().copied().collect();
                         let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                         let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
@@ -2250,7 +2250,7 @@ impl App {
                     }
                     // VRAM history (ring added in history.rs, same clock).
                     // No label line: 24+18 keeps the box compact for half-screen.
-                    if let Some(ring) = st.gpu_mem_pct.get(&g.name) {
+                    if let Some(ring) = st.gpu_mem_pct.get(&g.history_key()) {
                         let pts: Vec<Point> = ring.iter().copied().collect();
                         let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
                         let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
@@ -6019,6 +6019,7 @@ mod tests {
                             mem_used_bytes: 1 << 30,
                             mem_total_bytes: 4 << 30,
                             temperature_c: Some(56.0),
+                            index: 0,
                         }]),
                         load_avg: Some([1.25, 0.9, 0.7]),
                         uptime_s: Some(453_201),
@@ -7228,6 +7229,71 @@ mod tests {
         let t = render(&mut app, 960.0, 1000.0);
         assert!(!t.iter().any(|x| x.contains("VRAM")), "{t:?}");
         assert!(!t.iter().any(|x| x.contains("GTX 1650")), "{t:?}");
+    }
+
+    /// Multi-GPU: two identical-model GPUs render as separate G0/G1 rows
+    /// (labelled by wire `index`, not row position) with separate history
+    /// rings. Seeded with fresh `Event::Metrics` samples on top of
+    /// `fake_state` (whose single-GPU default must not change: every
+    /// screenshot fixture depends on it).
+    #[test]
+    fn gpu_panel_shows_two_identical_gpus_by_index() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            let base = s.metrics.clone().expect("fake_state seeded metrics");
+            let t0 = base.sampled_at_ms;
+            for (step, (u0, u1)) in [(1u64, (11u32, 88u32)), (2, (12, 89))].into_iter() {
+                let mut m = base.clone();
+                m.sampled_at_ms = t0 + step * 1_000;
+                m.gpus = Some(vec![
+                    GpuMetrics {
+                        name: "NVIDIA GeForce RTX 4070".into(),
+                        utilization_gpu_pct: u0,
+                        mem_used_bytes: 1 << 30,
+                        mem_total_bytes: 4 << 30,
+                        temperature_c: Some(40.0),
+                        index: 0,
+                    },
+                    GpuMetrics {
+                        name: "NVIDIA GeForce RTX 4070".into(),
+                        utilization_gpu_pct: u1,
+                        mem_used_bytes: 3 << 30,
+                        mem_total_bytes: 4 << 30,
+                        temperature_c: Some(70.0),
+                        index: 1,
+                    },
+                ]);
+                let recv_ms = m.sampled_at_ms + 10;
+                s.apply(Event::Metrics { recv_ms, m }, recv_ms);
+            }
+            // Rings are keyed `"{index}:{name}"` (the GUI's lookup key), so
+            // each graph draws only its own device's points.
+            assert_eq!(s.gpu_pct["0:NVIDIA GeForce RTX 4070"].len(), 2);
+            assert_eq!(s.gpu_pct["1:NVIDIA GeForce RTX 4070"].len(), 2);
+            assert_eq!(
+                s.gpu_pct["0:NVIDIA GeForce RTX 4070"]
+                    .iter()
+                    .map(|p| p.1)
+                    .collect::<Vec<_>>(),
+                vec![11.0, 12.0]
+            );
+            assert_eq!(
+                s.gpu_pct["1:NVIDIA GeForce RTX 4070"]
+                    .iter()
+                    .map(|p| p.1)
+                    .collect::<Vec<_>>(),
+                vec![88.0, 89.0]
+            );
+        }
+        let t = render(&mut app, 960.0, 1000.0);
+        assert!(t.iter().any(|x| x.contains("G0")), "{t:?}");
+        assert!(t.iter().any(|x| x.contains("G1")), "{t:?}");
+        assert!(t.iter().any(|x| x.contains("RTX 4070")), "{t:?}");
+        assert!(t.iter().any(|x| x.contains("12%")), "{t:?}");
+        assert!(t.iter().any(|x| x.contains("89%")), "{t:?}");
     }
 
     #[test]
