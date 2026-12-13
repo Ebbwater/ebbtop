@@ -10,8 +10,10 @@ The shipped transport is plain `ws://`. The client states this at
 connection time in all three locales (the transport note beside every
 credential field, shipped in 0.4.2): the agent belongs on a VPN or
 tailnet, and a shared network exposes what crosses it. Manual-token
-entry puts the token in the WebSocket URL query string (stated on the
-wizard screen, l10n key at crates/ebbtop-gui/src/l10n.rs:736). Pairing
+entry puts the token in the WebSocket handshake `Authorization` header
+(Tier A carrier change; the agent accepts the query string as a
+one-release fallback for old clients, removal sequenced after the
+cockpit-360 `ebbtop-core` pin bump). Pairing
 exchanges a six-digit code over plain HTTP `/pair` and returns the
 read-only token in that reply. On a shared LAN both the token and the
 pairing exchange are readable by anyone on the segment.
