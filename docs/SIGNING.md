@@ -17,11 +17,10 @@ current posture, not a plan.
   (`SHA256SUMS.sig`, OpenSSH `ssh-keygen -Y sign`) made with an offline
   maintainer key that never enters CI. `ebbtop-install.sh` verifies it with
   the pinned public key and refuses unless the signed digest agrees with
-  the GitHub API digest — fail-closed. **Key ceremony pending:** the pinned
-  key in the installer ships as a marked `REPLACE AT KEY CEREMONY`
-  placeholder (never trusted) and the fingerprint below is TBD until the
-  ceremony replaces both it and `MIN_SIGNED_TAG`; see "Offline release
-  signing".
+  the GitHub API digest — fail-closed. **Key ceremony done 2026-12-13:**
+  the pinned public key and fingerprint below are live in
+  `ebbtop-install.sh`, and `MIN_SIGNED_TAG=v0.5.3` (v0.5.2 and earlier take
+  the warned legacy path); see "Offline release signing".
 - **The Microsoft Store channel is signed by Microsoft.** The Store takes the
   MSIX we submit and re-signs it with a Microsoft certificate during
   publishing. The signer shown to users is Microsoft; the publisher shown on
@@ -56,21 +55,21 @@ detached Ed25519 signature over the release-level `SHA256SUMS` — the file
 that already names all twelve user-facing assets — verified by the
 bootstrap installer against a public key pinned in the installer itself.
 
-- **Key:** a single offline maintainer Ed25519 key (passphrase-protected,
-  private half stored outside the repo, never in CI/GitHub secrets).
+- **Key:** a single offline maintainer Ed25519 key, private half stored
+  outside the repo at `~/.ssh/ebbtop-release-signing` on l-server (mode
+  600), never in CI/GitHub secrets. It was generated passphrase-less in the
+  unattended 2026-12-13 ceremony; the owner may add a passphrase with
+  `ssh-keygen -p` at any time — the public key and pin are unaffected.
   Signing command, run locally and nowhere else:
   `deploy/release/sign-sums.sh` (see its `--help` for the full ceremony).
 - **Namespace / identity:** `ebbtop-release@ebbwater.github.io` (both the
   SSH signature namespace and the allowed-signers identity), so signatures
   for this purpose cannot be confused with git/ssh signing uses.
-- **Pinned public key fingerprint:** `TBD — REPLACE AT KEY CEREMONY`.
-  At the ceremony the owner generates the key
-  (`ssh-keygen -t ed25519 -a 64 -C ebbtop-release@ebbwater.github.io`),
-  records `ssh-keygen -l -f <pub>` here, and in the same commit replaces
-  the `RELEASE_SIGNERS` placeholder and `MIN_SIGNED_TAG` (first signed
-  tag) in `deploy/bootstrap/ebbtop-install.sh`. Until that commit lands,
-  this script copy trusts no signature and pre-ceremony releases take the
-  warned legacy path.
+- **Pinned public key fingerprint:** `SHA256:EEK4FQCelLSsaCt84P0Cbm1nRUf6Q+8Bh119jR86z/0`
+  (Ed25519, generated 2026-12-13; the same commit pinned `RELEASE_SIGNERS`
+  and set `MIN_SIGNED_TAG=v0.5.3` — the first signed tag — in
+  `deploy/bootstrap/ebbtop-install.sh`). Releases before v0.5.3 predate
+  signing and take the warned legacy path in the installer.
 - **Per release:** after assembly validates (`assemble.sh` +
   `required_assets.py check`), the maintainer downloads the assembled set
   and runs `sign-sums.sh --key <offline-key> --pubkey <pinned-line-file>

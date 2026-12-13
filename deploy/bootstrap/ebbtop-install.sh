@@ -93,25 +93,22 @@ DEFAULT_PORT=45976
 # on every supported Linux/macOS host; stock macOS openssl is LibreSSL and
 # cannot verify Ed25519, which is why openssl is not the verifier).
 #
-# REPLACE AT KEY CEREMONY: the RELEASE_SIGNERS line below is a PLACEHOLDER,
-# not a real key. At the key ceremony (see docs/SIGNING.md and
-# deploy/release/sign-sums.sh usage): generate the offline key, publish its
-# fingerprint, and replace the AAAA... blob with the real ssh-ed25519 public
-# key. No fake key is ever trusted: verification against the placeholder
-# always fails, so a signed-tag install refuses rather than falling back.
+# Key ceremony 2026-12-13: the RELEASE_SIGNERS line below pins the real
+# offline maintainer public key (fingerprint in docs/SIGNING.md). The
+# private half lives only on the maintainer's machine
+# (~/.ssh/ebbtop-release-signing on l-server); it never enters CI or this
+# repo. Rotation is a successor-key commit (see docs/SIGNING.md).
 SIGNER_IDENTITY='ebbtop-release@ebbwater.github.io'
 SIGNER_NAMESPACE='ebbtop-release@ebbwater.github.io'
-RELEASE_SIGNERS='ebbtop-release@ebbwater.github.io namespaces="ebbtop-release@ebbwater.github.io" ssh-ed25519 AAAAEBBPLACEHOLDERREPLACEATKEYCEREMONY0000000000000000000000000000000000000000000000000'
+RELEASE_SIGNERS='ebbtop-release@ebbwater.github.io namespaces="ebbtop-release@ebbwater.github.io" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH9nqdQpj6Vh9JbgYE3sJDV8J+1Ni2xitNOQPEpVWG1l'
 # First tag that MUST carry a signed SHA256SUMS (fail-closed at and above
 # this tag: missing/invalid signature, or a signed digest disagreeing with
 # the API digest, refuses the install). Tags below it predate signing and
 # install with a loud warning only; an attacker cannot use that path for a
 # current release because the version is checked against the resolved tag.
-# REPLACE AT KEY CEREMONY, in the same commit as RELEASE_SIGNERS above:
-# set to the first signed release tag. The v9999.0.0 placeholder keeps
-# pre-ceremony releases on the warned legacy path instead of bricking
-# installs; it MUST NOT survive the ceremony.
-MIN_SIGNED_TAG='v9999.0.0'
+# Set at the 2026-12-13 key ceremony (same commit as RELEASE_SIGNERS
+# above): v0.5.2 and earlier predate signing, v0.5.3 onward must be signed.
+MIN_SIGNED_TAG='v0.5.3'
 
 # Platform facts, filled in by detect_platform. This is the only place in the
 # file that names a platform difference.

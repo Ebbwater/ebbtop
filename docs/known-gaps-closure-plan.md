@@ -15,7 +15,7 @@ No subagent edits code in round 1 — reports first, diffs after review.
 | 3 | VRAM-used definition: GUI label/hover + wontfix wording | 3 | explore | ses_d8fb21dd1ffezWDis6L4E4IBZO | 🔒 R2 held for native review (1153acf, unmerged) |
 | 4 | Token carrier: query → handshake header (Tier A compat plan) | 4 | explore | ses_d8fb21dbeffeMZR98JfiWbe3Hk | ✅ R2 merged 754cf2a |
 | 5 | TLS transport decision research + #60 pilot plan (Tier C) | 4 (+ #60) | general | ses_d8fb21dbdffeaeDIj6WI310xQj | ✅ R2 merged (f3a36d9, a5ec4c1) |
-| 6 | Signed manifest design (Ed25519, key custody, installer verify) | 5 | general | ses_d8fb21d8affeJHhBz7XvH8Tq7k | ✅ R2 merged 63f40cd (key ceremony pending) |
+| 6 | Signed manifest design (Ed25519, key custody, installer verify) | 5 | general | ses_d8fb21d8affeJHhBz7XvH8Tq7k | ✅ R2 merged 63f40cd; ceremony done 2026-12-13 |
 | 7 | Discovery unicast + Tailscale-peer targets (client-only) | 6, 9 | explore | ses_d8fb21d89ffemLlhlZkXPUNlDM | ✅ R2 merged 8cfe23f (+3b8101d, 88309b0) |
 | 8 | /pair per-source lockout (enrollment DoS) | 7 | explore | ses_d8fb21d37ffe2TcZG274z3ciIs | ✅ R2 merged 4beac93 |
 | 9 | Explicit EBBTOP_STATE_DIR + uninstall semantics | 8 | explore | ses_d8fb21d36ffeUUmh5E0y1KDdRa | ✅ R2 merged b24aa29 |
