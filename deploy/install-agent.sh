@@ -20,8 +20,10 @@
 #   EBBTOP_ADDR   address the agent binds (tailnet or LAN IP of this host)
 # Optional env:
 #   EBBTOP_PORT   port (default 45976)
-#   EBBTOP_STATE_DIR  agent state directory (default ~/services/ebbtop-agent);
-#                 --uninstall --purge deletes pairing.json/clients.json here
+#   EBBTOP_STATE_DIR  pairing-state dir override at --uninstall --purge time
+#                 (default ~/services/ebbtop-agent, pinned into agent.env on
+#                 a fresh install; purge also honours a pin already in
+#                 agent.env and deletes only pairing.json/clients.json there)
 set -euo pipefail
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
@@ -737,7 +739,7 @@ install_prebuilt() {
   if [[ ! -f "$SVC/agent.env" ]]; then
     ( umask 077
       tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-      printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_TOKEN=%s\n' "$addr" "$tok" > "$SVC/agent.env"
+      printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_STATE_DIR=%s\nEBBTOP_TOKEN=%s\n' "$addr" "$SVC" "$tok" > "$SVC/agent.env"
       printf '%s\n' "$tok" > "$SVC/ebbtop.token"
       echo "new token written to $SVC/ebbtop.token (mode 600)" )
     chmod 600 "$SVC/agent.env" "$SVC/ebbtop.token"
@@ -904,7 +906,7 @@ install_prebuilt_update() {
   if [[ ! -f "$SVC/agent.env" ]]; then
     if ! ( umask 077
       tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" &&
-      printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_TOKEN=%s\n' "$addr" "$tok" > "$SVC/agent.env" &&
+      printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_STATE_DIR=%s\nEBBTOP_TOKEN=%s\n' "$addr" "$SVC" "$tok" > "$SVC/agent.env" &&
       printf '%s\n' "$tok" > "$SVC/ebbtop.token" ); then
       swap_failed "the token and agent.env could not be written"; return 1
     fi
@@ -976,8 +978,8 @@ install_prebuilt_update() {
 # Token files and pairing state are counted, never read out. Without --purge
 # they stay where they are: the next install reuses the token and the clients
 # already enrolled. With --purge the service directory is removed, and the
-# pairing state is removed from $EBBTOP_STATE_DIR when that points elsewhere
-# (the agent's `--pair` and `/pair` share that directory).
+# pairing state is removed from the resolved state directory (pairing_dir)
+# when that points elsewhere (the agent's `--pair` and `/pair` share it).
 token_files() {
   local f
   for f in "$SVC/ebbtop.token" "$SVC/kmon.token"; do
@@ -985,20 +987,53 @@ token_files() {
   done
 }
 
+# Resolved pairing-state directory, in precedence order: this process's
+# EBBTOP_STATE_DIR, then the last plain EBBTOP_STATE_DIR assignment in
+# agent.env (the pin a fresh install writes; systemd applies the last one),
+# then $SVC. The file is read line by line and never sourced or eval'd;
+# quoted or backslash-escaped values are not plain assignments and are
+# ignored, as an empty value is (the agent treats it as unset).
+pairing_dir() {
+  local dir="" line key value
+  if [[ -n "${EBBTOP_STATE_DIR:-}" ]]; then
+    printf '%s\n' "$EBBTOP_STATE_DIR"
+    return 0
+  fi
+  if [[ -f "$SVC/agent.env" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:blank:]]*}"}"
+      [[ -z "$line" ]] && continue
+      case "$line" in '#'*) continue ;; ';'*) continue ;; esac
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"
+      key="${key%"${key##*[![:blank:]]}"}"
+      [[ "$key" == EBBTOP_STATE_DIR ]] || continue
+      value="${line#*=}"
+      value="${value#"${value%%[![:blank:]]*}"}"
+      value="${value%"${value##*[![:blank:]]}"}"
+      case "$value" in ''|*\"*|*\'*|*\\*) continue ;; esac
+      dir="$value"
+    done < "$SVC/agent.env"
+  fi
+  printf '%s\n' "${dir:-$SVC}"
+}
+
 pairing_files() {
-  local dir="$SVC" f
-  [[ -n "${EBBTOP_STATE_DIR:-}" ]] && dir="$EBBTOP_STATE_DIR"
+  local dir="${1:-}" f
+  if [[ -z "$dir" ]]; then dir="$(pairing_dir)"; fi
   for f in pairing.json clients.json; do
     if [[ -f "$dir/$f" ]]; then printf '%s\n' "$dir/$f"; fi
   done
 }
 
 uninstall_agent() {
-  local purge="$1" st en listen
+  local purge="$1" st en listen pdir
   local -a toks=() pairs=()
 
+  pdir="$(pairing_dir)"
   mapfile -t toks < <(token_files)
-  mapfile -t pairs < <(pairing_files)
+  mapfile -t pairs < <(pairing_files "$pdir")
 
   if [[ ! -e "$UNIT" && ! -e "$OLD_UNIT" && ! -e "$SVC/bin/ebbtop-agent" && ${#toks[@]} -eq 0 && ${#pairs[@]} -eq 0 ]]; then
     echo "nothing to remove on this host (no $UNIT, no $OLD_UNIT, no $SVC/bin/ebbtop-agent, no token or pairing state)"
@@ -1011,8 +1046,14 @@ uninstall_agent() {
   echo "pairing: ${#pairs[@]} state file(s) present"
   if (( purge )); then
     echo "plan: stop and disable the unit, remove the unit file and the binary, then delete $SVC and the pairing state (the token goes with it; clients lose access)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      echo "plan: pairing state resolved in $pdir: only pairing.json/clients.json are deleted there"
+    fi
   else
     echo "plan: stop and disable the unit, remove the unit file and the binary; keep $SVC (token, settings and pairing state)"
+    if [[ "$pdir" != "$SVC" ]]; then
+      echo "plan: pairing state in $pdir is also kept"
+    fi
   fi
 
   systemctl --user stop ebbtop-agent.service 2>/dev/null || true
@@ -1116,7 +1157,7 @@ install -m 755 "$BIN" "$SVC/bin/ebbtop-agent"
   if [[ ! -f "$SVC/agent.env" ]]; then
     [[ -n "$ADDR" ]] || { echo "fresh install needs EBBTOP_ADDR=this host's tailnet/LAN IP"; exit 1; }
     tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_TOKEN=%s\n' "$ADDR" "$tok" > "$SVC/agent.env"
+    printf 'EBBTOP_BIND=%s\nEBBTOP_AGENT_PROCESSES_TTL_MS=500\nEBBTOP_AGENT_METRICS_TTL_MS=100\nEBBTOP_STATE_DIR=%s\nEBBTOP_TOKEN=%s\n' "$ADDR" "$SVC" "$tok" > "$SVC/agent.env"
     printf '%s\n' "$tok" > "$SVC/ebbtop.token"
     echo "new token written to $SVC/ebbtop.token (mode 600)"
   fi )

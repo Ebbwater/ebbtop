@@ -306,6 +306,10 @@ async fn async_main() -> anyhow::Result<()> {
 
     let policy = gate_policy();
     let state = AppState::new();
+    println!(
+        "ebbtop-agent: state directory: {}",
+        state.pairing.dir().display()
+    );
     let bind = bind_ip()?;
     let ws_port = port();
 

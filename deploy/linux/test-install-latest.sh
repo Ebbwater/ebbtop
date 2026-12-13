@@ -1204,6 +1204,41 @@ case_uninstall_purge() {
   RUN_ENV=()
 }
 
+case_uninstall_purge_envfile_pin() {
+  # EBBTOP_STATE_DIR only inside agent.env (the fresh-install pin): the
+  # offline uninstall must resolve it itself, with no shell variable, and
+  # delete only the two pairing files in that directory.
+  local name=uninstall-purge-pin out="$WORK/unin-purge-pin.out" rc=0
+  new_home "$name"
+  plant_installed_linux "$FIXHOME"
+  plant_pairing "$FIXHOME/services/ebbtop-agent"
+  mkdir -p "$WORK/pin-elsewhere"
+  plant_pairing "$WORK/pin-elsewhere"
+  printf 'unrelated\n' > "$WORK/pin-elsewhere/keepme.txt"
+  printf '\nEBBTOP_STATE_DIR=%s\n' "$WORK/pin-elsewhere" \
+    >> "$FIXHOME/services/ebbtop-agent/agent.env"
+  RUN_ENV=()
+
+  run_wrapper "$out" --uninstall --purge --yes || rc=$?
+  (( rc == 0 )) || fail "$name" "uninstall exited $rc: $(cat "$out")"
+  if [[ -e "$FIXHOME/services/ebbtop-agent" ]]; then
+    fail "$name" "the state directory survived --purge"
+  fi
+  if [[ -f "$WORK/pin-elsewhere/pairing.json" ]]; then
+    fail "$name" "pairing state under the agent.env pin survived --purge"
+  fi
+  if [[ -f "$WORK/pin-elsewhere/clients.json" ]]; then
+    fail "$name" "clients.json under the agent.env pin survived --purge"
+  fi
+  [[ -f "$WORK/pin-elsewhere/keepme.txt" ]] \
+    || fail "$name" "--purge deleted an unrelated file in the pinned state dir"
+  grep -qF "pairing state resolved in $WORK/pin-elsewhere" "$out" \
+    || fail "$name" "the plan line did not name the pinned state dir: $(cat "$out")"
+  grep -qF '2 state file(s) deleted' "$out" \
+    || fail "$name" "the pinned pairing files were not counted as deleted: $(cat "$out")"
+  pass "$name" "--purge resolves EBBTOP_STATE_DIR from agent.env alone, deletes only the two pairing files there, and names the dir in the plan"
+}
+
 case_uninstall_nothing() {
   local name=uninstall-nothing out="$WORK/unin-none.out" rc=0 before
   new_home "$name"
@@ -1278,6 +1313,7 @@ case_verify_not_trusted
 case_usage
 case_uninstall_keep
 case_uninstall_purge
+case_uninstall_purge_envfile_pin
 case_uninstall_nothing
 case_uninstall_dry_run
 case_uninstall_piped
