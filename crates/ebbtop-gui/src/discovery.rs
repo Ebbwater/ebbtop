@@ -8,7 +8,10 @@
 //!   [`pairing::DISCOVERY_REQUEST`] to a fixed target set (this segment's
 //!   limited broadcast plus loopback) and stops after [`pairing::SCAN_WINDOW_MS`],
 //!   at [`pairing::SCAN_MAX_HOSTS`] replies, or when the user cancels. It
-//!   binds no listening port and needs no privilege.
+//!   binds no listening port and needs no privilege. Extra typed/tailnet
+//!   unicast targets ([`scan_blocking_targets`]) get two rounds spaced over
+//!   the responder's per-source limit inside a longer window; the agent
+//!   side is unchanged — it has always answered a unicast probe.
 //! * [`exchange_blocking`] is one `POST /pair` with the code in the JSON
 //!   *body*. The code never reaches a URL, a log line or an error detail, and
 //!   the token it returns goes straight to the caller — the credential store
@@ -16,7 +19,8 @@
 //!
 //! Neither function prints anything.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -24,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use ebbtop_core::pairing::{
     self, DISCOVERY_PORT, DISCOVERY_REQUEST, DiscoveredAgent, PairError, PairRequest,
+    ParsedProbeTargets,
 };
 use egui::RichText;
 
@@ -40,14 +45,133 @@ pub fn default_targets(port: u16) -> Vec<SocketAddr> {
     ]
 }
 
-/// One bounded, cancellable discovery scan. Returns the agents that answered
-/// with a current discovery reply, in reply order, at most `max_hosts`.
+/// Resolve the hostname half of a typed probe target (on the caller's scan
+/// thread — DNS can block) and flatten everything to socket addresses at
+/// `port`. Literal IPs pass through in input order; each hostname
+/// contributes at most four IPv4 addresses. The combined literal+resolved
+/// total may not exceed [`pairing::SCAN_MAX_EXTRA_TARGETS`].
+pub fn resolve_probe_targets(
+    parsed: &ParsedProbeTargets,
+    port: u16,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    let push = |addr: SocketAddr, out: &mut Vec<SocketAddr>| -> Result<(), String> {
+        if !out.contains(&addr) {
+            if out.len() >= pairing::SCAN_MAX_EXTRA_TARGETS {
+                return Err(format!(
+                    "too many probe targets (cap {})",
+                    pairing::SCAN_MAX_EXTRA_TARGETS
+                ));
+            }
+            out.push(addr);
+        }
+        Ok(())
+    };
+    for ip in &parsed.ips {
+        push(SocketAddr::from((*ip, port)), &mut out)?;
+    }
+    for host in &parsed.hostnames {
+        let addrs = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("could not resolve `{host}`: {e}"))?;
+        let mut saw_v6 = false;
+        let mut taken = 0usize;
+        for a in addrs {
+            match a.ip() {
+                std::net::IpAddr::V4(_) => {
+                    if taken >= 4 {
+                        break;
+                    }
+                    taken += 1;
+                    push(a, &mut out)?;
+                }
+                std::net::IpAddr::V6(_) => saw_v6 = true,
+            }
+        }
+        if taken == 0 {
+            return Err(if saw_v6 {
+                format!(
+                    "`{host}`: IPv6 probing is not supported yet (use its IPv4/tailnet address)"
+                )
+            } else {
+                format!("could not resolve `{host}` to an IPv4 address")
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Merge extra targets in priority order (typed first, then tailnet peers),
+/// deduped, capped at `cap`. Sources already in `priority` win their place.
+pub fn merge_extra_targets(
+    priority: Vec<SocketAddr>,
+    rest: &[SocketAddr],
+    cap: usize,
+) -> Vec<SocketAddr> {
+    // Dedupe within the priority list itself, preserving order.
+    let mut out = priority;
+    let mut seen: Vec<SocketAddr> = Vec::new();
+    out.retain(|a| {
+        if seen.contains(a) {
+            false
+        } else {
+            seen.push(*a);
+            true
+        }
+    });
+    for a in rest {
+        if out.len() >= cap {
+            break;
+        }
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// Whether a recv error ends the scan or is just "nobody there". Timeout is
+/// always benign. ICMP port-unreachable from a probed unicast host (a closed
+/// UDP port on a non-agent) surfaces as `ConnectionReset`/`ConnectionRefused`
+/// on some platforms (notably Windows) — benign exactly when the user asked
+/// us to probe specific hosts, fatal otherwise (we cannot tell a dead
+/// socket from a dead host on the plain broadcast set).
+fn is_swallowed_recv_error(kind: ErrorKind, has_extra_targets: bool) -> bool {
+    matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        || (has_extra_targets
+            && matches!(
+                kind,
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+            ))
+}
+
+/// One bounded, cancellable discovery scan over the broadcast+loopback set
+/// only. Returns the agents that answered with a current discovery reply,
+/// in reply order, at most `max_hosts`.
 ///
 /// A datagram that is not this protocol, at this version, from a named agent
 /// is dropped by [`pairing::decode_discovery_reply`], so a foreign UDP reply
 /// can never become a row in the picker.
 pub fn scan_blocking(
     targets: &[SocketAddr],
+    window: Duration,
+    max_hosts: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<DiscoveredAgent>, String> {
+    scan_blocking_targets(targets, &[], window, max_hosts, cancel)
+}
+
+/// As [`scan_blocking`], plus extra unicast targets (typed/tailnet). The
+/// broadcast set keeps its three fast rounds; extras get
+/// [`pairing::SCAN_EXTRA_PROBES`] rounds spaced
+/// [`pairing::SCAN_EXTRA_PROBE_GAP_MS`] apart — just over the responder's
+/// one-reply-per-source-per-second limit, so a reply suppressed by a
+/// just-answered broadcast probe is retried in round two. When extras are
+/// probed, an agent answering from two addresses (LAN + tailnet) collapses
+/// to one row by its per-boot nonce.
+pub fn scan_blocking_targets(
+    broadcast_targets: &[SocketAddr],
+    extra_targets: &[SocketAddr],
     window: Duration,
     max_hosts: usize,
     cancel: &AtomicBool,
@@ -59,8 +183,10 @@ pub fn scan_blocking(
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
 
+    let has_extra = !extra_targets.is_empty();
     let deadline = Instant::now() + window;
     let mut probes: Vec<Instant> = Vec::new();
+    let mut extra_probes: Vec<Instant> = Vec::new();
     let mut found: Vec<DiscoveredAgent> = Vec::new();
     let mut buf = [0u8; pairing::DISCOVERY_REPLY_MAX];
 
@@ -72,10 +198,20 @@ pub fn scan_blocking(
             .map(|t| t.elapsed() >= Duration::from_millis(pairing::SCAN_PROBE_GAP_MS))
             .unwrap_or(true);
         if probes.len() < pairing::SCAN_PROBES && due {
-            for t in targets {
+            for t in broadcast_targets {
                 let _ = sock.send_to(DISCOVERY_REQUEST, t);
             }
             probes.push(Instant::now());
+        }
+        let extra_due = extra_probes
+            .last()
+            .map(|t| t.elapsed() >= Duration::from_millis(pairing::SCAN_EXTRA_PROBE_GAP_MS))
+            .unwrap_or(true);
+        if has_extra && extra_probes.len() < pairing::SCAN_EXTRA_PROBES && extra_due {
+            for t in extra_targets {
+                let _ = sock.send_to(DISCOVERY_REQUEST, t);
+            }
+            extra_probes.push(Instant::now());
         }
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
@@ -83,10 +219,11 @@ pub fn scan_blocking(
                     continue;
                 };
                 let agent = DiscoveredAgent::from_reply(src.ip(), &reply);
-                if found
-                    .iter()
-                    .any(|a| a.addr == agent.addr && a.nonce == agent.nonce)
-                {
+                let same_agent = found.iter().any(|a| {
+                    (a.addr == agent.addr && a.nonce == agent.nonce)
+                        || (has_extra && !agent.nonce.is_empty() && a.nonce == agent.nonce)
+                });
+                if same_agent {
                     continue;
                 }
                 found.push(agent);
@@ -94,13 +231,67 @@ pub fn scan_blocking(
                     break;
                 }
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) if is_swallowed_recv_error(e.kind(), has_extra) => {}
             Err(e) => return Err(format!("discovery stopped: {e}")),
         }
     }
     Ok(found)
+}
+
+/// The scan thread's whole job: parse the typed targets, resolve hostnames,
+/// fold in online Tailscale peers (silent when unavailable), then probe.
+/// Typed targets win the shared cap; peers fill what is left. Cancellation
+/// is honoured between phases (the probe loop checks it per receive, the
+/// subprocess runner per poll).
+fn run_scan(extra_text: String, cancel: &AtomicBool) -> Result<ScanOutcome, ScanFailure> {
+    let done = |agents: Vec<DiscoveredAgent>| ScanOutcome {
+        agents,
+        tailnet_peers_probed: 0,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(done(Vec::new()));
+    }
+    let parsed = pairing::parse_probe_targets(&extra_text).map_err(|e| ScanFailure {
+        detail: e.to_string(),
+        key: Some(Key::BadProbeTarget),
+    })?;
+    let typed = resolve_probe_targets(&parsed, DISCOVERY_PORT).map_err(|e| ScanFailure {
+        detail: e,
+        key: Some(Key::BadProbeTarget),
+    })?;
+    let broadcast = default_targets(DISCOVERY_PORT);
+    // A typed copy of a default target adds nothing; drop it so it cannot
+    // masquerade as an "extra" (which would widen the window for nothing).
+    let typed: Vec<SocketAddr> = typed
+        .into_iter()
+        .filter(|a| !broadcast.contains(a))
+        .collect();
+    let typed_count = typed.len();
+    let peer_targets: Vec<SocketAddr> = crate::tailscale_peers::peer_ipv4s(cancel)
+        .into_iter()
+        .map(|ip| SocketAddr::from((ip, DISCOVERY_PORT)))
+        .collect();
+    let extra = merge_extra_targets(typed, &peer_targets, pairing::SCAN_MAX_EXTRA_TARGETS);
+    let peers_probed = extra.len().saturating_sub(typed_count);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(done(Vec::new()));
+    }
+    let has_extra = !extra.is_empty();
+    let window = Duration::from_millis(if has_extra {
+        pairing::SCAN_EXTRA_WINDOW_MS
+    } else {
+        pairing::SCAN_WINDOW_MS
+    });
+    let agents = if has_extra {
+        scan_blocking_targets(&broadcast, &extra, window, pairing::SCAN_MAX_HOSTS, cancel)
+    } else {
+        scan_blocking(&broadcast, window, pairing::SCAN_MAX_HOSTS, cancel)
+    }
+    .map_err(ScanFailure::from)?;
+    Ok(ScanOutcome {
+        agents,
+        tailnet_peers_probed: peers_probed,
+    })
 }
 
 /// One `POST /pair`: the code in the body, a five second deadline, and the
@@ -190,11 +381,38 @@ impl std::fmt::Debug for PairOutcome {
     }
 }
 
+/// What a finished scan hands back: the agents, plus how many Tailscale
+/// peers were probed (for the honest count note — peer addresses/names
+/// themselves never reach the UI state).
+struct ScanOutcome {
+    agents: Vec<DiscoveredAgent>,
+    tailnet_peers_probed: usize,
+}
+
+/// A failed scan: a detail string plus the localized template that wraps
+/// it (`None` paints the canonical detail verbatim, as before).
+struct ScanFailure {
+    detail: String,
+    key: Option<Key>,
+}
+
+impl From<String> for ScanFailure {
+    fn from(detail: String) -> Self {
+        Self { detail, key: None }
+    }
+}
+
 /// A finished or in-flight scan, plus the list it produced. One instance per
 /// surface (wizard, Settings).
 #[derive(Default)]
 pub struct Discovery {
     pub agents: Vec<DiscoveredAgent>,
+    /// What the user typed as extra probe targets (host/IP/network). Parsed
+    /// and resolved on the scan thread at `start()`, never on a frame.
+    pub extra_target_text: String,
+    /// Tailscale peers the last finished scan probed (0 when the last scan
+    /// had none, or has not finished). A count, never peer data.
+    pub tailnet_peers_probed: usize,
     pub scanning: bool,
     /// At least one scan has finished, so "nothing found" is a result rather
     /// than the initial state.
@@ -206,7 +424,7 @@ pub struct Discovery {
     pub msg_key: Option<Key>,
     /// Set when the pair-command copy button is clicked, for short feedback.
     copied_at: Option<Instant>,
-    rx: Option<Receiver<Result<Vec<DiscoveredAgent>, String>>>,
+    rx: Option<Receiver<Result<ScanOutcome, ScanFailure>>>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -228,12 +446,13 @@ impl Discovery {
     pub fn poll(&mut self) {
         let Some(rx) = self.rx.as_ref() else { return };
         match rx.try_recv() {
-            Ok(Ok(agents)) => {
+            Ok(Ok(outcome)) => {
                 self.rx = None;
                 self.cancel = None;
                 self.scanning = false;
                 self.finished = true;
-                self.agents = agents;
+                self.agents = outcome.agents;
+                self.tailnet_peers_probed = outcome.tailnet_peers_probed;
                 self.msg = None;
                 self.msg_key = None;
             }
@@ -243,8 +462,9 @@ impl Discovery {
                 self.scanning = false;
                 self.finished = true;
                 self.agents.clear();
-                self.msg = Some(e);
-                self.msg_key = None;
+                self.tailnet_peers_probed = 0;
+                self.msg = Some(e.detail);
+                self.msg_key = e.key;
             }
             Err(TryRecvError::Disconnected) => {
                 self.rx = None;
@@ -273,16 +493,12 @@ impl Discovery {
         self.msg = None;
         self.msg_key = None;
         self.copied_at = None;
-        let targets = default_targets(DISCOVERY_PORT);
+        self.tailnet_peers_probed = 0;
+        let extra_text = self.extra_target_text.clone();
         let spawned = std::thread::Builder::new()
             .name("ebbtop-discover".into())
             .spawn(move || {
-                let r = scan_blocking(
-                    &targets,
-                    Duration::from_millis(pairing::SCAN_WINDOW_MS),
-                    pairing::SCAN_MAX_HOSTS,
-                    &flag,
-                );
+                let r = run_scan(extra_text, &flag);
                 let _ = tx.send(r);
             });
         if let Err(e) = spawned {
@@ -329,6 +545,28 @@ impl Discovery {
             )
             .wrap(),
         );
+        ui.horizontal(|ui| {
+            ui.label(l10n::text(locale, Key::LabelProbeTarget));
+            ui.add_enabled(
+                !self.scanning,
+                egui::TextEdit::singleline(&mut self.extra_target_text)
+                    .desired_width(240.0)
+                    .hint_text(l10n::text(locale, Key::HintProbeTarget))
+                    .char_limit(256),
+            )
+            .accessible_name(l10n::text(locale, Key::LabelProbeTarget));
+        });
+        if self.tailnet_peers_probed > 0 {
+            ui.label(
+                RichText::new(l10n::fmt(
+                    locale,
+                    Key::TailnetPeersNote,
+                    &[&self.tailnet_peers_probed.to_string()],
+                ))
+                .small()
+                .color(w::dim()),
+            );
+        }
         if let Some(m) = &self.msg {
             let text = match self.msg_key {
                 Some(k) => l10n::fmt(locale, k, &[m]),
@@ -814,6 +1052,67 @@ mod tests {
     }
 
     #[test]
+    fn icmp_refused_is_swallowed_only_on_an_extra_target_scan() {
+        use std::io::ErrorKind as K;
+        assert!(is_swallowed_recv_error(K::WouldBlock, false));
+        assert!(is_swallowed_recv_error(K::TimedOut, false));
+        assert!(is_swallowed_recv_error(K::ConnectionReset, true));
+        assert!(is_swallowed_recv_error(K::ConnectionRefused, true));
+        assert!(!is_swallowed_recv_error(K::ConnectionReset, false));
+        assert!(!is_swallowed_recv_error(K::InvalidInput, true));
+        assert!(!is_swallowed_recv_error(K::PermissionDenied, true));
+    }
+
+    #[test]
+    fn typed_target_parses_resolves_and_finds_the_fixture_responder() {
+        // Full path: text in Discovery -> parse -> resolve -> extra targets.
+        let responder_addr = responder(FIXTURE_REPLY);
+        let parsed = pairing::parse_probe_targets("127.0.0.1").expect("typed loopback");
+        let extra =
+            resolve_probe_targets(&parsed, responder_addr.port()).expect("resolve typed target");
+        assert_eq!(
+            extra,
+            vec![SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                responder_addr.port()
+            ))]
+        );
+        let cancel = AtomicBool::new(false);
+        let found = scan_blocking_targets(&[], &extra, Duration::from_millis(600), 8, &cancel)
+            .expect("extra-target scan must not error");
+        assert_eq!(
+            found.len(),
+            1,
+            "typed unicast target must be found: {found:?}"
+        );
+        assert_eq!(found[0].url(), "ws://127.0.0.1:45976/ws");
+    }
+
+    #[test]
+    fn merge_extra_targets_prioritises_typed_dedupes_and_caps() {
+        let a = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 2), DISCOVERY_PORT));
+        let b = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 3), DISCOVERY_PORT));
+        let c = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 4), DISCOVERY_PORT));
+        // Typed wins its place; the peer duplicate of `a` drops; cap keeps b.
+        let merged = merge_extra_targets(vec![a, a], &[a, b, c], 2);
+        assert_eq!(merged, vec![a, b]);
+    }
+
+    #[test]
+    fn extra_scan_tolerates_a_closed_udp_port() {
+        // A port nobody listens on: probed as an extra target this must read
+        // as "no agent there", never as a scan-stopping error.
+        let addr = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind")
+            .local_addr()
+            .expect("addr");
+        let cancel = AtomicBool::new(false);
+        let found = scan_blocking_targets(&[], &[addr], Duration::from_millis(400), 8, &cancel)
+            .expect("closed extra port must not abort the scan");
+        assert!(found.is_empty());
+    }
+
+    #[test]
     fn exchange_returns_the_issued_token_from_a_fixture_host() {
         let token = token64();
         let (addr, seen) = http_fixture(
@@ -1017,6 +1316,15 @@ mod tests {
                 harness.get_by_label(l10n::text(loc, Key::CoachCauseFirewall));
                 harness.get_by_label(l10n::text(loc, Key::CoachCauseInstall));
                 harness.get_by_label(l10n::text(loc, Key::CoachManualOk));
+                // The typed-target field is there to be used, labelled (the
+                // visible label and the field's accessible name share the
+                // text, as on the pairing-code field, so query all).
+                assert!(
+                    harness
+                        .get_all_by_label(l10n::text(loc, Key::LabelProbeTarget))
+                        .count()
+                        >= 1
+                );
             }
         }
     }

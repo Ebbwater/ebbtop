@@ -728,14 +728,26 @@ strings! {
     ScanningSegment => ("scanning this network segment…", "正在扫描此网段…", "正在掃描此網段…"),
     BtnFindAgents => ("Find agents on this network", "查找此网络中的代理", "尋找此網路中的代理程式"),
     HoverFindAgents => (
-        "UDP broadcast probe, 1.4 s, cancellable",
-        "UDP 广播探测，1.4 秒，可取消",
-        "UDP 廣播探測，1.4 秒，可取消"
+        "UDP broadcast plus any typed or Tailscale-peer targets, cancellable",
+        "UDP 广播探测，加上手动输入或 Tailscale 对等目标，可取消",
+        "UDP 廣播探測，加上手动輸入或 Tailscale 對等目標，可取消"
     ),
     ScanScopeNote => (
-        "Scans this network segment only: broadcast does not cross routers, VLANs or a VPN/tailnet. Reachable over a tailnet or another subnet? Enter the address yourself below.",
-        "仅扫描此网段：广播不会穿过路由器、VLAN 或 VPN/tailnet。若目标在 tailnet 或其他子网中可达，请在下方自己输入地址。",
-        "僅掃描此網段：廣播不會穿過路由器、VLAN 或 VPN/tailnet。若目標在 tailnet 或其他子網段中可達，請在下方自行輸入位址。"
+        "Broadcast finds agents on this segment only: it does not cross routers, VLANs or a VPN/tailnet. For a tailnet, VPN or another subnet, type an address or small network below (e.g. 100.64.1.20 or 100.64.1.0/26) — online Tailscale peers are included automatically — then Find agents again.",
+        "广播只能找到本网段的代理：无法穿过路由器、VLAN 或 VPN/tailnet。若目标在 tailnet、VPN 或其他子网，请在下方输入地址或小网段（例如 100.64.1.20 或 100.64.1.0/26）——在线的 Tailscale 对等节点会自动包含——然后再次查找代理。",
+        "廣播只能找到本網段的代理程式：無法穿過路由器、VLAN 或 VPN/tailnet。若目標在 tailnet、VPN 或其他子網段，請在下方輸入位址或小網段（例如 100.64.1.20 或 100.64.1.0/26）——線上的 Tailscale 對等節點會自動包含——然後再次尋找代理程式。"
+    ),
+    LabelProbeTarget => ("Address/network to probe", "要探测的地址/网段", "要探測的位址/網段"),
+    HintProbeTarget => (
+        "optional — e.g. 100.64.1.20 or 100.64.1.0/26",
+        "可选 — 例如 100.64.1.20 或 100.64.1.0/26",
+        "可選 — 例如 100.64.1.20 或 100.64.1.0/26"
+    ),
+    BadProbeTarget => ("cannot probe that target: {}", "无法探测该目标：{}", "無法探測該目標：{}"),
+    TailnetPeersNote => (
+        "including {} Tailscale peer(s)",
+        "包括 {} 个 Tailscale 对等节点",
+        "包括 {} 個 Tailscale 對等節點"
     ),
     BtnUseThisHost => ("Use this host", "使用此主机", "使用此主機"),
     HoverUseThisHost => (
@@ -744,17 +756,17 @@ strings! {
         "選擇此代理程式並用配對碼配對"
     ),
     NoAgentAnswered => (
-        "No agent answered. Check that the host runs the agent with discovery enabled (EBBTOP_AGENT_DISCOVERY is on by default), that its firewall allows UDP 45978, or enter the address yourself below.",
-        "没有代理响应。请检查主机是否启用了发现功能来运行代理（EBBTOP_AGENT_DISCOVERY 默认开启）、其防火墙是否允许 UDP 45978，或在下方自己输入地址。",
-        "沒有代理程式回應。請確認主機是否啟用探索功能執行代理程式（EBBTOP_AGENT_DISCOVERY 預設開啟）、其防火牆是否允許 UDP 45978，或在下方自行輸入位址。"
+        "No agent answered. Check that the host runs the agent with discovery enabled (EBBTOP_AGENT_DISCOVERY is on by default), that its firewall allows UDP 45978, or enter the address yourself below. If you typed an address to probe, its firewall must allow UDP 45978 as well as TCP 45976.",
+        "没有代理响应。请检查主机是否启用了发现功能来运行代理（EBBTOP_AGENT_DISCOVERY 默认开启）、其防火墙是否允许 UDP 45978，或在下方自己输入地址。若您输入了要探测的地址，其防火墙必须同时允许 UDP 45978 和 TCP 45976。",
+        "沒有代理程式回應。請確認主機是否啟用探索功能執行代理程式（EBBTOP_AGENT_DISCOVERY 預設開啟）、其防火牆是否允許 UDP 45978，或在下方自行輸入位址。若您輸入了要探測的位址，其防火牆必須同時允許 UDP 45978 與 TCP 45976。"
     ),
     CoachRunOnHost => ("On the agent host, run:", "在代理主机上运行：", "在代理程式主機上執行："),
     BtnCopyPairCommand => ("Copy command", "复制命令", "複製命令"),
     CoachCopied => ("copied", "已复制", "已複製"),
     CoachCauseSegment => (
-        "Another segment or tailnet: broadcast cannot reach it. Enter the address below.",
-        "主机在其他网段或 tailnet：广播无法到达。请在下方输入地址。",
-        "主機在其他網段或 tailnet：廣播無法送達。請在下方輸入位址。"
+        "Another segment or tailnet: broadcast cannot reach it. Type the address or network to probe above, choose a Tailscale peer if one is listed, or use the manual address below.",
+        "主机在其他网段或 tailnet：广播无法到达。请在上方输入要探测的地址或网段、选择列出的 Tailscale 对等节点，或使用下方手动地址。",
+        "主機在其他網段或 tailnet：廣播無法送達。請在上方輸入要探測的位址或網段、選擇列出的 Tailscale 對等節點，或使用下方手動位址。"
     ),
     CoachCauseFirewall => (
         "UDP 45978 blocked on the agent host: allow it, or use the manual address below.",
