@@ -701,3 +701,20 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   + service decision) / 126c (bootstraps) / 126d (packaging/CI/docs) and
   live Win11 verification — all owner-host-dependent. #137 GUI read-path
   subagent (`ses_d8cb32e2`) still running.
+- 2026-12-14: **Round 6 complete: #137 fully closed (`44ed978`, pushed).**
+  The GUI-read-path subagent died on the free-plan quota after leaving ~1,620
+  uncommitted lines plus one borrow error; the coordinator finished it by hand:
+  fixed the egui `open` borrow (close through a flag), caught two real layout
+  regressions the partial work introduced (a new top-bar control squeezed the
+  480 px header and shifted the documented tab order), hid the control in the
+  narrow header, updated the a11y pins **together with** the audit table (zoom
+  census 169→170 visible runs at 100 %, Kill at tab index 14), added the README
+  bullet, fixed a clippy doc-comment, committed `fd1748e`. Local gate: gui 382 /
+  core 161 / agent 294 (broadcast skipped), fmt + clippy clean, Store feature
+  clean. CI after push: **ci ✓, macos-gui ✓, macos-agent ✓**. Issue #137 closed
+  with evidence (issuecomment-7690928213).
+  Open issues: **6** — #126 (Windows agent; 126b–d need a live Windows host),
+  #92 (Narrator pass; needs a person), #60 (W2 site branch merge), #56 (U2
+  parent; live GUI run + adoption items), #55 (recruitment approval), #54
+  (U1-gated decision). No engineering-actionable work remains that is not
+  blocked on a person, a Windows host, or a site-repo merge.
