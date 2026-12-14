@@ -723,7 +723,7 @@ impl App {
         {
             app.update_auto = true;
             if app.update.due() {
-                app.update.start(update::fetch_latest_release);
+                app.start_update_check();
             }
         }
         app.update_title(&ctx);
@@ -848,6 +848,37 @@ impl App {
         }
         self.cfg.language = loc.id().to_string();
         let _ = store::save_config(&self.cfg);
+    }
+
+    /// Switch the update channel (#132): store the canonical id like every
+    /// other persisted setting. Nothing else changes — an already-fetched
+    /// offer stays until the next check, the prompt-once state keys on
+    /// version strings either way, and installing a migration stable never
+    /// calls this: leaving Dev stays the user's explicit Settings choice.
+    /// Compiled out of Store builds with the rest of the updater.
+    #[cfg(not(feature = "store"))]
+    fn set_update_channel(&mut self, channel: store::UpdateChannel) {
+        if self.cfg.resolved_update_channel() == channel {
+            return;
+        }
+        self.cfg.update_channel = channel.id().to_string();
+        let _ = store::save_config(&self.cfg);
+    }
+
+    /// Start a release check on the configured channel (#132). Stable is
+    /// the unchanged `/latest` check; Dev fetches the fixed version asset
+    /// plus the newest stable tag for the migration rule. Every call site
+    /// (launch auto-check, the 24 h due re-check, the Updates tab button,
+    /// the dialog's recheck) goes through here so the channel is honoured
+    /// everywhere. Compiled out of Store builds.
+    #[cfg(not(feature = "store"))]
+    fn start_update_check(&mut self) {
+        match self.cfg.resolved_update_channel() {
+            store::UpdateChannel::Stable => self.update.start(update::fetch_latest_release),
+            store::UpdateChannel::Dev => self
+                .update
+                .start_dev(update::fetch_dev_version, update::fetch_latest_release),
+        }
     }
 
     fn build_rt() -> Option<tokio::runtime::Runtime> {
@@ -1336,7 +1367,7 @@ impl App {
                 }
             }
             if self.update_auto && self.update.due() {
-                self.update.start(update::fetch_latest_release);
+                self.start_update_check();
             }
             if self.update.should_prompt() {
                 self.update_open = true;
@@ -5659,9 +5690,45 @@ impl App {
             }
         };
         ui.label(RichText::new(status).monospace().color(w::dim()));
+        // Update channel (#132): Stable by default; Dev opts into rolling
+        // main builds. This pane is compiled out of Store builds, so the
+        // picker never appears there. The Dev option carries the honest
+        // hover (rolling main may break, GitHub build only, switch back
+        // any time); the pick persists immediately like every other
+        // setting here and applies from the next manual or due check.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(l10n::text(loc, Key::UpdateChannelLabel))
+                    .strong()
+                    .color(w::text()),
+            );
+            let mut chosen = None;
+            for opt in store::UpdateChannel::ALL {
+                let (key, hover) = match opt {
+                    store::UpdateChannel::Stable => (Key::UpdateChannelStable, None),
+                    store::UpdateChannel::Dev => {
+                        (Key::UpdateChannelDev, Some(Key::UpdateChannelDevHover))
+                    }
+                };
+                let mut label = ui.selectable_label(
+                    self.cfg.resolved_update_channel() == opt,
+                    l10n::text(loc, key),
+                );
+                if let Some(hover) = hover {
+                    label = label.on_hover_text(l10n::text(loc, hover));
+                }
+                if label.clicked() && self.cfg.resolved_update_channel() != opt {
+                    chosen = Some(opt);
+                }
+            }
+            if let Some(opt) = chosen {
+                self.set_update_channel(opt);
+            }
+        });
         ui.add_space(6.0);
         if ui.button(l10n::text(loc, Key::BtnCheckUpdates)).clicked() {
-            self.update.start(update::fetch_latest_release);
+            self.start_update_check();
         }
         // Re-offer a declined-but-still-available release without
         // re-popping the dialog.
@@ -5723,13 +5790,29 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 match self.update.status() {
-                    UpdateStatus::Available { version, .. }
-                    | UpdateStatus::Accepted { version, .. } => {
+                    UpdateStatus::Available {
+                        version,
+                        stable_migration,
+                        ..
+                    }
+                    | UpdateStatus::Accepted {
+                        version,
+                        stable_migration,
+                        ..
+                    } => {
                         ui.label(l10n::fmt(
                             loc,
                             Key::UpdateAvailBody,
                             &[version, update::current_version()],
                         ));
+                        // Dev -> Stable migration (#132): say plainly that
+                        // the stable release for this Dev build's base is
+                        // being offered, and that staying on Dev remains
+                        // the user's Settings choice (accepting installs
+                        // the stable; it never flips the channel).
+                        if *stable_migration {
+                            ui.label(l10n::text(loc, Key::UpdateStableMigrationNote));
+                        }
                         ui.horizontal(|ui| {
                             if ui.button(l10n::text(loc, Key::BtnDownload)).clicked() {
                                 act = Act::Accept;
@@ -5780,7 +5863,7 @@ impl App {
                 open = false;
             }
             Act::Restart => self.restart_for_update(ctx),
-            Act::Recheck => self.update.start(update::fetch_latest_release),
+            Act::Recheck => self.start_update_check(),
         }
         // Accepted is transient (download starts next frame); Failed stays
         // for retry; everything else terminal closes the dialog.
@@ -5805,7 +5888,9 @@ impl App {
     #[cfg(not(feature = "store"))]
     fn begin_update_download(&mut self) {
         let (version, assets) = match self.update.status() {
-            UpdateStatus::Accepted { version, assets } => (version.clone(), assets.clone()),
+            UpdateStatus::Accepted {
+                version, assets, ..
+            } => (version.clone(), assets.clone()),
             _ => return,
         };
         let Some(asset) = core_update::asset_name_for_current_platform() else {

@@ -18,11 +18,12 @@
 // sites in app.rs; on a Linux dev build they are intentionally dead.
 #![cfg_attr(target_os = "linux", allow(dead_code))]
 
+use std::cmp::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ebbtop_core::update::{
-    MACOS_ASSET, ReleaseAsset, SUMS_ASSET, WINDOWS_ASSET, is_update_available,
+    MACOS_ASSET, ReleaseAsset, SUMS_ASSET, WINDOWS_ASSET, compare_versions, is_update_available,
 };
 
 /// Web endpoint for the newest stable release (`/latest` already excludes
@@ -35,6 +36,23 @@ pub const RELEASES_LATEST_URL: &str = "https://github.com/Ebbwater/ebbtop/releas
 /// Base for direct release-asset downloads (also web requests, no API
 /// quota): `<base>/<tag>/<asset>`.
 pub const RELEASE_DOWNLOAD_BASE_URL: &str = "https://github.com/Ebbwater/ebbtop/releases/download";
+
+/// Fixed tag of the rolling Dev prerelease (`#132`, GitHub build only).
+/// `/releases/latest` never points at a prerelease, so the Dev check reads
+/// a fixed-version asset under this tag instead of the newest release.
+/// Assets are downloaded from this tag too (`release_download_url("dev",
+/// asset)`), while the *version* offered is the stamp inside the version
+/// asset, never the tag.
+pub const DEV_TAG: &str = "dev";
+
+/// Plain-text Dev version asset: its first token is the current Dev stamp
+/// (`<next-stable>-dev.<counter>`). Uploaded last by the dev workflow, so
+/// its presence at a new value means the rest of the set is already there.
+pub const DEV_VERSION_ASSET: &str = "ebbtop-dev-version.txt";
+
+/// Fixed Dev-check URL (plain web request, no API quota, no `/latest`).
+pub const DEV_VERSION_URL: &str =
+    "https://github.com/Ebbwater/ebbtop/releases/download/dev/ebbtop-dev-version.txt";
 
 /// Automatic re-check cadence from the spec.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
@@ -73,6 +91,76 @@ fn known_release_assets(tag: &str) -> Vec<ReleaseAsset> {
         .collect()
 }
 
+/// True when `s` is a Dev stamp of the shape this build's updater and the
+/// dev workflow share: `[v]<digits.digits...> -dev.<counter>` with a purely
+/// numeric counter (`0.5.1-dev.42`). A stable tag, a word, or a stamp with
+/// extra dotted parts is not a Dev version and must never be offered (or
+/// mistaken for the running build) on the Dev channel.
+pub fn is_dev_version(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_prefix('v').unwrap_or(t);
+    let Some((base, counter)) = t.split_once("-dev.") else {
+        return false;
+    };
+    let base_ok = !base.is_empty()
+        && base
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let counter_ok = !counter.is_empty() && counter.bytes().all(|b| b.is_ascii_digit());
+    base_ok && counter_ok
+}
+
+/// The release base of a version: everything before the first `-`, with any
+/// leading `v` stripped (`0.5.1-dev.42` -> `0.5.1`, `v0.5.1` -> `0.5.1`).
+/// The migration rule (#132) compares bases, because the plain numeric
+/// compare ranks every `dev.N > 0` above its own base stable.
+pub fn version_base(s: &str) -> &str {
+    let t = s.trim();
+    let t = t.strip_prefix('v').unwrap_or(t);
+    t.split('-').next().unwrap_or(t)
+}
+
+/// Dev version out of a version-asset body: the first whitespace-separated
+/// token, kept only when it is a Dev-shaped stamp. Anything else (empty
+/// body, prose, a bare stable tag) is not a version this channel can offer.
+pub fn parse_dev_version_body(body: &str) -> Option<String> {
+    let token = body.split_whitespace().next()?;
+    is_dev_version(token).then(|| token.to_string())
+}
+
+/// The stable tag the Dev -> Stable migration (#132) may surface for
+/// `current`, or `None` when it must not.
+///
+/// The rule, all of it load-bearing:
+/// * `current` is itself a Dev build — a stable build on the Dev channel
+///   has nothing to migrate (and must not be re-offered its own version).
+/// * the fetched stable tag is a real stable-domain version (the
+///   `/latest` redirect only ever names one; anything else is refused).
+/// * the stable *base* is greater than or equal to the running Dev
+///   build's *base* — so `0.5.1-dev.42` is offered stable `0.5.1` (equal
+///   bases) and `0.5.2`, but never `0.5.0` (an older base is a downgrade).
+/// * it is not the version already running, by the plain compare.
+///
+/// The equal-bases case deliberately overrides downgrade protection: the
+/// plain compare ranks the dev build above its base stable, yet that
+/// stable is exactly the release the dev build was based on, and stranding
+/// the user above it is the failure this rule exists to prevent.
+fn stable_migration_tag(current: &str, stable_fetched: &Result<String, String>) -> Option<String> {
+    let Ok(raw) = stable_fetched else {
+        return None;
+    };
+    let tag = raw.trim();
+    if tag.is_empty()
+        || !is_dev_version(current)
+        || crate::version::stable_components(tag).is_none()
+        || compare_versions(current, tag) == Ordering::Equal
+        || compare_versions(version_base(tag), version_base(current)) == Ordering::Less
+    {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
 /// Outcome of one finished check. `Available` carries the release's
 /// asset list so the download step needs no second fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +168,10 @@ pub enum CheckOutcome {
     Available {
         version: String,
         assets: Vec<ReleaseAsset>,
+        /// Dev -> Stable migration (#132): `version`/`assets` name the
+        /// stable release, not a Dev build, so the dialog can say so
+        /// plainly. Accepting it never switches the configured channel.
+        stable_migration: bool,
     },
     UpToDate {
         version: String,
@@ -100,9 +192,63 @@ pub fn decide(current: &str, fetched: Result<String, String>) -> CheckOutcome {
                 CheckOutcome::Available {
                     assets: known_release_assets(&tag),
                     version: tag,
+                    stable_migration: false,
                 }
             } else {
                 CheckOutcome::UpToDate { version: tag }
+            }
+        }
+    }
+}
+
+/// Decide the outcome of a Dev-channel check (#132) from this build's
+/// version and the two fetches: the Dev version asset and the newest
+/// stable tag.
+///
+/// Precedence, deliberate:
+/// 1. The Dev fetch failed (or carries no Dev-shaped stamp): `Failed`.
+///    The stable fetch is not consulted for an offer the dev channel
+///    itself could not prove. Real fetchers map every transport failure
+///    to the one detail-free string, exactly as the stable check does.
+/// 2. Dev -> Stable migration: a running Dev build whose base the newest
+///    stable has reached (see `stable_migration_tag`) is offered that
+///    stable release, its assets under the stable tag. This outranks a
+///    newer Dev stamp: the stable is the release the dev build was based
+///    on, and surfacing it instead of silently staying above it is the
+///    point of the channel's exit. The channel setting is untouched;
+///    leaving Dev stays the user's Settings choice.
+/// 3. A newer Dev stamp: offered, assets under the fixed `dev` tag,
+///    version keyed on the stamp string itself (prompt-once state).
+/// 4. Otherwise up to date at the fetched Dev stamp. An older or equal
+///    Dev stamp is never offered (downgrade protection), and a failed
+///    stable fetch only disables step 2 — it never suppresses a proven
+///    newer Dev build from step 3.
+pub fn decide_dev(
+    current: &str,
+    dev_fetched: Result<String, String>,
+    stable_fetched: Result<String, String>,
+) -> CheckOutcome {
+    match dev_fetched {
+        Err(e) => CheckOutcome::Failed(e),
+        Ok(raw) => {
+            let Some(dev) = parse_dev_version_body(&raw) else {
+                return CheckOutcome::Failed("no release tag".into());
+            };
+            if let Some(tag) = stable_migration_tag(current, &stable_fetched) {
+                return CheckOutcome::Available {
+                    assets: known_release_assets(&tag),
+                    version: tag,
+                    stable_migration: true,
+                };
+            }
+            if is_update_available(current, &dev) {
+                CheckOutcome::Available {
+                    assets: known_release_assets(DEV_TAG),
+                    version: dev,
+                    stable_migration: false,
+                }
+            } else {
+                CheckOutcome::UpToDate { version: dev }
             }
         }
     }
@@ -116,6 +262,9 @@ pub enum UpdateStatus {
     Available {
         version: String,
         assets: Vec<ReleaseAsset>,
+        /// Dev -> Stable migration offer (#132); see
+        /// `CheckOutcome::Available::stable_migration`.
+        stable_migration: bool,
     },
     UpToDate {
         version: String,
@@ -126,6 +275,7 @@ pub enum UpdateStatus {
     Accepted {
         version: String,
         assets: Vec<ReleaseAsset>,
+        stable_migration: bool,
     },
     /// Verified download in flight; `done` is bytes written so far.
     Downloading {
@@ -218,10 +368,39 @@ impl UpdateCheck {
         }
     }
 
-    /// Spawn the check thread. No-op while one is already running. The
+    /// Spawn the stable check thread. No-op while one is already running. The
     /// thread compares against this build's version and posts the outcome;
     /// the caller never blocks.
     pub fn start(&mut self, fetch: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        self.start_inner(move |current| decide(&current, fetch()));
+    }
+
+    /// Spawn the Dev-channel check thread (#132): `fetch_dev` reads the
+    /// fixed version asset, `fetch_stable` the newest stable tag, both off
+    /// the UI thread. A failed Dev fetch short-circuits the stable fetch
+    /// (the outcome is already `Failed`); the prompt-once state and the
+    /// 24 h `due()` cadence are the same shared state as the stable check,
+    /// keyed for Dev offers on the Dev stamp string itself.
+    pub fn start_dev(
+        &mut self,
+        fetch_dev: impl FnOnce() -> Result<String, String> + Send + 'static,
+        fetch_stable: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        self.start_inner(move |current| {
+            let dev = fetch_dev();
+            let stable = if dev.is_ok() {
+                fetch_stable()
+            } else {
+                Err("update check unavailable".to_string())
+            };
+            decide_dev(&current, dev, stable)
+        });
+    }
+
+    /// Shared spawn for both channels: one thread, one outcome channel, one
+    /// `Checking` status. `decide_once` receives this build's version on
+    /// the spawned thread and runs the channel's fetches there.
+    fn start_inner(&mut self, decide_once: impl FnOnce(String) -> CheckOutcome + Send + 'static) {
         if self.rx.is_some() {
             return;
         }
@@ -232,7 +411,7 @@ impl UpdateCheck {
         let spawned = std::thread::Builder::new()
             .name("ebbtop-update-check".into())
             .spawn(move || {
-                let _ = tx.send(decide(&current, fetch()));
+                let _ = tx.send(decide_once(current));
             });
         if spawned.is_err() {
             // Practically unreachable; park the retry at the next interval
@@ -262,9 +441,15 @@ impl UpdateCheck {
                 self.rx = None;
                 self.last_check = Some(Instant::now());
                 self.status = match outcome {
-                    CheckOutcome::Available { version, assets } => {
-                        UpdateStatus::Available { version, assets }
-                    }
+                    CheckOutcome::Available {
+                        version,
+                        assets,
+                        stable_migration,
+                    } => UpdateStatus::Available {
+                        version,
+                        assets,
+                        stable_migration,
+                    },
                     CheckOutcome::UpToDate { version } => UpdateStatus::UpToDate { version },
                     CheckOutcome::Failed(e) => UpdateStatus::Failed(e),
                 };
@@ -385,10 +570,16 @@ impl UpdateCheck {
     /// User approved the available version; the dialog starts the verified
     /// download for it on the next frame.
     pub fn accept(&mut self) {
-        if let UpdateStatus::Available { version, assets } = &self.status {
+        if let UpdateStatus::Available {
+            version,
+            assets,
+            stable_migration,
+        } = &self.status
+        {
             self.status = UpdateStatus::Accepted {
                 version: version.clone(),
                 assets: assets.clone(),
+                stable_migration: *stable_migration,
             };
         }
     }
@@ -445,6 +636,32 @@ pub fn fetch_latest_release() -> Result<String, String> {
         .and_then(|v| v.to_str().ok())
         .ok_or_else(unavailable)?;
     tag_from_release_location(location).ok_or_else(unavailable)
+}
+
+/// Dev-channel fetch (#132): the current Dev stamp out of the fixed
+/// plain-text version asset (`DEV_VERSION_URL`). Unlike the stable check
+/// this one follows redirects (a release download answers with a redirect
+/// to the asset CDN; that is the body we want, not a tag). Every failure —
+/// transport, non-success status, or a body whose first token is not a
+/// Dev-shaped stamp — maps to the same one detail-free string as the
+/// stable check, so a failed Dev check is exactly as quiet as a failed
+/// stable one and no URL or status ever reaches the status bar or logs.
+pub fn fetch_dev_version() -> Result<String, String> {
+    let unavailable = || "update check unavailable".to_string();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(format!("ebbtop/{}", current_version()))
+        .build()
+        .map_err(|_| unavailable())?;
+    let resp = client
+        .get(DEV_VERSION_URL)
+        .send()
+        .map_err(|_| unavailable())?;
+    if !resp.status().is_success() {
+        return Err(unavailable());
+    }
+    let body = resp.text().map_err(|_| unavailable())?;
+    parse_dev_version_body(&body).ok_or_else(unavailable)
 }
 
 /// Download destination for a release asset: the OS temp dir, named
@@ -954,6 +1171,7 @@ mod tests {
         u.status = UpdateStatus::Available {
             version: "v0.3.0".into(),
             assets: Vec::new(),
+            stable_migration: false,
         };
         assert!(
             !u.should_prompt(),
@@ -962,6 +1180,7 @@ mod tests {
         u.status = UpdateStatus::Available {
             version: "v0.4.0".into(),
             assets: Vec::new(),
+            stable_migration: false,
         };
         assert!(u.should_prompt(), "a newer version must still prompt");
     }
@@ -1058,8 +1277,13 @@ mod tests {
     #[test]
     fn decide_carries_asset_urls() {
         match decide("0.2.0", Ok("v9.9.9".into())) {
-            CheckOutcome::Available { version, assets } => {
+            CheckOutcome::Available {
+                version,
+                assets,
+                stable_migration,
+            } => {
                 assert_eq!(version, "v9.9.9");
+                assert!(!stable_migration, "the stable channel never migrates");
                 assert_eq!(
                     ebbtop_core::update::release_asset_url(&assets, "ebbtop.exe").as_deref(),
                     Some("https://github.com/Ebbwater/ebbtop/releases/download/v9.9.9/ebbtop.exe")
@@ -1075,6 +1299,330 @@ mod tests {
             }
             other => panic!("expected Available, got {other:?}"),
         }
+    }
+
+    // --- Dev channel (#132): stamp shape, decide_dev, prompt-once ---
+
+    #[test]
+    fn dev_stamp_shape_and_base() {
+        for good in ["0.5.1-dev.42", "v0.5.1-dev.42", "0.5.2-dev.1", "1.0-dev.7"] {
+            assert!(is_dev_version(good), "{good:?} is a Dev stamp");
+        }
+        for bad in [
+            "0.5.1",
+            "v0.5.1",
+            "0.5.1-beta",
+            "0.5.1-dev",
+            "0.5.1-dev.",
+            "0.5.1-dev.x",
+            "0.5.1-dev.42.1",
+            "-dev.42",
+            "dev.42",
+            "hello",
+            "",
+        ] {
+            assert!(!is_dev_version(bad), "{bad:?} is not a Dev stamp");
+        }
+        assert_eq!(version_base("0.5.1-dev.42"), "0.5.1");
+        assert_eq!(version_base("v0.5.1"), "0.5.1");
+        assert_eq!(version_base("0.5.1"), "0.5.1");
+        // The version asset is one stamp token; a trailing newline (or a
+        // second line) must not change what parses.
+        assert_eq!(
+            parse_dev_version_body("0.5.1-dev.42\n").as_deref(),
+            Some("0.5.1-dev.42")
+        );
+        assert_eq!(parse_dev_version_body("garbage\n"), None);
+        assert_eq!(parse_dev_version_body("  \n"), None);
+        assert_eq!(parse_dev_version_body("v0.5.1\n"), None);
+    }
+
+    #[test]
+    fn decide_dev_offers_newer_dev_under_the_dev_tag() {
+        // A stable build that opts into Dev is offered the next stamp,
+        // assets under the fixed `dev` tag (not under the stamp), keyed
+        // for prompt-once on the stamp string itself.
+        match decide_dev("0.5.1", Ok("0.5.1-dev.42\n".into()), Ok("v0.5.1".into())) {
+            CheckOutcome::Available {
+                version,
+                assets,
+                stable_migration,
+            } => {
+                assert_eq!(version, "0.5.1-dev.42");
+                assert!(!stable_migration);
+                assert_eq!(
+                    ebbtop_core::update::release_asset_url(&assets, "ebbtop.exe").as_deref(),
+                    Some("https://github.com/Ebbwater/ebbtop/releases/download/dev/ebbtop.exe")
+                );
+                assert_eq!(
+                    ebbtop_core::update::release_asset_url(&assets, INSTALL_PS1_ASSET).as_deref(),
+                    Some(release_download_url(DEV_TAG, INSTALL_PS1_ASSET).as_str())
+                );
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+        // An older dev build offered the next counter: still a Dev offer,
+        // because the stable fetched here predates its base (no migration).
+        match decide_dev(
+            "0.5.1-dev.41",
+            Ok("0.5.1-dev.42".into()),
+            Ok("v0.5.0".into()),
+        ) {
+            CheckOutcome::Available {
+                version,
+                stable_migration,
+                ..
+            } => {
+                assert_eq!(version, "0.5.1-dev.42");
+                assert!(!stable_migration);
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decide_dev_migrates_to_stable_at_or_above_the_dev_base() {
+        // Equal bases: stable 0.5.1 is what 0.5.1-dev.42 was based on.
+        // The plain compare ranks the dev build higher, yet the stable is
+        // offered (the migration exception), under the stable tag.
+        match decide_dev(
+            "0.5.1-dev.42",
+            Ok("0.5.1-dev.42".into()),
+            Ok("v0.5.1".into()),
+        ) {
+            CheckOutcome::Available {
+                version,
+                assets,
+                stable_migration,
+            } => {
+                assert_eq!(version, "v0.5.1");
+                assert!(stable_migration);
+                assert_eq!(
+                    ebbtop_core::update::release_asset_url(&assets, "ebbtop.exe").as_deref(),
+                    Some("https://github.com/Ebbwater/ebbtop/releases/download/v0.5.1/ebbtop.exe")
+                );
+            }
+            other => panic!("expected migration Available, got {other:?}"),
+        }
+        // Migration outranks even a newer Dev stamp (pinned precedence):
+        // surfacing the stable the dev build was based on is the exit.
+        match decide_dev(
+            "0.5.1-dev.42",
+            Ok("0.5.1-dev.43".into()),
+            Ok("v0.5.1".into()),
+        ) {
+            CheckOutcome::Available {
+                version,
+                stable_migration,
+                ..
+            } => {
+                assert_eq!(version, "v0.5.1");
+                assert!(stable_migration);
+            }
+            other => panic!("expected migration Available, got {other:?}"),
+        }
+        // A stable above the dev base migrates too (and is newer anyway).
+        match decide_dev(
+            "0.5.1-dev.42",
+            Ok("0.5.1-dev.42".into()),
+            Ok("v0.5.2".into()),
+        ) {
+            CheckOutcome::Available {
+                version,
+                stable_migration,
+                ..
+            } => {
+                assert_eq!(version, "v0.5.2");
+                assert!(stable_migration);
+            }
+            other => panic!("expected migration Available, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decide_dev_never_migrates_below_the_dev_base_or_for_stable_builds() {
+        // The other direction: stable 0.5.0 has a base below the running
+        // dev build's base, so offering it would be a downgrade. No dev
+        // offer either (stamp unchanged): up to date at the fetched stamp.
+        assert_eq!(
+            decide_dev(
+                "0.5.1-dev.42",
+                Ok("0.5.1-dev.42".into()),
+                Ok("v0.5.0".into()),
+            ),
+            CheckOutcome::UpToDate {
+                version: "0.5.1-dev.42".into()
+            }
+        );
+        // A prerelease-shaped "stable" tag is outside the stable domain
+        // and never migrates, even with a higher base.
+        assert_eq!(
+            decide_dev(
+                "0.5.1-dev.42",
+                Ok("0.5.1-dev.42".into()),
+                Ok("v0.5.2-beta".into()),
+            ),
+            CheckOutcome::UpToDate {
+                version: "0.5.1-dev.42".into()
+            }
+        );
+        // A stable build on the Dev channel has nothing to migrate: the
+        // same-version stable is not re-offered to it. Dev counter 0
+        // compares equal to its base, so nothing is offered at all.
+        assert_eq!(
+            decide_dev("0.5.1", Ok("0.5.1-dev.0".into()), Ok("v0.5.1".into())),
+            CheckOutcome::UpToDate {
+                version: "0.5.1-dev.0".into()
+            }
+        );
+    }
+
+    #[test]
+    fn decide_dev_refuses_downgrades_on_both_inputs() {
+        // Older Dev stamp than the running Dev build: never offered.
+        assert_eq!(
+            decide_dev(
+                "0.5.1-dev.42",
+                Ok("0.5.1-dev.41".into()),
+                Ok("v0.5.0".into()),
+            ),
+            CheckOutcome::UpToDate {
+                version: "0.5.1-dev.41".into()
+            }
+        );
+        // A stable build ahead of the whole Dev line is not sent backwards
+        // to an older dev stamp, and the equal stable is not an offer.
+        assert_eq!(
+            decide_dev("0.6.0", Ok("0.5.1-dev.99".into()), Ok("v0.6.0".into()),),
+            CheckOutcome::UpToDate {
+                version: "0.5.1-dev.99".into()
+            }
+        );
+    }
+
+    #[test]
+    fn decide_dev_failure_is_the_quiet_detail_free_string() {
+        // A failed Dev fetch fails the whole check with the fetcher's one
+        // string, even when the stable fetch succeeded: identical to the
+        // stable channel's failure behaviour, nothing newer surfaced.
+        assert_eq!(
+            decide_dev(
+                "0.5.1",
+                Err("update check unavailable".into()),
+                Ok("v9.9.9".into()),
+            ),
+            CheckOutcome::Failed("update check unavailable".into())
+        );
+        // A body with no Dev-shaped stamp is unusable, like the stable
+        // decide's empty tag.
+        for body in ["", "  \n", "hello\n", "v0.9.9\n"] {
+            assert_eq!(
+                decide_dev("0.5.1", Ok(body.into()), Ok("v0.5.1".into())),
+                CheckOutcome::Failed("no release tag".into()),
+                "body {body:?}"
+            );
+        }
+        // A failed stable fetch only disables migration: a proven newer
+        // Dev stamp is still offered, and with no newer stamp the check
+        // is simply up to date. Quiet either way.
+        match decide_dev(
+            "0.5.1",
+            Ok("0.5.1-dev.42".into()),
+            Err("update check unavailable".into()),
+        ) {
+            CheckOutcome::Available {
+                version,
+                stable_migration,
+                ..
+            } => {
+                assert_eq!(version, "0.5.1-dev.42");
+                assert!(!stable_migration);
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+        assert_eq!(
+            decide_dev(
+                "0.5.1-dev.42",
+                Ok("0.5.1-dev.42".into()),
+                Err("update check unavailable".into()),
+            ),
+            CheckOutcome::UpToDate {
+                version: "0.5.1-dev.42".into()
+            }
+        );
+    }
+
+    #[test]
+    fn dev_check_prompts_once_per_stamp_and_keeps_the_cadence() {
+        let mut c = UpdateCheck::with_interval(Duration::from_secs(60));
+        c.start_dev(|| Ok("0.9.9-dev.7\n".into()), || Ok("v0.0.1".into()));
+        assert!(poll_settled(&mut c), "finished dev check transitions");
+        assert!(
+            matches!(c.status(), UpdateStatus::Available { version, stable_migration: false, .. } if version == "0.9.9-dev.7"),
+            "got {:?}",
+            c.status()
+        );
+        assert!(c.should_prompt(), "fresh dev stamp prompts");
+        assert!(!c.due(), "just checked: shared 24 h cadence state");
+        c.mark_notified();
+        assert!(!c.should_prompt(), "prompted stamp stays quiet");
+        c.accept();
+        assert!(
+            matches!(
+                c.status(),
+                UpdateStatus::Accepted {
+                    stable_migration: false,
+                    ..
+                }
+            ),
+            "got {:?}",
+            c.status()
+        );
+        // The next stamp re-prompts (prompt-once keys on the stamp string).
+        c.start_dev(|| Ok("0.9.9-dev.8".into()), || Ok("v0.0.1".into()));
+        assert!(poll_settled(&mut c));
+        assert!(c.should_prompt(), "newer stamp re-prompts");
+    }
+
+    #[test]
+    fn dev_check_failure_short_circuits_the_stable_fetch() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        static STABLE_FETCHED: AtomicBool = AtomicBool::new(false);
+        STABLE_FETCHED.store(false, AtomicOrdering::Relaxed);
+        let mut c = UpdateCheck::with_interval(Duration::from_secs(60));
+        c.start_dev(
+            || Err("update check unavailable".to_string()),
+            || {
+                STABLE_FETCHED.store(true, AtomicOrdering::Relaxed);
+                Ok("v9.9.9".to_string())
+            },
+        );
+        assert!(poll_settled(&mut c), "finished dev check transitions");
+        assert_eq!(
+            c.status(),
+            &UpdateStatus::Failed("update check unavailable".into())
+        );
+        assert!(
+            !STABLE_FETCHED.load(AtomicOrdering::Relaxed),
+            "a failed dev fetch must not consult the stable endpoint"
+        );
+        assert!(!c.should_prompt(), "a failed dev check prompts nothing");
+    }
+
+    #[test]
+    fn accept_carries_the_migration_flag() {
+        let mut c = UpdateCheck::new();
+        c.status = UpdateStatus::Available {
+            version: "v0.5.1".into(),
+            assets: Vec::new(),
+            stable_migration: true,
+        };
+        c.accept();
+        assert!(
+            matches!(c.status(), UpdateStatus::Accepted { version, stable_migration: true, .. } if version == "v0.5.1"),
+            "got {:?}",
+            c.status()
+        );
     }
 
     #[test]

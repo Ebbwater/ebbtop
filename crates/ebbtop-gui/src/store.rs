@@ -29,6 +29,60 @@ fn default_language() -> String {
     "en".to_string()
 }
 
+/// Update-channel default: Stable, the only channel a build offered before
+/// the Dev channel existed (`#132`). Stored as an id string like `language`;
+/// any value this build does not know resolves to Stable (see
+/// [`UpdateChannel::from_config`]), and the raw string is never rewritten.
+fn default_update_channel() -> String {
+    UpdateChannel::Stable.id().to_string()
+}
+
+/// Which release line the in-app updater checks (`#132`).
+///
+/// Stored in `config.json` as the canonical id from [`Self::id`], like the
+/// UI language: missing in old files and unknown values both resolve to
+/// Stable, so a hand edit or a value from a newer build can never silently
+/// enrol a client in the rolling Dev line. The field itself stays a raw
+/// string (see `Config::update_channel`); only resolution interprets it.
+/// The Store build compiles the updater and its picker out, but the field
+/// and this resolution still compile there (config shape is shared).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "store", allow(dead_code))]
+pub enum UpdateChannel {
+    /// Newest stable release only. The default for every install.
+    #[default]
+    Stable,
+    /// Rolling `main` builds from the fixed `dev` prerelease (GitHub build
+    /// only): `<next-stable>-dev.<counter>` stamps, offered one prompt per
+    /// version on the usual 24 h cadence. May break; never called Beta.
+    Dev,
+}
+
+impl UpdateChannel {
+    // Only the (non-Store) picker iterates this; see the enum's allow.
+    #[cfg_attr(feature = "store", allow(dead_code))]
+    pub const ALL: [UpdateChannel; 2] = [UpdateChannel::Stable, UpdateChannel::Dev];
+
+    /// Canonical value stored in `config.json`'s `update_channel` field.
+    pub fn id(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Dev => "dev",
+        }
+    }
+
+    /// Resolve a stored config value. Exact canonical ids only (after
+    /// trimming, mirroring `Locale::from_config`): `"dev"` enrols in the
+    /// Dev channel; every other value — missing, blank, wrong case, a
+    /// future channel — resolves to Stable rather than guessing.
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim() {
+            "dev" => UpdateChannel::Dev,
+            _ => UpdateChannel::Stable,
+        }
+    }
+}
+
 /// Theme default: the scheme this app shipped before themes existed. Stored as
 /// an id string like `language`; any id this build does not know resolves to
 /// this default (see `theme::resolve`), and the raw string is never rewritten.
@@ -118,6 +172,14 @@ pub struct Config {
     /// a newer one still does. Empty means none skipped.
     #[serde(default)]
     pub update_skipped: String,
+    /// Update channel (`#132`): `stable` (default) or `dev`, as a canonical
+    /// id like `language`. Missing in old files and unknown values both
+    /// resolve to Stable (see [`Config::resolved_update_channel`]); the raw
+    /// string is kept as written so a hand edit or a newer build's value is
+    /// never rewritten behind the user's back. Only the GitHub build shows
+    /// or acts on it; Store builds compile the updater out.
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
     /// Agent version whose outdated notice the operator dismissed. A newer
     /// version raises the notice again; nothing here upgrades the agent.
     #[serde(default)]
@@ -162,6 +224,7 @@ impl Default for Config {
             collapsed_workloads: false,
             update_last_check_ms: 0,
             update_skipped: String::new(),
+            update_channel: default_update_channel(),
             agent_update_dismissed: String::new(),
             language: default_language(),
             theme: default_theme(),
@@ -225,6 +288,15 @@ impl Config {
     /// Resolved UI language. Unknown, blank or missing values are English.
     pub fn locale(&self) -> crate::l10n::Locale {
         crate::l10n::Locale::from_config(&self.language)
+    }
+
+    /// Resolved update channel. Unknown, blank or missing values are Stable,
+    /// exactly like `locale` resolves unknown languages to English.
+    // In Store builds the picker/updater are compiled out, so only the raw
+    // field (config shape) remains and this resolution reads as dead.
+    #[cfg_attr(feature = "store", allow(dead_code))]
+    pub fn resolved_update_channel(&self) -> UpdateChannel {
+        UpdateChannel::from_config(&self.update_channel)
     }
 
     fn clamp_active(&mut self) {
@@ -883,6 +955,50 @@ mod tests {
         let c = parse_config(r#"{"sources":[]}"#);
         assert_eq!(c.update_last_check_ms, 0);
         assert!(c.update_skipped.is_empty());
+        // Written before the Dev channel existed: Stable, like every other
+        // updater default in this test.
+        assert_eq!(c.update_channel, "stable");
+        assert_eq!(c.resolved_update_channel(), UpdateChannel::Stable);
+        assert_eq!(Config::default().update_channel, "stable");
+        assert_eq!(
+            Config::default().resolved_update_channel(),
+            UpdateChannel::Stable
+        );
+    }
+
+    /// `#132`: the channel is an id like `language` — `dev` round-trips,
+    /// and anything this build does not know resolves to Stable without
+    /// rewriting the raw stored string.
+    #[test]
+    fn update_channel_roundtrips_and_unknown_is_stable() {
+        assert_eq!(UpdateChannel::Dev.id(), "dev");
+        assert_eq!(UpdateChannel::Stable.id(), "stable");
+        let c = Config {
+            update_channel: "dev".into(),
+            ..Config::default()
+        };
+        assert_eq!(c.resolved_update_channel(), UpdateChannel::Dev);
+        let json = serde_json::to_string(&c).expect("serialize");
+        assert!(json.contains("\"update_channel\":\"dev\""), "{json}");
+        let back = parse_config(&json);
+        assert_eq!(back, c);
+        assert_eq!(back.resolved_update_channel(), UpdateChannel::Dev);
+
+        for raw in ["", "beta", "Dev", "DEV", "nightly", "stable "] {
+            // Trailing-space "stable " trims to the canonical Stable id; the
+            // rest are unknown values. All resolve to Stable.
+            assert_eq!(
+                UpdateChannel::from_config(raw),
+                UpdateChannel::Stable,
+                "{raw:?}"
+            );
+        }
+        assert_eq!(UpdateChannel::from_config(" dev "), UpdateChannel::Dev);
+        // An unknown stored value resolves Stable and is kept verbatim, so
+        // the rest of the config still parses and nothing is rewritten.
+        let c = parse_config(r#"{"sources":[],"update_channel":"beta"}"#);
+        assert_eq!(c.resolved_update_channel(), UpdateChannel::Stable);
+        assert_eq!(c.update_channel, "beta");
     }
 
     #[test]

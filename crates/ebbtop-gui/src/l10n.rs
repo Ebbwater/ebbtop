@@ -458,6 +458,26 @@ strings! {
     UpdatesReadyRestart => ("{} ready to restart", "{} 可以重启安装", "{} 可以重新啟動安裝"),
     BtnCheckUpdates => ("Check for updates", "检查更新", "檢查更新"),
     BtnDownloadUpdate => ("Download update {}", "下载更新 {}", "下載更新 {}"),
+    // Opt-in Dev channel (#132), GitHub build only: the Settings > Updates
+    // picker. Dev is rolling main, never Beta (Beta stays reserved for a
+    // future soaked release candidate); the hover says so plainly.
+    UpdateChannelLabel => ("Update channel", "更新频道", "更新頻道"),
+    UpdateChannelStable => ("Stable", "稳定版", "穩定版"),
+    UpdateChannelDev => ("Dev", "开发版", "開發版"),
+    UpdateChannelDevHover => (
+        "rolling main builds, may break — no Store equivalent; switch back to Stable any time",
+        "滚动的 main 构建，可能不稳定 — 没有商店对应版本；可随时切回稳定版",
+        "滾動的 main 建置，可能不穩定 — 沒有商店對應版本；可隨時切回穩定版"
+    ),
+    // Dev -> stable migration (#132): shown in the update dialog when the
+    // stable release for the running Dev build's base is offered instead.
+    // Installing it does not switch the channel; that stays the user's
+    // Settings choice.
+    UpdateStableMigrationNote => (
+        "This stable release is the one your Dev build was based on. Updating installs it; whether you stay on the Dev channel is your choice in Settings.",
+        "此稳定版是您的开发版构建所基于的版本。更新将安装它；是否继续使用开发频道由您在设置中决定。",
+        "此穩定版是您的開發版建置所基於的版本。更新將安裝它；是否繼續使用開發頻道由您在設定中決定。"
+    ),
 
     // ---- Process table and detail pane -----------------------------------
     WaitingForData => ("waiting for data", "正在等待数据", "正在等待資料"),
