@@ -650,3 +650,15 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   version-gated query + retention/token/deletion policy; GUI gap/identity/
   uncertainty states; privacy copy; tests). Open issues now: #126, #137,
   #93, #92, #60, #56, #55, #54. U1 gap-audit subagent still in flight.
+- 2026-12-14: **#93 closed (U1 packet gap audit).** Round-5 subagent audited
+  the five packet files against every #55 checkbox (41 items: 16 satisfied,
+  12 partial, 13 missing) and closed every gap by packet edit except the
+  owner-gated ones; merged `25abc9e`+`92ac465` via `85f9427` (986→1200
+  lines, diff-check clean, no identifiers). Key fixes: per-class timing
+  fields (previously absent), per-class disposable-host kits, landing/help
+  definitions, and removal of a guide instruction that kept the `POST /pair`
+  reply (live read-only token + host name + nonce) with the sheet. Audit
+  posted on #55 (issuecomment-7689639516); #93 closed
+  (issuecomment-7689642428). #55 remains open on owner approval of
+  recruitment channels + sessions. Open: #137, #126, #92, #60, #56, #55,
+  #54 — of which only #137 and #126 are engineering-actionable now.
