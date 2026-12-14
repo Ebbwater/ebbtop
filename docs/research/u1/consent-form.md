@@ -10,7 +10,8 @@ participant code, never a name.
 
 We are testing whether a monitoring viewer (EbbTop) helps someone diagnose
 a slow machine. You will be asked to install the viewer on your own
-desktop, connect it to a disposable test host we provide, and work through
+desktop, connect it to a disposable test host — one we provide, or one you
+create for the study and wipe afterwards — and work through
 three short scenarios while a moderator watches and writes things down.
 Your usual monitoring tool is also tried on the same scenarios, in an order
 we vary.
@@ -50,6 +51,9 @@ and nothing about you is kept beyond the destroyed mapping.
   uninstalled afterwards; the moderator can help with that.
 - The agent runs only on the disposable test host, never on a machine of
   yours that holds real data.
+- If your usual tool is a terminal, you are given an account on the test
+  host for it. That account exists for the comparison only and is removed
+  with the host.
 
 ---
 
