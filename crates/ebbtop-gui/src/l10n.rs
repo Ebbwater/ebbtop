@@ -102,6 +102,32 @@ impl Locale {
     }
 }
 
+/// Post-pass that puts the active BCP-47 tag on the whole AccessKit tree
+/// (A-11, issue #91). egui 0.37's adapter never calls `set_language`, so
+/// its built-in widgets (buttons, fields, menus) reached the platform
+/// untagged; nodes this app creates itself already set the tag explicitly
+/// and keep doing so. egui produces a complete tree every frame and calls
+/// `output_hook` after building it, so tagging every node here covers the
+/// root and the built-ins too. The locale is `Locale::active`, set at the
+/// top of `App::draw` on the same thread this hook runs on.
+pub struct AccessKitLanguagePlugin;
+
+impl egui::plugin::Plugin for AccessKitLanguagePlugin {
+    fn debug_name(&self) -> &'static str {
+        "ebbtop-ui-language"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        let Some(update) = output.platform_output.accesskit_update.as_mut() else {
+            return;
+        };
+        let language = Locale::active().id();
+        for (_, node) in &mut update.nodes {
+            node.set_language(language);
+        }
+    }
+}
+
 impl std::fmt::Display for Locale {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.id())

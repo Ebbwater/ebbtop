@@ -1276,6 +1276,12 @@ impl App {
         // Widget ids are positional, so this rebuilds the glyph atlas only.
         let loc = self.loc();
         crate::l10n::Locale::set_active(loc);
+        // Tag every AccessKit node with the UI language (A-11): egui's
+        // adapter never sets it, so this output-hook post-pass does.
+        // Registering every frame is safe — egui ignores a plugin whose
+        // type is already present — and it covers contexts that never saw
+        // `App::new` (the headless tests), like the font install below.
+        ui.ctx().add_plugin(l10n::AccessKitLanguagePlugin);
         if self.fonts_locale != Some(loc) {
             l10n::install_fonts(ui.ctx(), loc);
             self.fonts_locale = Some(loc);
