@@ -529,3 +529,14 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   P0 (push + dispatch release-verify), P3 prep, P5; P1/P4 external actions
   by SA2/SA3. Newly found P0 evidence: daily release-verify run 49167166424
   failed — WS6 `define` emits SHA256SUMS.sig for v0.5.2 (15 vs published 14).
+- 2026-12-13: SA3 (P2+P4) done. **P2 BLOCKED on owner:** kyler-desktop SSH
+  denied for kyler + kylernunan (BatchMode, exit 255; scp same) — no verdict,
+  no PASS recorded. Packet merged (`e412f95` via `7146979`):
+  `docs/step7-owner-packet.md` with exact owner command + paste-ready
+  plan.md edits. **P4 done modulo owner merges:** #60 disposition comment
+  posted (issuecomment-7684958510, issue stays open for W2 remainder);
+  W2 site edits on Ebbwater/ebbwater branch `w2-transport-wording`
+  @`25a1365` (pushed, main untouched) with two correct deviations from the
+  old draft (header carrier; ws pairing is plain http) — owner review +
+  Privacy date bump before site merge; key fingerprint verified against
+  pin, backup/passphrase commands in packet (owner executes).
