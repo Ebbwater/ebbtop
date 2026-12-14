@@ -127,6 +127,24 @@ impl Recorder {
         self.bytes
     }
 
+    /// Restore persisted records into the ring (in-server recorder, issue
+    /// #137). A restarted agent keeps the bounded history its file already
+    /// holds instead of starting blind, and the caps apply to the restored
+    /// set exactly as they do to new rows: whatever the bounds evict here
+    /// leaves `evicted_since_flush` set, so the next flush rewrites the file
+    /// instead of appending to lines the ring no longer holds.
+    ///
+    /// The restored records count as already flushed: the file they came
+    /// from is their persisted form, so the next flush appends only what is
+    /// new. Streaming (`impl IntoIterator`) keeps a 16 MiB file off the heap
+    /// as one `Vec`.
+    pub fn restore(&mut self, records: impl IntoIterator<Item = Record>) {
+        for rec in records {
+            self.append_record(rec);
+        }
+        self.flushed = self.records.len();
+    }
+
     fn append_record(&mut self, rec: Record) {
         let size = serde_json::to_string(&rec)
             .map(|s| s.len() + 1)

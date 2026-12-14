@@ -10,6 +10,7 @@ pub mod io_rate;
 pub mod io_sample;
 pub mod kill;
 pub mod metrics;
+pub mod observations;
 pub mod pairing;
 pub mod platform;
 pub mod probe;

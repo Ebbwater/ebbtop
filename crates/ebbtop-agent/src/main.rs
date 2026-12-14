@@ -258,6 +258,28 @@ fn spike_record_command() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ebbtop-agent --spike-record-clear [--state-dir DIR]` (issue #137).
+///
+/// Deletes the host's spike-observation file. Host-local on purpose: there
+/// is no remote deletion surface, so a client can read observations (with
+/// the operator token) but can never delete another host's. A recorder that
+/// is already running notices the deletion at its next tick and starts a
+/// fresh ring rather than rewriting what was just removed.
+fn spike_record_clear_command() -> anyhow::Result<()> {
+    let dir = arg_value("--state-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(pairing::state_dir);
+    let path = ebbtop_agent::observations::path_in(&dir);
+    let removed = ebbtop_agent::observations::clear(&dir)
+        .map_err(|e| anyhow::anyhow!("spike-record-clear: {e}"))?;
+    if removed {
+        println!("ebbtop-agent: removed {}", path.display());
+    } else {
+        println!("ebbtop-agent: no observation file at {}", path.display());
+    }
+    Ok(())
+}
+
 fn io_sample_command() -> anyhow::Result<()> {
     let secs = arg_value("--io-sample")
         .and_then(|v| v.parse::<u64>().ok())
@@ -296,6 +318,10 @@ async fn async_main() -> anyhow::Result<()> {
         return spike_record_command();
     }
 
+    if arg_flag("--spike-record-clear") {
+        return spike_record_clear_command();
+    }
+
     if arg_flag("--pair") {
         return pair_command();
     }
@@ -321,6 +347,28 @@ async fn async_main() -> anyhow::Result<()> {
             eprintln!("ebbtop-agent: {msg}");
             std::process::exit(2);
         }
+    }
+
+    // Issue #137: opt-in in-server spike recording. Off unless
+    // `EBBTOP_AGENT_SPIKE_RECORD` is truthy, and `spawn` returns before it
+    // touches anything when it is off: no thread, no /proc walk, no file.
+    // A task that could not start downgrades the flag the read path reports,
+    // so a client is never told "on" for a host that is not recording.
+    let recorder_task = ebbtop_agent::observations::spawn(
+        state.pairing.dir(),
+        state
+            .spike_record
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    state.spike_record.store(
+        recorder_task.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if recorder_task.is_some() {
+        println!(
+            "ebbtop-agent: spike recording on ({}); delete it with --spike-record-clear",
+            state.observations_path().display()
+        );
     }
 
     // Discovery is a convenience: a bind failure must not stop monitoring.

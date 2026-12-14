@@ -47,6 +47,12 @@ pub const ALLOWED_KEYS: &[&str] = &[
     "EBBTOP_AGENT_PROCESSES_TTL_MS",
     "EBBTOP_AGENT_NAME_CACHE_CLEANUP_THRESHOLD",
     "EBBTOP_WORKER_THREADS",
+    // #137: opt-in in-server spike recording. Off unless this is truthy
+    // (`1`/`true`/`yes`/`on`); listed here for the macOS `--env-file` parity
+    // described above, since an unknown key refuses the whole file. There is
+    // no `SOCKTOP_` twin: the feature never shipped under the old name, so a
+    // compatibility alias would only create a second spelling of a new key.
+    "EBBTOP_AGENT_SPIKE_RECORD",
     // Pre-rename names, kept because an agent.env written by an older
     // installer may still carry them; the agent reads both.
     "SOCKTOP_BIND",
@@ -293,5 +299,23 @@ mod tests {
             keys("EBBTOP_TOKEN=\n"),
             vec![("EBBTOP_TOKEN".into(), "".into())]
         );
+    }
+
+    /// The #137 recording switch is an accepted key, so a macOS `agent.env`
+    /// may carry it; the file parser still never interprets the value (the
+    /// on/off rule lives in `observations::enabled`).
+    #[test]
+    fn the_spike_record_switch_is_an_allowed_key() {
+        assert_eq!(
+            keys("EBBTOP_AGENT_SPIKE_RECORD=1\n"),
+            vec![("EBBTOP_AGENT_SPIKE_RECORD".into(), "1".into())]
+        );
+        assert_eq!(
+            keys("EBBTOP_AGENT_SPIKE_RECORD=0\n"),
+            vec![("EBBTOP_AGENT_SPIKE_RECORD".into(), "0".into())]
+        );
+        // No pre-rename twin exists: a file naming one is refused like any
+        // other key the agent does not read.
+        assert!(parse("SOCKTOP_AGENT_SPIKE_RECORD=1\n").is_err());
     }
 }
