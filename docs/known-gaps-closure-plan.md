@@ -598,3 +598,13 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   paragraph + row 7 updated accordingly. Also fixed en route:
   `acceptance-desktop.ps1` PS5.1 parse failure (UTF-8 em-dashes, no BOM)
   → ASCII-only (`9a2a536`).
+- 2026-12-14: **Round 4 launched (continue):** next backlog slice #132
+  (opt-in Dev update channel) dispatched to subagent `ses_d8d4fcc4` in
+  worktree `ebbtop-dev132-round4` per `docs/backlog-next-specs.md` §#132
+  (core compare pinning, config channel + Settings picker, dev check via
+  fixed version asset + dev→stable migration, dev-build.yml manual+nightly
+  with version-last publish, README/Beta-reservation docs). Coordinator
+  merges + tests + decides on first manual dev dispatch after report.
+  Still owner-pending from round 3: W2 site branch merge, key
+  backup/passphrase, SIGNING.md stale store-trigger paragraphs (flagged
+  by SA4 runbook §6; fix at next docs pass).
