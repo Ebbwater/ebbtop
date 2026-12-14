@@ -1,0 +1,11 @@
+{
+  "commit": "07942306bf5ebd6f642c66761fc68924220e072e",
+  "created_at": "",
+  "msix_sha256": "1ada16f4dd9a365a76956fca6e2034a824d570ba63e465bee27b0195eca5d215",
+  "product": "9PJJXH1SBQ23",
+  "release_id": 481028982,
+  "release_run_attempt": "2",
+  "release_run_id": "49198039678",
+  "schema": "ebbtop.store.intent/1",
+  "tag": "v0.5.3"
+}
