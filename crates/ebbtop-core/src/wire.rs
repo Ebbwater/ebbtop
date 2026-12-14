@@ -457,6 +457,195 @@ pub fn decode_kill(f: Frame<'_>) -> anyhow::Result<KillResult> {
     json(f)
 }
 
+// ---- Spike observations (issue #137) -------------------------------------
+//
+// Additive control-plane call served by an opt-in agent recorder. It is
+// version-gated on the client side exactly like `get_container_labels`: an
+// agent that predates it does not know the text and sends no reply at all.
+// The contract (including every refusal and limit the UI must show) is
+// `docs/spike-observations.md`; the authoritative reply structs are
+// `crates/ebbtop-agent/src/observations.rs`.
+
+/// Reply schema marker. Bumped only for a breaking reply change.
+pub const SPIKE_OBSERVATIONS_SCHEMA: &str = "ebbtop.spike_observations/1";
+
+/// The two retention bounds, reported so a client never guesses which one
+/// shaped the data it is looking at.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SpikeBounds {
+    #[serde(default)]
+    pub max_span_ms: i64,
+    #[serde(default)]
+    pub max_bytes: u64,
+}
+
+/// What the observation file actually covers. `gaps` are pairs of adjacent
+/// sample timestamps more than 2 s apart: a tick in which nothing was at
+/// \>= 0.5 % CPU leaves no timestamp at all, so it appears as a gap rather
+/// than as empty evidence.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SpikeCoverage {
+    #[serde(default)]
+    pub first_ts_ms: Option<i64>,
+    #[serde(default)]
+    pub last_ts_ms: Option<i64>,
+    /// Distinct sample timestamps retained.
+    #[serde(default)]
+    pub ticks: u64,
+    #[serde(default)]
+    pub gaps: Vec<[i64; 2]>,
+}
+
+/// One process incarnation. Identity is `(boot_id, pid, start_ticks)`, so a
+/// recycled pid is a different identity and inherits nothing from the one
+/// before it; the GUI must therefore never key rows on pid alone.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SpikeIdentity {
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub start_ticks: u64,
+    #[serde(default)]
+    pub comm: String,
+    #[serde(default)]
+    pub workload: String,
+    #[serde(default)]
+    pub first_ts_ms: i64,
+    #[serde(default)]
+    pub last_ts_ms: i64,
+    #[serde(default)]
+    pub samples: u64,
+    /// Largest CPU-tick delta between two consecutive samples of *this*
+    /// identity, with the window it was measured over. `None` when the
+    /// identity has fewer than two usable samples — never a fabricated rate
+    /// across another incarnation.
+    #[serde(default)]
+    pub peak_delta_ticks: Option<u64>,
+    #[serde(default)]
+    pub peak_elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub rss_kb_first: u64,
+    #[serde(default)]
+    pub rss_kb_last: u64,
+}
+
+impl SpikeIdentity {
+    /// The strongest peak as percent of one CPU core, derived from the two
+    /// reported fields. `None` when the agent could not measure a rate
+    /// (fewer than two samples) or the window is empty.
+    ///
+    /// Linux reports 100 ticks per second, so `delta ticks / elapsed s / 100`
+    /// is cores; times 100 is percent of one core. This is a derivation of
+    /// reported values, never a smoothed or invented sample.
+    pub fn peak_percent_one_core(&self) -> Option<f64> {
+        match (self.peak_delta_ticks, self.peak_elapsed_ms) {
+            (Some(d), Some(e)) if e > 0 => Some(d as f64 * 1000.0 / e as f64),
+            _ => None,
+        }
+    }
+}
+
+/// One stored sample. Exactly the eight fields the #94 prototype proved;
+/// arguments, environment and cwd are never stored.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SpikeRecord {
+    #[serde(default)]
+    pub ts_ms: i64,
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub start_ticks: u64,
+    #[serde(default)]
+    pub comm: String,
+    #[serde(default)]
+    pub workload: String,
+    #[serde(default)]
+    pub cpu_ticks: u64,
+    #[serde(default)]
+    pub rss_kb: u64,
+}
+
+/// The `get_spike_observations` reply. Every field is optional on the decode
+/// side (`#[serde(default)]` throughout), so an older client decodes a newer
+/// agent and a newer client decodes an older reply without guessing.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SpikeObservations {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub agent_version: String,
+    /// `"on"` or `"off"` — the switch, not whether the file has rows.
+    #[serde(default)]
+    pub recording: String,
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub bounds: SpikeBounds,
+    #[serde(default)]
+    pub coverage: SpikeCoverage,
+    /// Per-identity summaries over the whole file, strongest peak first.
+    #[serde(default)]
+    pub identities: Vec<SpikeIdentity>,
+    /// The most recent records in file order.
+    #[serde(default)]
+    pub records: Vec<SpikeRecord>,
+    #[serde(default)]
+    pub records_total: u64,
+    #[serde(default)]
+    pub records_truncated: bool,
+    #[serde(default)]
+    pub records_unreadable: u64,
+}
+
+impl SpikeObservations {
+    /// The switch is on; an older reply with no `recording` field is off.
+    pub fn recording_on(&self) -> bool {
+        self.recording == "on"
+    }
+}
+
+/// Additive control-plane request; the exact literal the agent matches.
+pub fn encode_spike_observations_request() -> &'static str {
+    "get_spike_observations"
+}
+
+/// A decoded reply, with the two agent error shapes kept apart from data.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpikeReply {
+    Data(Box<SpikeObservations>),
+    /// The agent refused on scope; the string is its own stable reason.
+    Refused(String),
+    /// The agent answered with a non-scope error (for example the blocking
+    /// read task died). Carries only the fixed reason the agent sent.
+    Unavailable(String),
+}
+
+/// Decode a `get_spike_observations` reply. The error check runs before the
+/// data decode on purpose: every data field is defaulted, so an `{"error":…}`
+/// object would otherwise decode as an empty (but successful) observation.
+pub fn decode_spike_observations(f: Frame<'_>) -> anyhow::Result<SpikeReply> {
+    let v = raw_value(f)?;
+    let serde_json::Value::Object(ref map) = v else {
+        anyhow::bail!(
+            "expected a spike observations object, got {:.80}",
+            v.to_string()
+        );
+    };
+    if let Some(err) = map.get("error").and_then(|e| e.as_str()) {
+        return Ok(if err == crate::client::ERR_READ_ONLY_SCOPE {
+            SpikeReply::Refused(err.to_string())
+        } else {
+            SpikeReply::Unavailable(err.to_string())
+        });
+    }
+    let reply: SpikeObservations = serde_json::from_value(v)?;
+    Ok(SpikeReply::Data(Box::new(reply)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -972,5 +1161,137 @@ mod tests {
             d.process.child_processes[0].command,
             "child --token=[redacted]"
         );
+    }
+
+    // ---- Spike observations (#137) --------------------------------------
+
+    const SPIKE_FULL: &str = r#"{
+      "schema":"ebbtop.spike_observations/1",
+      "agent_version":"0.5.4",
+      "recording":"on",
+      "boot_id":"boot-1",
+      "bounds":{"max_span_ms":3600000,"max_bytes":16777216},
+      "coverage":{"first_ts_ms":1000,"last_ts_ms":9000,"ticks":4,"gaps":[[2000,9000]]},
+      "identities":[
+        {"boot_id":"boot-1","pid":4000,"start_ticks":10901089,"comm":"reuseA",
+         "workload":"host","first_ts_ms":1000,"last_ts_ms":4000,"samples":4,
+         "peak_delta_ticks":100,"peak_elapsed_ms":1000,
+         "rss_kb_first":10,"rss_kb_last":20},
+        {"boot_id":"boot-1","pid":4000,"start_ticks":10901693,"comm":"reuseB",
+         "workload":"host","first_ts_ms":6000,"last_ts_ms":9000,"samples":4,
+         "peak_delta_ticks":400,"peak_elapsed_ms":1000,
+         "rss_kb_first":30,"rss_kb_last":40}
+      ],
+      "records":[
+        {"ts_ms":1000,"boot_id":"boot-1","pid":4000,"start_ticks":10901089,
+         "comm":"reuseA","workload":"host","cpu_ticks":199,"rss_kb":10}
+      ],
+      "records_total":5000,
+      "records_truncated":true,
+      "records_unreadable":2
+    }"#;
+
+    #[test]
+    fn spike_reply_decodes_the_whole_contract() {
+        let SpikeReply::Data(d) = decode_spike_observations(Frame::Text(SPIKE_FULL)).unwrap()
+        else {
+            panic!("expected data");
+        };
+        assert_eq!(d.schema, SPIKE_OBSERVATIONS_SCHEMA);
+        assert_eq!(d.agent_version, "0.5.4");
+        assert!(d.recording_on());
+        assert_eq!(d.boot_id, "boot-1");
+        assert_eq!(d.bounds.max_span_ms, 3_600_000);
+        assert_eq!(d.bounds.max_bytes, 16_777_216);
+        assert_eq!(d.coverage.first_ts_ms, Some(1000));
+        assert_eq!(d.coverage.last_ts_ms, Some(9000));
+        assert_eq!(d.coverage.ticks, 4);
+        assert_eq!(d.coverage.gaps, vec![[2000, 9000]]);
+        assert_eq!(d.identities.len(), 2);
+        // Two rows for one pid: the identity is (boot, pid, start_ticks).
+        assert_eq!(d.identities[0].pid, d.identities[1].pid);
+        assert_ne!(d.identities[0].start_ticks, d.identities[1].start_ticks);
+        assert_eq!(d.identities[1].comm, "reuseB");
+        assert_eq!(d.identities[1].peak_delta_ticks, Some(400));
+        assert_eq!(d.records.len(), 1);
+        assert_eq!(d.records_total, 5000);
+        assert!(d.records_truncated);
+        assert_eq!(d.records_unreadable, 2);
+        // A gzipped reply decodes identically.
+        let gz = gz(SPIKE_FULL.as_bytes());
+        assert_eq!(
+            decode_spike_observations(Frame::Binary(&gz)).unwrap(),
+            decode_spike_observations(Frame::Text(SPIKE_FULL)).unwrap()
+        );
+    }
+
+    /// Every field is defaulted, so an empty object is honest data (recording
+    /// off, nothing retained), never a decode error.
+    #[test]
+    fn spike_reply_defaults_every_field() {
+        let SpikeReply::Data(d) = decode_spike_observations(Frame::Text("{}")).unwrap() else {
+            panic!("expected data");
+        };
+        assert_eq!(*d, SpikeObservations::default());
+        assert!(!d.recording_on());
+        let SpikeReply::Data(off) =
+            decode_spike_observations(Frame::Text(r#"{"recording":"off"}"#)).unwrap()
+        else {
+            panic!("expected data");
+        };
+        assert!(!off.recording_on());
+        assert!(off.identities.is_empty());
+        assert_eq!(off.coverage.first_ts_ms, None);
+    }
+
+    /// The two agent error shapes stay apart, and a non-object or a
+    /// wrong-typed field is a real decode error rather than an empty reply.
+    #[test]
+    fn spike_reply_separates_refusal_unavailable_and_malformed() {
+        assert_eq!(
+            decode_spike_observations(Frame::Text(
+                r#"{"error":"read-only token scope","request":"observations"}"#
+            ))
+            .unwrap(),
+            SpikeReply::Refused("read-only token scope".into())
+        );
+        assert_eq!(
+            decode_spike_observations(Frame::Text(
+                r#"{"error":"spike observations unavailable","request":"observations"}"#
+            ))
+            .unwrap(),
+            SpikeReply::Unavailable("spike observations unavailable".into())
+        );
+        for bad in [
+            "[]",
+            "null",
+            r#"{"schema":42}"#,
+            r#"{"identities":"nope"}"#,
+            "not json",
+        ] {
+            assert!(
+                decode_spike_observations(Frame::Text(bad)).is_err(),
+                "malformed reply must fail: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn spike_peak_is_derived_only_from_reported_ticks() {
+        let id = SpikeIdentity {
+            peak_delta_ticks: Some(603),
+            peak_elapsed_ms: Some(1005),
+            ..SpikeIdentity::default()
+        };
+        let p = id.peak_percent_one_core().unwrap();
+        assert!((p - 600.0).abs() < 0.5, "6 cores is ~600% of one: {p}");
+        // Fewer than two samples: the agent sends null, never a guessed rate.
+        assert_eq!(SpikeIdentity::default().peak_percent_one_core(), None);
+        let empty = SpikeIdentity {
+            peak_delta_ticks: Some(1),
+            peak_elapsed_ms: Some(0),
+            ..SpikeIdentity::default()
+        };
+        assert_eq!(empty.peak_percent_one_core(), None);
     }
 }

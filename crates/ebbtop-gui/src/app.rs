@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use ebbtop_core::client::{self, ClientConfig};
-use ebbtop_core::history::{Conn, NetRate, Point, Ring, State};
+use ebbtop_core::history::{Conn, NetRate, ObservationsStatus, Point, Ring, State};
 #[cfg(not(feature = "store"))]
 use ebbtop_core::update as core_update;
 use ebbtop_core::view::{self, SortKey};
-use ebbtop_core::wire::{KillJob, KillSignal};
+use ebbtop_core::wire::{KillJob, KillSignal, SpikeIdentity, SpikeObservations};
 use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc;
@@ -460,6 +460,16 @@ pub struct App {
     /// still owns `selected`; this mirrors it so the 1 s session loop can
     /// poll `get_process_metrics:<pid>` without a lock or a second loop.
     detail_pid: Arc<AtomicU32>,
+    /// Shared with the client task (`ClientConfig::observations_requested`):
+    /// the panel sets it for one fresh reply; the session clears it before
+    /// sending, so an open panel is never a poll.
+    spike_request: Arc<AtomicBool>,
+    /// The on-demand spike-observations window. Its selection is keyed on
+    /// `(boot_id, pid, start_ticks)`, so a recycled pid stays two rows and a
+    /// refreshed reply cannot silently select the other incarnation.
+    spikes_open: bool,
+    spikes_was_open: bool,
+    spike_selected: Option<(String, u32, u64)>,
     settings_open: bool,
     settings_tab: SettingsTab,
     /// The themes the picker offers: built-ins plus whatever loaded from the
@@ -612,6 +622,438 @@ fn local_datetime(s: u64) -> String {
         chrono::LocalResult::Single(t) => t.format("%Y-%m-%d %H:%M").to_string(),
         _ => "--".into(),
     }
+}
+
+/// Local wall-clock for a spike timestamp (ms). The recorder times are the
+/// agent host's epoch milliseconds; a one-hour retention window makes
+/// `HH:MM:SS` enough to place a gap or a sample.
+fn spike_time(ms: i64) -> String {
+    local_time(ms.max(0) as u64)
+}
+
+/// One identity's strongest peak, derived only from the two reported fields.
+/// `None` from the agent means fewer than two usable samples, never a guess.
+fn spike_peak_text(loc: Locale, id: &SpikeIdentity) -> String {
+    match (id.peak_percent_one_core(), id.peak_elapsed_ms) {
+        (Some(p), Some(e)) => l10n::fmt(loc, Key::SpikePeak, &[&format!("{p:.0}"), &e.to_string()]),
+        _ => l10n::text(loc, Key::SpikePeakNone).to_string(),
+    }
+}
+
+fn spike_span_text(loc: Locale, first: i64, last: i64) -> String {
+    l10n::fmt(
+        loc,
+        Key::SpikeSpan,
+        &[&spike_time(first), &spike_time(last)],
+    )
+}
+
+/// One table row, named for a screen reader: process, the `(pid, start)`
+/// identity, span, sample count and peak. The pid and start ticks are both
+/// shown because the pair, not the pid, is the identity.
+fn spike_row_text(loc: Locale, id: &SpikeIdentity) -> String {
+    let pid = l10n::fmt(
+        loc,
+        Key::SpikePidStart,
+        &[&id.pid.to_string(), &id.start_ticks.to_string()],
+    );
+    let span = spike_span_text(loc, id.first_ts_ms, id.last_ts_ms);
+    let samples = l10n::fmt(loc, Key::SpikeSamples, &[&id.samples.to_string()]);
+    let peak = spike_peak_text(loc, id);
+    format!("{}\n{pid}  {span}  {samples}\n{peak}", id.comm)
+}
+
+/// Everything a successful reply reports, in the order a reader needs it:
+/// status and bounds, coverage and gaps, truncation honesty, the strongest
+/// peak (or why it cannot name one), then the per-incarnation table and the
+/// selected identity's raw tail. Missing evidence is labelled, never filled.
+fn draw_spike_data(
+    ui: &mut Ui,
+    loc: Locale,
+    obs: &SpikeObservations,
+    selected: &mut Option<(String, u32, u64)>,
+) {
+    let recording = if obs.recording_on() {
+        Key::SpikeRecordingOn
+    } else {
+        Key::SpikeRecordingOff
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(l10n::fmt(
+                loc,
+                Key::SpikeRecording,
+                &[l10n::text(loc, recording)],
+            ))
+            .monospace()
+            .strong()
+            .color(if obs.recording_on() {
+                w::ok()
+            } else {
+                w::dim()
+            }),
+        );
+        if obs.bounds.max_span_ms > 0 || obs.bounds.max_bytes > 0 {
+            ui.label(
+                RichText::new(l10n::fmt(
+                    loc,
+                    Key::SpikeBounds,
+                    &[
+                        &view::age(obs.bounds.max_span_ms),
+                        &view::bytes(obs.bounds.max_bytes),
+                    ],
+                ))
+                .small()
+                .monospace()
+                .color(w::dim()),
+            );
+        }
+    });
+    match (obs.coverage.first_ts_ms, obs.coverage.last_ts_ms) {
+        (Some(first), Some(last)) => {
+            ui.label(
+                RichText::new(l10n::fmt(
+                    loc,
+                    Key::SpikeCoverage,
+                    &[
+                        &spike_time(first),
+                        &spike_time(last),
+                        &obs.coverage.ticks.to_string(),
+                    ],
+                ))
+                .small()
+                .monospace()
+                .color(w::dim()),
+            );
+        }
+        _ => {
+            ui.label(
+                RichText::new(l10n::text(loc, Key::SpikeNoCoverage))
+                    .small()
+                    .color(w::dim()),
+            );
+        }
+    }
+    if !obs.coverage.gaps.is_empty() {
+        ui.label(
+            RichText::new(l10n::fmt(
+                loc,
+                Key::SpikeGaps,
+                &[&obs.coverage.gaps.len().to_string()],
+            ))
+            .small()
+            .color(w::warn()),
+        );
+        for gap in obs.coverage.gaps.iter().take(5) {
+            ui.label(
+                RichText::new(l10n::fmt(
+                    loc,
+                    Key::SpikeGapLine,
+                    &[&spike_time(gap[0]), &spike_time(gap[1])],
+                ))
+                .small()
+                .monospace()
+                .color(w::warn()),
+            );
+        }
+        if obs.coverage.gaps.len() > 5 {
+            ui.label(
+                RichText::new(l10n::fmt(
+                    loc,
+                    Key::SpikeGapMore,
+                    &[(obs.coverage.gaps.len() - 5).to_string().as_str()],
+                ))
+                .small()
+                .color(w::dim()),
+            );
+        }
+    }
+    if obs.records_truncated {
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::fmt(
+                    loc,
+                    Key::SpikeTruncated,
+                    &[
+                        &obs.records.len().to_string(),
+                        &obs.records_total.to_string(),
+                    ],
+                ))
+                .small()
+                .color(w::warn()),
+            )
+            .wrap(),
+        );
+    }
+    if obs.records_unreadable > 0 {
+        ui.add(
+            egui::Label::new(
+                RichText::new(l10n::fmt(
+                    loc,
+                    Key::SpikeUnreadable,
+                    &[&obs.records_unreadable.to_string()],
+                ))
+                .small()
+                .color(w::warn()),
+            )
+            .wrap(),
+        );
+    }
+    ui.separator();
+
+    // The strongest peak, or an explicit "cannot establish a culprit". The
+    // three reasons are kept apart: no rows, a tie, and fewer than two
+    // samples (the 1 Hz blind spot), because they call for different reading.
+    match obs.identities.first() {
+        None => {
+            let reason = if obs.recording_on() {
+                Key::SpikeNoDataOn
+            } else {
+                Key::SpikeOffNoData
+            };
+            ui.label(
+                RichText::new(l10n::text(loc, Key::SpikeNoCulprit))
+                    .strong()
+                    .color(w::warn()),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::text(loc, reason))
+                        .small()
+                        .color(w::dim()),
+                )
+                .wrap(),
+            );
+        }
+        Some(top) => match top.peak_delta_ticks {
+            Some(delta)
+                if obs
+                    .identities
+                    .iter()
+                    .filter(|i| i.peak_delta_ticks == Some(delta))
+                    .count()
+                    > 1 =>
+            {
+                ui.label(
+                    RichText::new(l10n::text(loc, Key::SpikeNoCulprit))
+                        .strong()
+                        .color(w::warn()),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(l10n::fmt(loc, Key::SpikeEqualPeaks, &[&delta.to_string()]))
+                            .small()
+                            .color(w::dim()),
+                    )
+                    .wrap(),
+                );
+            }
+            Some(_) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(l10n::fmt(
+                            loc,
+                            Key::SpikeCulprit,
+                            &[
+                                &spike_peak_text(loc, top),
+                                &top.pid.to_string(),
+                                &top.start_ticks.to_string(),
+                            ],
+                        ))
+                        .strong()
+                        .color(w::text()),
+                    )
+                    .wrap(),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new(l10n::text(loc, Key::SpikeNoCulprit))
+                        .strong()
+                        .color(w::warn()),
+                );
+                ui.label(
+                    RichText::new(l10n::text(loc, Key::SpikePeakNone))
+                        .small()
+                        .color(w::dim()),
+                );
+            }
+        },
+    }
+
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(l10n::fmt(
+            loc,
+            Key::SpikeIdentities,
+            &[&obs.identities.len().to_string()],
+        ))
+        .strong()
+        .color(w::text()),
+    );
+    ui.label(
+        RichText::new(l10n::text(loc, Key::SpikeSelectHint))
+            .small()
+            .color(w::dim()),
+    );
+    let row_width = ui.available_width();
+    let row_height = (ui.available_height() * 0.45).clamp(80.0, 240.0);
+    egui::ScrollArea::vertical()
+        .id_salt("spike-identities")
+        .max_height(row_height)
+        .show(ui, |ui| {
+            for id in &obs.identities {
+                let key = (id.boot_id.clone(), id.pid, id.start_ticks);
+                let is_sel = selected.as_ref() == Some(&key);
+                let text = spike_row_text(loc, id);
+                let resp = ui.add(
+                    egui::Button::new(RichText::new(text).monospace().color(if is_sel {
+                        w::text()
+                    } else {
+                        w::dim()
+                    }))
+                    .selected(is_sel)
+                    .frame(true)
+                    .min_size(egui::vec2(row_width, 0.0)),
+                );
+                if resp.clicked() {
+                    *selected = Some(key);
+                }
+            }
+        });
+
+    if let Some(key) = selected.clone()
+        && let Some(id) = obs
+            .identities
+            .iter()
+            .find(|i| i.boot_id == key.0 && i.pid == key.1 && i.start_ticks == key.2)
+    {
+        ui.separator();
+        ui.label(
+            RichText::new(l10n::text(loc, Key::SpikeDetails))
+                .strong()
+                .color(w::text()),
+        );
+        ui.label(
+            RichText::new(l10n::fmt(loc, Key::SpikeComm, &[&id.comm]))
+                .monospace()
+                .color(w::text()),
+        );
+        ui.label(
+            RichText::new(l10n::fmt(loc, Key::FactsWorkload, &[&id.workload]))
+                .monospace()
+                .color(w::dim()),
+        );
+        ui.label(
+            RichText::new(l10n::fmt(
+                loc,
+                Key::SpikePidStart,
+                &[&id.pid.to_string(), &id.start_ticks.to_string()],
+            ))
+            .monospace()
+            .color(w::dim()),
+        );
+        ui.label(
+            RichText::new(spike_span_text(loc, id.first_ts_ms, id.last_ts_ms))
+                .monospace()
+                .color(w::dim()),
+        );
+        ui.label(
+            RichText::new(l10n::fmt(
+                loc,
+                Key::SpikeSamples,
+                &[&id.samples.to_string()],
+            ))
+            .monospace()
+            .color(w::dim()),
+        );
+        ui.label(
+            RichText::new(spike_peak_text(loc, id))
+                .monospace()
+                .color(w::text()),
+        );
+        ui.label(
+            RichText::new(l10n::fmt(
+                loc,
+                Key::SpikeRss,
+                &[
+                    &view::bytes(id.rss_kb_first.saturating_mul(1024)),
+                    &view::bytes(id.rss_kb_last.saturating_mul(1024)),
+                ],
+            ))
+            .monospace()
+            .color(w::dim()),
+        );
+        let records: Vec<_> = obs
+            .records
+            .iter()
+            .filter(|r| r.boot_id == key.0 && r.pid == key.1 && r.start_ticks == key.2)
+            .collect();
+        if records.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(l10n::text(loc, Key::SpikeNoRawRecords))
+                        .small()
+                        .color(w::dim()),
+                )
+                .wrap(),
+            );
+        } else {
+            ui.label(
+                RichText::new(l10n::fmt(
+                    loc,
+                    Key::SpikeRawRecords,
+                    &[&records.len().to_string()],
+                ))
+                .strong()
+                .color(w::text()),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("spike-records")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for r in records.iter().rev().take(20) {
+                        ui.label(
+                            RichText::new(l10n::fmt(
+                                loc,
+                                Key::SpikeRecordLine,
+                                &[
+                                    &spike_time(r.ts_ms),
+                                    &r.cpu_ticks.to_string(),
+                                    &r.rss_kb.to_string(),
+                                ],
+                            ))
+                            .small()
+                            .monospace()
+                            .color(w::dim()),
+                        );
+                    }
+                });
+            if records.len() > 20 {
+                ui.label(
+                    RichText::new(l10n::fmt(
+                        loc,
+                        Key::MoreCount,
+                        &[(records.len() - 20).to_string().as_str()],
+                    ))
+                    .small()
+                    .color(w::dim()),
+                );
+            }
+        }
+    }
+
+    // Always stated, data or not: the recorder samples at 1 Hz, so a
+    // sub-second spike can be absent even when recording is on and healthy.
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(l10n::text(loc, Key::SpikeBlindSpot))
+                .small()
+                .color(w::dim()),
+        )
+        .wrap(),
+    );
 }
 
 /// A classified connection failure, drawn in `locale`. Same shapes, colours and
@@ -773,6 +1215,10 @@ impl App {
             selected: None,
             pinned: None,
             detail_pid: Arc::new(AtomicU32::new(client::NO_DETAIL_PID)),
+            spike_request: Arc::new(AtomicBool::new(false)),
+            spikes_open: false,
+            spikes_was_open: false,
+            spike_selected: None,
             settings_open: false,
             settings_tab: SettingsTab::Connection,
             themes,
@@ -958,6 +1404,11 @@ impl App {
             .is_some_and(|s| s.scope.is_read_only());
         drop(st);
         self.kill_tx = None;
+        // A request belongs to the previous host: clear the one-shot flag and
+        // the identity selection. An open panel will ask the new host on its
+        // next frame because the fresh State starts at `ObservationsStatus::Idle`.
+        self.spike_request.store(false, Ordering::Relaxed);
+        self.spike_selected = None;
         if self.cfg.active_source().is_some() {
             self.ensure_rt();
         }
@@ -978,6 +1429,7 @@ impl App {
             .unwrap_or_default();
         // Same atomic the GUI mirrors `selected` into; a reconnect reuses it.
         cc.detail_pid = self.detail_pid.clone();
+        cc.observations_requested = self.spike_request.clone();
         let shared = self.shared.clone();
         let ctx = ctx.clone();
         let log_shared = shared.clone();
@@ -1382,7 +1834,7 @@ impl App {
         }
         let now = client::now_ms();
         let shared = self.shared.clone();
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         // Issue 17: the configured host's agent version is already on the
         // wire. Mirror it for Settings and decide on the dismissible notice.
@@ -1416,7 +1868,7 @@ impl App {
                     .fill(w::bar())
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
-            .show(ui, |ui| self.status_bar(ui, &st, now));
+            .show(ui, |ui| self.status_bar(ui, &mut st, now));
         // One flat pixel of the palette's blue along the bar's whole bottom
         // edge. Painted on the bar's last row, so it costs the layout nothing
         // and spans the window width, not just the content area.
@@ -1576,6 +2028,10 @@ impl App {
                 // The two bodies scroll independently: egui keeps each one's
                 // offset by id_salt, so no cross-table sync is applied here.
             });
+        // On-demand spike observations for the selected host. Drawn with the
+        // frame's state lock held, like the other windows; it never takes the
+        // lock itself.
+        self.spike_observations(ui.ctx(), &mut st);
         drop(st);
         // A pushed upgrade was accepted: the agent is about to stop its own
         // service, so the session is dropped on purpose here and reopened with
@@ -1815,7 +2271,7 @@ impl App {
         }
     }
 
-    fn status_bar(&mut self, ui: &mut Ui, st: &State, now: u64) {
+    fn status_bar(&mut self, ui: &mut Ui, st: &mut State, now: u64) {
         // The whole bar is localized: the state word, the host/no-source label,
         // age, lag and diagnostics, the down/attempt notes, the kill outcome and
         // the update prompt, plus the Settings/Dense/source controls. The raw
@@ -2086,6 +2542,22 @@ impl App {
                     .clicked()
                 {
                     self.open_settings();
+                }
+                // Spike observations are a per-host history, not a property of
+                // the selected process, so the entry lives here beside Settings
+                // rather than in the process-scoped detail inspector. One
+                // click opens the panel and asks the host for one fresh reply.
+                // Hidden in the narrow header: the top bar already tightens
+                // its controls there (60s / 5m / Dense), and the window's
+                // Close button plus Esc still reach it when it is open.
+                if !narrow
+                    && ui
+                        .button(l10n::text(loc, Key::BtnSpikes))
+                        .on_hover_text(l10n::text(loc, Key::SpikeHover))
+                        .clicked()
+                {
+                    self.spikes_open = true;
+                    self.request_spike_observations(st);
                 }
                 // Source picker, only when there is a choice to make.
                 // Sits with the other controls, left of Settings.
@@ -5395,6 +5867,155 @@ impl App {
                     });
             });
         self.font_notice_open = open;
+    }
+
+    /// Queue one on-demand spike-observations request for the selected host.
+    ///
+    /// A read-only source is answered here, without setting the client flag:
+    /// the panel explains the operator-token requirement and the literal never
+    /// reaches the wire. Every other source sets the one-shot atomic the
+    /// session loop swaps back to false before sending.
+    fn request_spike_observations(&mut self, st: &mut State) {
+        if self.cfg.active_source().is_none() {
+            return;
+        }
+        st.observations.recv_ms = client::now_ms();
+        if st.scope_read_only {
+            st.observations.data = None;
+            st.observations.status = ObservationsStatus::Refused;
+            return;
+        }
+        st.observations.status = ObservationsStatus::Loading;
+        self.spike_request.store(true, Ordering::Relaxed);
+    }
+
+    /// The on-demand spike-observations window (#137).
+    ///
+    /// Everything the reply says is shown as it says it: recording switch,
+    /// both retention caps, coverage and every gap, truncation and unreadable
+    /// counts, and a per-incarnation table keyed on `(boot, pid, start)`.
+    /// Missing evidence is never smoothed into a flat line: an empty reply has
+    /// its own reason (recording off, or nothing at 1 Hz), equal peaks say the
+    /// data cannot name one culprit, and the 1 Hz blind spot is stated.
+    fn spike_observations(&mut self, ctx: &egui::Context, st: &mut State) {
+        if !self.spikes_open {
+            self.spikes_was_open = false;
+            return;
+        }
+        let loc = self.loc();
+        // First open, or a fresh host whose State reset to Idle: ask once.
+        if st.observations.status == ObservationsStatus::Idle {
+            self.request_spike_observations(st);
+        }
+        let entering = !self.spikes_was_open;
+        let host = self
+            .cfg
+            .active_source()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let mut open = self.spikes_open;
+        let mut close_clicked = false;
+        let mut refresh = false;
+        let mut selected = self.spike_selected.clone();
+        egui::Window::new(l10n::text(loc, Key::SpikeTitle))
+            .id(egui::Id::unique("spike-observations-window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(660.0)
+            .max_height(600.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+                ui.set_max_width(780.0);
+                ui.horizontal(|ui| {
+                    let r = ui.button(l10n::text(loc, Key::SpikeRefresh));
+                    // A-3: egui does not move focus into a window it opens.
+                    // Focus the first control once; later frames leave Tab
+                    // alone so keyboard users can reach the rows.
+                    if entering {
+                        r.request_focus();
+                    }
+                    if r.clicked() {
+                        refresh = true;
+                    }
+                    ui.label(
+                        RichText::new(host.clone())
+                            .small()
+                            .monospace()
+                            .color(w::dim()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(l10n::text(loc, Key::SpikeClose)).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+                ui.separator();
+                match &st.observations.status {
+                    ObservationsStatus::Idle | ObservationsStatus::Loading => {
+                        ui.label(
+                            RichText::new(l10n::text(loc, Key::SpikeQuerying))
+                                .monospace()
+                                .color(w::dim()),
+                        );
+                    }
+                    ObservationsStatus::Refused => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(l10n::text(loc, Key::SpikeReadOnly))
+                                    .strong()
+                                    .color(w::warn()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ObservationsStatus::Unsupported => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(l10n::text(loc, Key::SpikeUnsupported))
+                                    .strong()
+                                    .color(w::warn()),
+                            )
+                            .wrap(),
+                        );
+                        ui.label(
+                            RichText::new(l10n::text(loc, Key::SpikeUnsupportedHint))
+                                .small()
+                                .color(w::dim()),
+                        );
+                    }
+                    ObservationsStatus::Failed(reason) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(l10n::fmt(loc, Key::SpikeFailed, &[reason]))
+                                    .strong()
+                                    .color(w::bad()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ObservationsStatus::Ready => {
+                        let Some(obs) = st.observations.data.as_ref() else {
+                            ui.label(
+                                RichText::new(l10n::text(loc, Key::SpikeNoCoverage))
+                                    .color(w::dim()),
+                            );
+                            return;
+                        };
+                        draw_spike_data(ui, loc, obs, &mut selected);
+                    }
+                }
+            });
+        self.spikes_open = open;
+        self.spikes_was_open = open;
+        self.spike_selected = selected;
+        if !open {
+            self.spike_selected = None;
+        }
+        if refresh {
+            self.request_spike_observations(st);
+        }
     }
 
     /// Connection tab for the active source. True when Save was pressed.

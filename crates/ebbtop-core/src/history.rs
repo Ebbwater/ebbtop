@@ -4,10 +4,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use crate::client::Event;
+use crate::client::{Event, ObservationsOutcome};
 use crate::view::{self, WorkloadGroup};
 use crate::wire::{
     ContainerLabel, DiskInfo, KillResult, Metrics, ProcessMetricsResponse, Processes,
+    SpikeObservations,
 };
 
 /// 5 minutes at 1 s.
@@ -152,6 +153,37 @@ pub const GAP_MS: i64 = 2000;
 /// persist until the next kill attempt or a selection change clears them.
 pub const KILL_OK_TTL_MS: u64 = 15_000;
 
+/// Where the last on-demand spike-observations request stands. Kept next to
+/// the reply so a panel can tell "no spikes recorded" from "not asked yet",
+/// "this agent cannot answer", and "the operator token is required".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ObservationsStatus {
+    /// Not asked yet (the panel has not been opened, or the host changed).
+    #[default]
+    Idle,
+    /// The GUI queued a request; no answer has landed yet.
+    Loading,
+    /// The newest answer is a decoded reply (which may honestly be empty).
+    Ready,
+    /// The agent predates the call, or never answered it.
+    Unsupported,
+    /// The agent refused because this token is read-only (operator token
+    /// required). No request reaches the wire for a known read-only source.
+    Refused,
+    /// The request failed; the reason is already redacted.
+    Failed(String),
+}
+
+/// The newest spike-observations answer for the selected host.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObservationsView {
+    /// The decoded reply. `None` while idle/loading and after a refusal,
+    /// unsupported answer or failure: stale data is never shown as current.
+    pub data: Option<SpikeObservations>,
+    pub status: ObservationsStatus,
+    pub recv_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub conn: Conn,
@@ -208,6 +240,8 @@ pub struct State {
     /// kill action is disabled; it clears only with a fresh `State` (a new
     /// connection for a different source).
     pub scope_read_only: bool,
+    /// Newest on-demand spike-observations answer (issue #137).
+    pub observations: ObservationsView,
     prev_metrics_t: Option<u64>,
     prev_procs_t: Option<u64>,
     prev_detail_t: Option<u64>,
@@ -243,6 +277,7 @@ impl Default for State {
             kill: None,
             kill_recv_ms: 0,
             scope_read_only: false,
+            observations: ObservationsView::default(),
             prev_metrics_t: None,
             prev_procs_t: None,
             prev_detail_t: None,
@@ -319,6 +354,30 @@ impl State {
             Event::KillResult { r, recv_ms } => {
                 self.kill = Some(r);
                 self.kill_recv_ms = recv_ms;
+            }
+            Event::SpikeObservations { outcome, recv_ms } => {
+                self.observations.recv_ms = recv_ms;
+                match outcome {
+                    ObservationsOutcome::Data(d) => {
+                        self.observations.data = Some(*d);
+                        self.observations.status = ObservationsStatus::Ready;
+                    }
+                    ObservationsOutcome::Refused(_) => {
+                        self.observations.data = None;
+                        self.observations.status = ObservationsStatus::Refused;
+                        // Same safety rule as a refused detail poll: this
+                        // session's credential cannot do operator work.
+                        self.scope_read_only = true;
+                    }
+                    ObservationsOutcome::Unsupported => {
+                        self.observations.data = None;
+                        self.observations.status = ObservationsStatus::Unsupported;
+                    }
+                    ObservationsOutcome::Failed(reason) => {
+                        self.observations.data = None;
+                        self.observations.status = ObservationsStatus::Failed(reason);
+                    }
+                }
             }
             Event::ReadOnlySession => self.scope_read_only = true,
         }
@@ -633,6 +692,73 @@ mod tests {
         s.apply(Event::ContainerLabels { labels, recv_ms: 5 }, 5);
         assert_eq!(s.container_labels["abc"].name, "web");
         assert_eq!(s.container_labels["abc"].created, 1_700_000_000);
+    }
+
+    /// The spike-observations answer, its refusals and its failures are kept
+    /// apart: a refusal marks the session read-only and never looks like
+    /// data, and a failure clears stale data instead of showing it as current.
+    #[test]
+    fn spike_observations_keep_data_and_status_apart() {
+        let mut s = State::default();
+        assert_eq!(s.observations.status, ObservationsStatus::Idle);
+        assert!(s.observations.data.is_none());
+
+        let reply = crate::wire::SpikeObservations {
+            schema: crate::wire::SPIKE_OBSERVATIONS_SCHEMA.into(),
+            recording: "on".into(),
+            coverage: crate::wire::SpikeCoverage {
+                first_ts_ms: Some(1),
+                last_ts_ms: Some(3),
+                ticks: 3,
+                gaps: vec![[1, 3]],
+            },
+            records_truncated: true,
+            records_unreadable: 1,
+            ..Default::default()
+        };
+        s.apply(
+            Event::SpikeObservations {
+                outcome: ObservationsOutcome::Data(Box::new(reply.clone())),
+                recv_ms: 9,
+            },
+            9,
+        );
+        assert_eq!(s.observations.status, ObservationsStatus::Ready);
+        assert_eq!(s.observations.data.as_ref(), Some(&reply));
+        assert_eq!(s.observations.recv_ms, 9);
+
+        s.apply(
+            Event::SpikeObservations {
+                outcome: ObservationsOutcome::Refused("read-only token scope".into()),
+                recv_ms: 10,
+            },
+            10,
+        );
+        assert_eq!(s.observations.status, ObservationsStatus::Refused);
+        assert!(s.observations.data.is_none(), "stale data must not survive");
+        assert!(s.scope_read_only, "a refusal downgrades the session");
+
+        s.apply(
+            Event::SpikeObservations {
+                outcome: ObservationsOutcome::Unsupported,
+                recv_ms: 11,
+            },
+            11,
+        );
+        assert_eq!(s.observations.status, ObservationsStatus::Unsupported);
+
+        s.apply(
+            Event::SpikeObservations {
+                outcome: ObservationsOutcome::Failed("bad reply".into()),
+                recv_ms: 12,
+            },
+            12,
+        );
+        assert_eq!(
+            s.observations.status,
+            ObservationsStatus::Failed("bad reply".into())
+        );
+        assert!(s.observations.data.is_none());
     }
 
     #[test]

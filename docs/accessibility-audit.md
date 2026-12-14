@@ -152,12 +152,12 @@ cargo test -p ebbtop-gui --locked a11y_zoom_paints_no_overlapping_text_and_keeps
 ```
 
 ```
-zoom census (visible, clipped): [(1.0, (169, 3)), (1.5, (78, 12)), (2.0, (62, 18))]
+zoom census (visible, clipped): [(1.0, (170, 3)), (1.5, (78, 12)), (2.0, (62, 18))]
 ```
 
 | Zoom | Visible text runs | Fully clipped | Overlapping |
 |---|---|---|---|
-| 100 % | 169 | 3 | 0 |
+| 100 % | 170 | 3 | 0 |
 | 150 % | 78 | 12 | 0 |
 | 200 % | 62 | 18 | 0 |
 
@@ -297,7 +297,7 @@ cargo test -p ebbtop-gui --locked wcag_258_pointer_targets_meet_the_minimum -- -
 
 (The pitch is the 24px `row_h` floor plus strip item spacing. The
 taller targets cost density: the A-5 zoom census at 100% moves from
-175 to 169 visible runs with the IO columns included, and the disk rate row sits below the top
+175 to 170 visible runs with the IO columns included, and the disk rate row sits below the top
 scroll fold at 1000px window height. Plain readout labels stay
 text-height and are not pointer targets: the app
 handles no click on them, although egui marks labels focusable with a
