@@ -102,7 +102,8 @@ pub fn decide_kill(
 }
 
 /// Signal name → number for the two signals the grammar admits. Linux-only:
-/// macOS refuses every kill request before this point (`ERR_PLATFORM`).
+/// macOS and Windows refuse every kill request before this point
+/// (`ERR_PLATFORM`).
 #[cfg(target_os = "linux")]
 fn sig_num(signal: &str) -> i32 {
     match signal {
@@ -313,6 +314,11 @@ fn attempt_kill(req: &KillRequest) -> KillOutcome {
 
 #[cfg(not(target_os = "linux"))]
 fn attempt_kill(req: &KillRequest) -> KillOutcome {
+    // macOS and Windows are read-only in this release: there is no verified
+    // signal path and the /proc-based checks (uid, start time, kernel thread)
+    // do not exist there. Refusing with ERR_PLATFORM is the documented
+    // behaviour (docs/platform-macos.md, docs/platform-windows.md), never an
+    // accidental fall-through to the Linux path.
     err_out(req.pid, req.signal, ERR_PLATFORM)
 }
 

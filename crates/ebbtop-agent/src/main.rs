@@ -47,13 +47,13 @@ fn arg_value(name: &str) -> Option<String> {
 
 /// The gate this build applies.
 ///
-/// * **macOS (Apple Silicon): always [`GatePolicy::Enforce`].** There is no
-///   environment override, by design: a laptop that answers on an untrusted
-///   network with no credential is the exact failure this release exists to
-///   prevent, and a variable that can turn that off is a variable an attacker
-///   or a stray `agent.env` line can set. `EBBTOP_AGENT_REQUIRE_AUTH` is
-///   *ignored* on Darwin, so a Linux fixture can never be mistaken for
-///   evidence about the Mac build.
+/// * **macOS (Apple Silicon) and Windows: always [`GatePolicy::Enforce`].**
+///   There is no environment override, by design: a laptop that answers on an
+///   untrusted network with no credential is the exact failure this release
+///   exists to prevent, and a variable that can turn that off is a variable an
+///   attacker or a stray `agent.env` line can set. `EBBTOP_AGENT_REQUIRE_AUTH`
+///   is *ignored* on both, so a Linux fixture can never be mistaken for
+///   evidence about the Mac or the Windows build.
 /// * **Linux: [`GatePolicy::Permissive`]** — the historical behaviour the
 ///   installed units, installers and README describe, unchanged. On Linux the
 ///   variable is an opt-in that lets the test harness exercise the enforced
@@ -61,7 +61,7 @@ fn arg_value(name: &str) -> Option<String> {
 ///   `deploy/linux/test-*.sh` and the agent's own tests.
 fn gate_policy() -> GatePolicy {
     ebbtop_agent::platform::resolve_gate(
-        cfg!(target_os = "macos"),
+        ebbtop_agent::platform::Platform::current(),
         std::env::var("EBBTOP_AGENT_REQUIRE_AUTH").ok().as_deref(),
     )
 }

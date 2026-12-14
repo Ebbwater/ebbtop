@@ -1,10 +1,10 @@
 // gpu.rs
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 use std::collections::HashSet;
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 use std::time::Duration;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -37,7 +37,7 @@ pub struct ProbeInfo {
 }
 
 /// Cap on auto-discovered candidate init attempts per probe.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 const MAX_DISCOVERED_CANDIDATES: usize = 8;
 
 /// System roots scanned for versioned `libnvidia-ml.so.*` files (Linux).
@@ -56,7 +56,7 @@ const SEARCH_ROOTS: &[&str] = &[
     "/usr/local/cuda/lib64",
 ];
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 fn search_roots() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -69,7 +69,7 @@ fn search_roots() -> Vec<PathBuf> {
 }
 
 /// Parse a dotted-numeric version (`580.196.07`, or `1` for the soname).
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 fn parse_dotted_version(s: &str) -> Option<Vec<u64>> {
     if s.is_empty() {
         return None;
@@ -87,17 +87,17 @@ fn parse_dotted_version(s: &str) -> Option<Vec<u64>> {
 /// The version in a `libnvidia-ml.so.<version>` file name, if the name
 /// has one. The unversioned `libnvidia-ml.so` and non-numeric suffixes
 /// are rejected.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 fn parse_lib_version(file_name: &str) -> Option<Vec<u64>> {
     parse_dotted_version(file_name.strip_prefix("libnvidia-ml.so.")?)
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 fn is_stub_path(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str() == "stubs")
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 fn scan_dir(dir: &Path, out: &mut Vec<(PathBuf, Vec<u64>)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -122,7 +122,7 @@ fn scan_dir(dir: &Path, out: &mut Vec<(PathBuf, Vec<u64>)>) {
 /// path order. Canonical duplicates collapse; at most
 /// `MAX_DISCOVERED_CANDIDATES` survive. Trial `init()` is the real
 /// version check, so ordering only saves attempts.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 pub(crate) fn discover_candidates(roots: &[PathBuf], kernel_version: Option<&str>) -> Vec<PathBuf> {
     let mut found: Vec<(PathBuf, Vec<u64>)> = Vec::new();
     for root in roots {
@@ -168,7 +168,7 @@ pub(crate) fn discover_candidates(roots: &[PathBuf], kernel_version: Option<&str
 
 /// First token of `/sys/module/nvidia/version` content, if it is a plain
 /// version string. Anything else is treated as absent.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 fn parse_kernel_version(s: &str) -> Option<String> {
     let tok = s.split_whitespace().next()?;
     let plain = !tok.is_empty()
@@ -179,7 +179,7 @@ fn parse_kernel_version(s: &str) -> Option<String> {
 }
 
 /// The loaded NVIDIA kernel module's version (Linux only).
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 pub(crate) fn kernel_module_version() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -195,7 +195,7 @@ pub(crate) fn kernel_module_version() -> Option<String> {
 
 /// Re-probe backoff after `failures` consecutive failed probes:
 /// 60s, 120s, 240s, then capped at 300s.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 pub(crate) fn probe_backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(4);
     Duration::from_secs((60u64.checked_shl(shift).unwrap_or(u64::MAX)).min(300))
@@ -204,7 +204,7 @@ pub(crate) fn probe_backoff(failures: u32) -> Duration {
 /// The one journal line for a probe conclusion. Basename-only library
 /// name (a pin path may contain a home directory) and allowlisted
 /// result kinds; `next_retry_s` is shown on failure only.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
 pub(crate) fn journal_probe_line(
     info: &ProbeInfo,
     ok: bool,
@@ -238,23 +238,29 @@ pub(crate) fn journal_probe_line(
 
 /// Collect metrics for the active GPU. `None` when there is no usable GPU.
 ///
+/// Linux only in this release: the NVML/gfxinfo probes read sysfs and
+/// `libnvidia-ml.so` paths, and neither macOS nor Windows has a verified
+/// collector. The `gpu` cargo feature is therefore an inert no-op on the
+/// Windows build (see `docs/platform-windows.md` and `Cargo.toml`): asking
+/// for it on a non-Linux target compiles no GPU code and collects nothing.
+///
 /// Runs on a dedicated worker thread (see `worker`): gfxinfo's handle holds
 /// an `Rc<Nvml>` (not `Send`), and *creating* it runs a full NVML library
 /// init — ~20ms of blocking work that used to execute on the async runtime
 /// for every collection. The worker owns one handle for the process lifetime,
 /// so steady-state collection is just NVML queries. Measured on an RTX 5080
 /// box, re-initing per collect was ~80% of the agent's entire active CPU.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "linux"))]
 pub async fn collect_all_gpus() -> Option<Vec<GpuMetrics>> {
     worker::collect().await
 }
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(all(feature = "gpu", target_os = "linux")))]
 pub async fn collect_all_gpus() -> Option<Vec<GpuMetrics>> {
     None
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "linux"))]
 mod worker {
     use super::{
         GpuMetrics, ProbeInfo, discover_candidates, journal_probe_line, kernel_module_version,

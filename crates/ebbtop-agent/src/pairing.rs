@@ -99,24 +99,50 @@ pub fn now_ms() -> u64 {
 /// Directory holding the agent's writable state (pairing code, issued
 /// clients).
 ///
-/// Resolution: `EBBTOP_STATE_DIR`, else the platform's default — on macOS
+/// Resolution: `EBBTOP_STATE_DIR`, else the platform's default
+/// ([`crate::platform::default_state_dir`]) — on macOS
 /// `$HOME/Library/Application Support/ebbtop-agent` (where
 /// `deploy/macos/install-agent.sh` installs and what its `--uninstall --purge`
-/// deletes), on Linux `$HOME/services/ebbtop-agent` (the directory
+/// deletes), on Windows `%LOCALAPPDATA%\ebbtop-agent` (the packaged
+/// installer's purge target; `%USERPROFILE%\AppData\Local` when the variable
+/// is unset), on Linux `$HOME/services/ebbtop-agent` (the directory
 /// `deploy/install-agent.sh` already creates for `agent.env`) — else `.` when
-/// HOME is unset. The service runs as the user, so `--pair` from an
-/// interactive shell and the daemon agree without extra flags.
+/// neither the platform's home variable nor `LOCALAPPDATA` is set. The
+/// service runs as the user, so `--pair` from an interactive shell and the
+/// daemon agree without extra flags.
 pub fn state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("EBBTOP_STATE_DIR")
         && !d.is_empty()
     {
         return PathBuf::from(d);
     }
-    match std::env::var_os("HOME") {
-        Some(h) if !h.is_empty() => {
-            crate::platform::default_state_dir(cfg!(target_os = "macos"), Path::new(&h))
+    let platform = crate::platform::Platform::current();
+    // Windows sessions set USERPROFILE, not HOME; a Git-Bash/MSYS shell sets
+    // both, and there USERPROFILE is still the Windows profile the installer
+    // uses. `LOCALAPPDATA` is read on Windows only, so a stray variable on a
+    // unix host can never move unix state.
+    let home = match platform {
+        crate::platform::Platform::Windows => std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|h| !h.is_empty()),
+        _ => std::env::var_os("HOME").filter(|h| !h.is_empty()),
+    };
+    let local_app_data = match platform {
+        crate::platform::Platform::Windows => std::env::var_os("LOCALAPPDATA")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from),
+        _ => None,
+    };
+    match (home, local_app_data) {
+        // Windows with a LOCALAPPDATA and no profile variable at all still
+        // has the right directory; everywhere else a missing home is `.`.
+        (None, Some(local)) => {
+            crate::platform::default_state_dir(platform, Path::new(""), Some(local.as_path()))
         }
-        _ => PathBuf::from("."),
+        (Some(h), local) => {
+            crate::platform::default_state_dir(platform, Path::new(&h), local.as_deref())
+        }
+        (None, None) => PathBuf::from("."),
     }
 }
 
@@ -1121,19 +1147,41 @@ mod tests {
     #[test]
     fn state_dir_prefers_the_env_override() {
         // Not a process-global env test: just assert the documented default
-        // shape so a rename of the directory is a deliberate change.
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        if let Some(h) = home
-            && std::env::var_os("EBBTOP_STATE_DIR").is_none()
-        {
-            assert!(state_dir().starts_with(&h));
-            // Per-platform, and it must agree with the installer that
-            // creates (and purges) the directory: see
-            // `platform::default_state_dir`.
-            if cfg!(target_os = "macos") {
-                assert!(state_dir().ends_with("Library/Application Support/ebbtop-agent"));
-            } else {
-                assert!(state_dir().ends_with("services/ebbtop-agent"));
+        // shape so a rename of the directory is a deliberate change. The
+        // per-platform rows must agree with the installer that creates (and
+        // purges) the directory: see `platform::default_state_dir`.
+        if std::env::var_os("EBBTOP_STATE_DIR").is_some() {
+            return;
+        }
+        match crate::platform::Platform::current() {
+            crate::platform::Platform::MacOs => {
+                if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+                    assert!(state_dir().starts_with(&h));
+                    assert!(state_dir().ends_with("Library/Application Support/ebbtop-agent"));
+                }
+            }
+            crate::platform::Platform::Windows => {
+                // `%LOCALAPPDATA%\ebbtop-agent` when the session sets it,
+                // else the documented default `<profile>\AppData\Local\…`.
+                let dir = state_dir();
+                assert!(dir.ends_with("ebbtop-agent"), "{dir:?}");
+                if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
+                    assert_eq!(dir, PathBuf::from(local).join("ebbtop-agent"));
+                } else if let Some(profile) = std::env::var_os("USERPROFILE") {
+                    assert_eq!(
+                        dir,
+                        PathBuf::from(profile)
+                            .join("AppData")
+                            .join("Local")
+                            .join("ebbtop-agent")
+                    );
+                }
+            }
+            crate::platform::Platform::Linux => {
+                if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+                    assert!(state_dir().starts_with(&h));
+                    assert!(state_dir().ends_with("services/ebbtop-agent"));
+                }
             }
         }
     }

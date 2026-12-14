@@ -6,10 +6,10 @@ use crate::types::{
     DetailedProcessInfo, DiskInfo, JournalResponse, Metrics, NetworkInfo, ProcessInfo,
     ProcessMetricsResponse, ProcessesPayload,
 };
-// The journald parser (and its types) has no macOS counterpart to parse with;
-// the macOS build answers `collect_journal_entries` with an unsupported
-// notice instead.
-#[cfg(not(target_os = "macos"))]
+// The journald parser (and its types) has no macOS or Windows counterpart to
+// parse with; those builds answer `collect_journal_entries` with an
+// unsupported notice instead.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use crate::types::{JournalEntry, LogLevel};
 use once_cell::sync::OnceCell;
 #[cfg(target_os = "linux")]
@@ -68,14 +68,6 @@ fn get_cpu_times_us(pid: u32) -> (u64, u64) {
         return (0, 0);
     };
     (utime * procstat::TICK_US, stime * procstat::TICK_US)
-}
-
-/// Placeholder for non-Linux, non-macOS targets: no /proc to read, and no
-/// platform collector for CPU times in this release. macOS does not use it
-/// (see `darwin_cpu_time_us`), so it is compiled only where it is called.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn get_cpu_times_us(_pid: u32) -> (u64, u64) {
-    (0, 0)
 }
 
 /// macOS: total accumulated CPU time, in microseconds.
@@ -274,11 +266,14 @@ pub fn parse_cpuinfo_model_name(s: &str) -> Option<String> {
 }
 
 /// The machine's CPU model. Read once: `/proc/cpuinfo` does not change while
-/// the agent runs (and on macOS the CPU brand does not either).
+/// the agent runs (and the CPU brand does not either on macOS or Windows).
 ///
 /// Linux: `/proc/cpuinfo` `model name`. macOS: the CPU brand sysinfo reads
 /// from `sysctl machdep.cpu.brand_string` / `hw.model`, which on Apple
-/// Silicon is the chip name ("Apple M3 Pro"). Other platforms: None.
+/// Silicon is the chip name ("Apple M3 Pro"). Windows: the same sysinfo brand
+/// string (registry/CPUID); this slice has no live Windows host, so
+/// `docs/platform-windows.md` marks it reported-but-unverified. Other
+/// platforms: None.
 pub fn cpu_model() -> Option<String> {
     static MODEL: OnceCell<Option<String>> = OnceCell::new();
     MODEL
@@ -289,12 +284,17 @@ pub fn cpu_model() -> Option<String> {
                     .ok()
                     .and_then(|s| parse_cpuinfo_model_name(&s))
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 // The brand string is per-CPU and identical across cores on
                 // an Apple Silicon SoC; ask for it explicitly rather than
                 // scanning, and prefer the brand over the marketing name so
-                // the value matches what sysctl reports.
+                // the value matches what sysctl reports. Windows has no
+                // sysctl, but sysinfo reads the same processor brand string
+                // from the registry/CPUID; no live Windows host has verified
+                // it in this slice (#126a), so docs/platform-windows.md marks
+                // the value as reported-but-unverified rather than claiming
+                // parity with the Mac.
                 let mut sys = sysinfo::System::new_with_specifics(
                     sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
                 );
@@ -305,7 +305,7 @@ pub fn cpu_model() -> Option<String> {
                     .as_deref()
                     .and_then(crate::platform::cpu_model_from_brand)
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             {
                 None
             }
@@ -362,35 +362,37 @@ pub async fn collect_fast_metrics(state: &AppState) -> Metrics {
     // CPU temperature: only rescan sensors when the cached result (even a
     // cached "no sensor found") goes stale.
     //
-    // macOS never reports one: `platform::cpu_temp_reported` is false there, so
-    // the documented null is produced by this code path rather than by hoping
-    // sysinfo finds no matching sensor (its IOHID scan does match Apple Silicon
-    // "PMU tdie*" die sensors).
-    let cpu_temp_c =
-        if !crate::platform::cpu_temp_reported(cfg!(target_os = "macos")) || !temp_enabled() {
-            None
-        } else if let Some(cached) = TEMP.get_fresh(TTL) {
-            cached
-        } else {
-            let val = {
-                let mut components = state.components.lock().await;
-                refresh_components_if_stale(&mut components);
-                components.iter().find_map(|c| {
-                    let l = c.label().to_ascii_lowercase();
-                    if l.contains("cpu")
-                        || l.contains("package")
-                        || l.contains("tctl")
-                        || l.contains("tdie")
-                    {
-                        c.temperature()
-                    } else {
-                        None
-                    }
-                })
-            };
-            TEMP.set(val);
-            val
+    // macOS and Windows never report one: `platform::cpu_temp_reported` is
+    // false there, so the documented null is produced by this code path rather
+    // than by hoping sysinfo finds no matching sensor (its macOS IOHID scan
+    // does match Apple Silicon "PMU tdie*" die sensors, and its Windows list is
+    // one WMI thermal zone labelled "Computer", not a CPU sensor).
+    let cpu_temp_c = if !crate::platform::cpu_temp_reported(crate::platform::Platform::current())
+        || !temp_enabled()
+    {
+        None
+    } else if let Some(cached) = TEMP.get_fresh(TTL) {
+        cached
+    } else {
+        let val = {
+            let mut components = state.components.lock().await;
+            refresh_components_if_stale(&mut components);
+            components.iter().find_map(|c| {
+                let l = c.label().to_ascii_lowercase();
+                if l.contains("cpu")
+                    || l.contains("package")
+                    || l.contains("tctl")
+                    || l.contains("tdie")
+                {
+                    c.temperature()
+                } else {
+                    None
+                }
+            })
         };
+        TEMP.set(val);
+        val
+    };
 
     // Networks with reusable name cache
     let networks = {
@@ -1055,6 +1057,11 @@ async fn merge_io_rates(
 
 /// Match IO rate rows onto collected rows by identity (pid + start
 /// time). Rows with no matching rate keep `None`.
+///
+/// Linux only (through `merge_io_rates`); compiled for tests everywhere so
+/// the matching rule stays provable on a host whose /proc the collector
+/// cannot read.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn apply_io_rates(
     rows: &mut [crate::types::ProcessInfo],
     rates: &[crate::io_sample::Row],
@@ -1667,7 +1674,14 @@ pub async fn collect_process_metrics(
             )
         };
 
-    #[cfg(not(target_os = "linux"))]
+    // Windows: `sysinfo` does read the process IO counters there, but no live
+    // Windows host has verified them in this slice (#126a), and a wrong number
+    // is worse than none — report the documented null instead. macOS keeps the
+    // sysinfo counters it already reports.
+    #[cfg(target_os = "windows")]
+    let (read_bytes, write_bytes): (Option<u64>, Option<u64>) = (None, None);
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
     let (read_bytes, write_bytes) = {
         let disk_usage = process.disk_usage();
         (
@@ -1691,7 +1705,9 @@ pub async fn collect_process_metrics(
 
     // One read of /proc/{pid}/stat covers both user + system CPU times; on
     // macOS the single accumulated total is reported in the user slot (see
-    // `darwin_cpu_time_us`), and other platforms report 0/0 as before.
+    // `darwin_cpu_time_us`). Windows reports 0/0: the wire has no null for
+    // these fields and no collector is verified there (#126a), which
+    // docs/platform-windows.md documents as unavailable.
     #[cfg(target_os = "linux")]
     let (cpu_time_user, cpu_time_system) = get_cpu_times_us(pid);
     #[cfg(target_os = "macos")]
@@ -1739,7 +1755,7 @@ pub async fn collect_process_metrics(
 /// Epoch microseconds -> RFC 3339 UTC for display. The old code
 /// Debug-formatted a SystemTime and string-replaced it into a raw epoch
 /// string that was neither ISO 8601 nor what the field documented.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn format_journal_timestamp(timestamp_us: u64) -> String {
     time::OffsetDateTime::from_unix_timestamp_nanos(timestamp_us as i128 * 1000)
         .ok()
@@ -1756,21 +1772,27 @@ fn format_journal_timestamp(timestamp_us: u64) -> String {
 /// storage, and the old std::process call blocked one of the runtime's two
 /// worker threads for the duration.
 ///
-/// macOS has no journald. Rather than spawn a `journalctl` that cannot exist
-/// and report its exit status as a failure, the macOS build answers with an
-/// explicit unsupported result: an empty entry list plus a notice that says
-/// why. The client shows that notice in the log pane instead of an error.
-#[cfg(target_os = "macos")]
+/// macOS and Windows have no journald. Rather than spawn a `journalctl` that
+/// cannot exist and report its exit status as a failure, those builds answer
+/// with an explicit unsupported result: an empty entry list plus a notice that
+/// says why. The client shows that notice in the log pane instead of an error.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub async fn collect_journal_entries(_pid: u32) -> Result<JournalResponse, String> {
     Ok(JournalResponse {
         entries: Vec::new(),
         total_count: 0,
         truncated: false,
         notice: Some(
-            "process logs are not available on this host: macOS has no journald, and log \
-             streaming is a Linux-only feature in this release (use `log show` or Console on the \
-             Mac itself)"
-                .to_string(),
+            if cfg!(target_os = "windows") {
+                "process logs are not available on this host: Windows process logs are not \
+                 collected in this release (log streaming is Linux-only), and no live Windows \
+                 host has verified a reader yet"
+            } else {
+                "process logs are not available on this host: macOS has no journald, and log \
+                 streaming is a Linux-only feature in this release (use `log show` or Console \
+                 on the Mac itself)"
+            }
+            .to_string(),
         ),
         cached_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1779,7 +1801,7 @@ pub async fn collect_journal_entries(_pid: u32) -> Result<JournalResponse, Strin
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub async fn collect_journal_entries(pid: u32) -> Result<JournalResponse, String> {
     let output = tokio::process::Command::new("journalctl")
         .args([
