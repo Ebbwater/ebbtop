@@ -122,6 +122,14 @@ pub struct AppState {
 
     // Read-only container labels, refreshed at most every 30 s.
     pub cache_container_labels: Arc<Mutex<CacheEntry<crate::containers::ContainerLabels>>>,
+
+    /// ebbtop #137: whether in-server spike recording is on, resolved from
+    /// `EBBTOP_AGENT_SPIKE_RECORD` at construction (default off). `main`
+    /// downgrades it to false if the recorder task cannot start, so a client
+    /// is never told "on" for a host that is not recording. An `AtomicBool`
+    /// rather than a plain field because the flag is read on every
+    /// `get_spike_observations` and written once at startup.
+    pub spike_record: Arc<AtomicBool>,
 }
 
 /// TTL-gated value behind a std Mutex, for `static` caches on hot paths.
@@ -265,6 +273,7 @@ impl AppState {
             cache_process_metrics: Arc::new(Mutex::new(HashMap::new())),
             cache_journal_entries: Arc::new(Mutex::new(HashMap::new())),
             cache_container_labels: Arc::new(Mutex::new(CacheEntry::new())),
+            spike_record: Arc::new(AtomicBool::new(crate::observations::enabled_from_env())),
         }
     }
 
@@ -324,6 +333,14 @@ impl AppState {
             },
             crate::upgrade::Bearer::Absent => self.authenticate(query),
         }
+    }
+
+    /// The spike-observation file for this agent's state directory
+    /// (`<state>/spike-observations.jsonl`). The path is resolved, not
+    /// created: reading observations on a host that never recorded must not
+    /// bring a file into existence.
+    pub fn observations_path(&self) -> std::path::PathBuf {
+        self.pairing.dir().join(crate::observations::FILE_NAME)
     }
 }
 
@@ -405,6 +422,23 @@ impl AuthScope {
 
     /// Journal entries can repeat the same command lines and secrets.
     pub fn allows_journal(self) -> bool {
+        matches!(self, AuthScope::Full)
+    }
+
+    /// Recorded spike observations (issue #137) are operator-only.
+    ///
+    /// A record carries a process name, its workload key and its CPU/RSS
+    /// history for a process that may already have exited. The live
+    /// `get_processes` list a paired token does get is a snapshot of what is
+    /// running now; this is a retrospective inventory of what ran, which is
+    /// the same class of thing per-process detail and journal entries are,
+    /// and both of those are already refused for a read-only token. Keeping
+    /// the three refusals in one class is the point: a paired monitoring
+    /// credential must not become a process-attribution audit trail.
+    ///
+    /// A tokenless agent has no operator credential at all, so this is
+    /// refused there too (see [`AppState::authenticate`]).
+    pub fn allows_observations(self) -> bool {
         matches!(self, AuthScope::Full)
     }
 }
@@ -599,6 +633,34 @@ mod tests {
             st.authenticate_carriers(Bearer::Absent, None),
             Some(AuthScope::ReadOnly)
         );
+    }
+
+    /// Spike observations are operator-only: a paired read-only token is
+    /// refused exactly like detail and journal, and a tokenless agent has no
+    /// operator credential at all.
+    #[test]
+    fn recorded_observations_are_operator_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_pairing_dir(dir.path());
+        st.auth_token = Some("manual".into());
+        let rec = st.pairing.issue(Some("laptop")).unwrap();
+
+        assert!(
+            st.authenticate(Some("manual"))
+                .unwrap()
+                .allows_observations()
+        );
+        assert!(
+            !st.authenticate(Some(&rec.token))
+                .unwrap()
+                .allows_observations(),
+            "a paired token must not read retrospective process attribution"
+        );
+
+        // Tokenless: read-only for anyone, so observations stay out of reach.
+        let mut tokenless = AppState::with_pairing_dir(dir.path());
+        tokenless.auth_token = None;
+        assert!(!tokenless.authenticate(None).unwrap().allows_observations());
     }
 
     #[test]
