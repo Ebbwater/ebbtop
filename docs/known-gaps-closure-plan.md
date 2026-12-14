@@ -565,3 +565,24 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   ci ✓ macos-gui ✓ macos-agent ✓. Remaining owner buttons: merge PR #16,
   step-7 run (SSH blocked), tag v0.5.3 + sign + publish (runbook ready),
   site branch merge + key backup/passphrase, push of this tracker commit.
+- 2026-12-14: **v0.5.3 signed release completed + remaining closures.**
+  Cockpit PR #16 **merged** (merge commit `02ee98c`). Ebbtop v0.5.3 tagged
+  at `0794230` and published per RELEASE-0.5.3-RUNBOOK: release run
+  49198039678 (bind/assemble ✓, publish fail-closed ✓ first pass, rerun
+  after signing ✓ success); SHA256SUMS signed offline (sums sha
+  `69a436c3…` matched assemble manifest; independent verify fingerprint
+  `SHA256:EEK4FQCel…`), sig committed `12ecda3`. Independent readback:
+  15 assets verified, every URL 200. `release-verify` dispatched =
+  success (catalog PENDING_CERTIFICATION expected). Store-publish run
+  49199393486 = **success** ("certification is still pending" annotation;
+  submission accepted, catalog not yet serving 0.5.3). §7 pilot on
+  l-server: `result=installed version=0.5.3`, probe ok, journal shows new
+  `state directory:` + `ebbtop gpu probe source=soname … result=ok` lines.
+  P5 next slice: #94 live recorder proof merged (`bfddd36` via `516830e`;
+  identification exact, cost ≈0.44% of one core, doc
+  `docs/issue-94-recorder-live-proof.md` with draft #56 comment). P2
+  step-7 remains **blocked on owner** (SSH/Tailscale-SSH both denied from
+  l-server; packet on main). P4 site branch + key backup remain owner
+  actions. Remaining backlog issues stay open with specs in
+  `docs/backlog-next-specs.md` (#92 needs Windows/Narrator access, #126
+  needs live Windows host, #132 is the next implementable slice).
