@@ -108,6 +108,7 @@ RELEASE_SIGNERS='ebbtop-release@ebbwater.github.io namespaces="ebbtop-release@eb
 # current release because the version is checked against the resolved tag.
 # Set at the 2026-12-13 key ceremony (same commit as RELEASE_SIGNERS
 # above): v0.5.2 and earlier predate signing, v0.5.3 onward must be signed.
+# Keep in sync with FIRST_SIGNED_VERSION in deploy/release/required_assets.py.
 MIN_SIGNED_TAG='v0.5.3'
 
 # Platform facts, filled in by detect_platform. This is the only place in the

@@ -403,7 +403,14 @@ def build_asset_dir(target: Path, *, overrides: dict | None = None,
         digest = hashlib.sha256(data[name]).hexdigest()
         sums.append(f"{digest}  {name}\n")
     (target / "SHA256SUMS").write_bytes("".join(sums).encode())
-    if "SHA256SUMS.sig" not in omit:
+    # VERSION (0.5.0) predates signed manifests -- the first signed release
+    # is v0.5.3 (required_assets.FIRST_SIGNED_VERSION, mirroring
+    # MIN_SIGNED_TAG in ebbtop-install.sh) -- so its published set carries
+    # no SHA256SUMS.sig, and check() rightly refuses one there as an
+    # unexpected file. Mirror the contract here rather than modelling a
+    # signed v0.5.0 that never existed.
+    signed = tuple(int(p) for p in VERSION.split(".")) >= (0, 5, 3)
+    if signed and "SHA256SUMS.sig" not in omit:
         (target / "SHA256SUMS.sig").write_bytes(b"fixture signature\n")
     if "BUILD" not in omit:
         (target / "BUILD").write_bytes(data["BUILD"])

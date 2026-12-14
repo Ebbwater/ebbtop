@@ -770,5 +770,121 @@ class AssetUploadContractTests(unittest.TestCase):
         self.assertIn("releases?per_page=100", src)
 
 
+class PublishedSetVersionTests(unittest.TestCase):
+    """The published set is version-aware about the detached signature.
+
+    Regression: v0.5.2 was published before signed manifests existed (the
+    first signed release is v0.5.3), so it carries fourteen assets and no
+    SHA256SUMS.sig. A version-blind `define` demanded fifteen, and
+    release-verify's readback diff against the real v0.5.2 release failed
+    on the phantom signature. From v0.5.3 onward the signature is
+    mandatory and fail-closed, exactly as before.
+    """
+
+    COMMIT = "b911b73" + "0" * 33
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(ROOT))
+        from deploy.release import required_assets as contract
+
+        self.contract = contract
+
+    def _fixture_dir(self, base: Path, version: str, *, with_sig: bool) -> Path:
+        import hashlib
+
+        target = base / f"release-{version}"
+        target.mkdir(parents=True, exist_ok=True)
+        sums = []
+        for name in self.contract.hashed_names(version):
+            data = f"{name} fixture bytes\n".encode()
+            (target / name).write_bytes(data)
+            sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+        (target / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+        (target / "BUILD").write_text(
+            f"version {version}\ncommit {self.COMMIT[:7]}\ntarget x86_64\n",
+            encoding="utf-8")
+        if with_sig:
+            (target / self.contract.SIG_NAME).write_bytes(b"fixture signature\n")
+        return target
+
+    def test_define_before_first_signed_release_has_no_signature(self) -> None:
+        names = self.contract.published_names("0.5.2")
+        self.assertEqual(len(names), 14)
+        self.assertNotIn("SHA256SUMS.sig", names)
+        self.assertIn("EbbTop-0.5.2-x64.msix", names)
+        # The hash contract is untouched: the sig was never a SHA256SUMS line.
+        self.assertEqual(len(self.contract.hashed_names("0.5.2")), 12)
+        self.assertNotIn("SHA256SUMS.sig", self.contract.hashed_names("0.5.2"))
+
+    def test_define_from_first_signed_release_includes_signature(self) -> None:
+        names = self.contract.published_names("0.5.3")
+        self.assertEqual(len(names), 15)
+        self.assertIn("SHA256SUMS.sig", names)
+        self.assertEqual(len(self.contract.hashed_names("0.5.3")), 12)
+        self.assertNotIn("SHA256SUMS.sig", self.contract.hashed_names("0.5.3"))
+        # At/above the boundary, not exactly on it.
+        self.assertFalse(self.contract.signature_required("0.5.2"))
+        self.assertTrue(self.contract.signature_required("0.5.3"))
+        self.assertTrue(self.contract.signature_required("0.5.4"))
+        self.assertTrue(self.contract.signature_required("0.6.0"))
+
+    def test_define_cli_for_pre_signing_version_matches_readback(self) -> None:
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.contract.main(["define", "--version", "0.5.2"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(lines), 14)
+        self.assertNotIn("SHA256SUMS.sig", lines)
+
+    def test_first_signed_version_mirrors_installer_min_signed_tag(self) -> None:
+        installer = (ROOT / "deploy" / "bootstrap" / "ebbtop-install.sh").read_text(
+            encoding="utf-8")
+        match = re.search(r"MIN_SIGNED_TAG='v(\d+)\.(\d+)\.(\d+)'", installer)
+        self.assertIsNotNone(match, "ebbtop-install.sh must pin MIN_SIGNED_TAG")
+        installer_tuple = tuple(  # type: ignore[union-attr]
+            int(p) for p in match.groups())
+        self.assertEqual(self.contract.FIRST_SIGNED_VERSION, installer_tuple)
+
+    def test_check_pre_signing_dir_without_sig_passes_with_require_sig(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self._fixture_dir(Path(tmp), "0.5.2", with_sig=False)
+            manifest = self.contract.check(target, "0.5.2", self.COMMIT,
+                                           require_sig=True)
+        self.assertEqual(manifest["published"],
+                         sorted(self.contract.published_names("0.5.2")))
+        self.assertEqual(len(manifest["published"]), 14)
+        self.assertNotIn("SHA256SUMS.sig", manifest["published"])
+        self.assertNotIn("SHA256SUMS.sig", manifest["assets"])
+
+    def test_check_signed_dir_without_sig_still_fails_closed_at_publish(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            signed_no_sig = self._fixture_dir(base, "0.5.3", with_sig=False)
+            # Publish stage (require_sig=True): absent sig refuses, as before.
+            with self.assertRaises(self.contract.AssetError) as caught:
+                self.contract.check(signed_no_sig, "0.5.3", self.COMMIT,
+                                    require_sig=True)
+            self.assertIn("missing required asset(s): SHA256SUMS.sig",
+                          str(caught.exception))
+            # Assemble stage (--allow-missing-sig): tolerated until signing.
+            manifest = self.contract.check(signed_no_sig, "0.5.3", self.COMMIT,
+                                           require_sig=False)
+            self.assertEqual(len(manifest["published"]), 15)
+            self.assertIn("SHA256SUMS.sig", manifest["published"])
+            # And a signed directory passes the publish-stage check outright.
+            signed = self._fixture_dir(base, "0.5.3", with_sig=True)
+            manifest = self.contract.check(signed, "0.5.3", self.COMMIT,
+                                           require_sig=True)
+            self.assertIn("SHA256SUMS.sig", manifest["assets"])
+
+
 if __name__ == "__main__":
     unittest.main()

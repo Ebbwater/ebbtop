@@ -10,14 +10,16 @@ with a named reason, before anything is uploaded.
 Two sets, and the difference between them is the point:
 
 * the PUBLISHED set, exactly what a user downloads, and exactly what the
-  GitHub release may carry. Fifteen names: the twelve SHA256SUMS entries plus
-  SHA256SUMS itself, its detached maintainer signature SHA256SUMS.sig
-  (Gap 5), and BUILD.
+  GitHub release may carry. Fifteen names from the first signed release
+  (v0.5.3) onward: the twelve SHA256SUMS entries plus SHA256SUMS itself, its
+  detached maintainer signature SHA256SUMS.sig (Gap 5), and BUILD. Before
+  v0.5.3 there is no signature, so the set is fifteen names minus
+  SHA256SUMS.sig -- fourteen (see FIRST_SIGNED_VERSION).
 * the RUN-ARTIFACT set, reports that prove how the bytes were produced
   (WACK, the MSIX BUILD stamp, Windows VERSIONINFO, the MSIX sidecar). They
   live in the run, never in the release: publishing them would put unverified
-  files next to the checksummed set and break the "exactly these 15" contract
-  every readback relies on.
+  files next to the checksummed set and break the "exactly the published
+  set" contract every readback relies on.
 
 Usage:
   required_assets.py define --version 0.5.0 [--json]
@@ -28,6 +30,8 @@ Usage:
 `--allow-missing-sig` is only for the assemble stage, before the maintainer
 has signed offline (deploy/release/sign-sums.sh): the publish stage re-runs
 `check` without it, after merging SHA256SUMS.sig, and fails if it is absent.
+For a pre-signing version (< FIRST_SIGNED_VERSION) the sig is not in the
+published set at all, so `check` never demands one there, flag or no flag.
 
 `check` exits 0 only when the directory holds exactly the published set plus
 the allowed run artifacts, SHA256SUMS names exactly the hashed members, every
@@ -94,6 +98,14 @@ RUN_ARTIFACT_NAMES = (
 UNHASHED = ("BUILD", "SHA256SUMS", "SHA256SUMS.sig")
 SIG_NAME = "SHA256SUMS.sig"
 
+# First release that carries a detached maintainer signature over
+# SHA256SUMS (Gap 5). Keep in sync with MIN_SIGNED_TAG='v0.5.3' in
+# deploy/bootstrap/ebbtop-install.sh: the installer refuses an unsigned
+# install at/above that tag, and this module excludes SHA256SUMS.sig from
+# the published set below it -- older releases (e.g. v0.5.2, published
+# without one) must not be read back as if they carried a signature.
+FIRST_SIGNED_VERSION = (0, 5, 3)
+
 
 class AssetError(Exception):
     """The assembled set does not match the contract; nothing may be uploaded."""
@@ -103,9 +115,26 @@ def msix_name(version: str) -> str:
     return f"EbbTop-{version}-x64.msix"
 
 
+def signature_required(version: str) -> bool:
+    """True iff `version` is a signed release (at/above FIRST_SIGNED_VERSION).
+
+    Mirrors MIN_SIGNED_TAG='v0.5.3' in deploy/bootstrap/ebbtop-install.sh;
+    keep the two in sync (see FIRST_SIGNED_VERSION).
+    """
+    parts = tuple(int(p) for p in parse_version(version).split("."))
+    return parts >= FIRST_SIGNED_VERSION
+
+
 def published_names(version: str) -> tuple[str, ...]:
-    """The exact published set for `version`, sorted."""
+    """The exact published set for `version`, sorted.
+
+    The detached signature is published only from the first signed
+    release onward; a pre-signing release (e.g. v0.5.2) carries fourteen
+    names and no SHA256SUMS.sig.
+    """
     names = set(STATIC_MEMBERS) | {msix_name(version)}
+    if not signature_required(version):
+        names.discard(SIG_NAME)
     return tuple(sorted(names))
 
 
@@ -203,7 +232,10 @@ def check(
     # The returned manifest still names the full published set (the sig's
     # digest is simply absent from `assets` until the publish-stage check
     # re-runs with require_sig=True), so the two manifests differ only in
-    # that one digest entry.
+    # that one digest entry. For a pre-signing version the published set
+    # already excludes the sig, so require_sig=True there never demands
+    # one and `published - {SIG_NAME}` below is a no-op; the sig is then
+    # (correctly) an unexpected file if present, via the check below.
     required = published if require_sig else published - {SIG_NAME}
     missing = sorted(required - actual)
     if missing:
