@@ -621,3 +621,18 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   (issuecomment-7689378856). Nightly schedule is now live (03:23 UTC).
   Remaining operator check: a real client opted into Dev being offered the
   build (the opt-in itself).
+- 2026-12-14: **Backlog closure pass (coordinator-verified, then closed):**
+  #91 closed (A-10 already resolved in-tree; A-11 tree-level language plugin,
+  issuecomment-7689398668); #71 / #72 / #73 closed after verifying every
+  acceptance item in the tree (presence test `a11y_painted_metrics_are_in_the_tree`,
+  row role/name/bounds test, inverted `wcag_258_pointer_targets_meet_the_minimum`,
+  audit Resolved sections, store-listing sentences removed); #74 closed (all
+  seven findings Resolved in the audit; store-listing statement block verified
+  byte-identical to the audit draft by script); #57 closed (prototype PR #68 +
+  2026-12-06/08 measurements + wire slice #106 shipped in v0.5.2). Open
+  issues: 9 → then 8 (#126, #94, #93, #92, #60, #56, #55, #54). Two round-5
+  subagents in flight: same-PID reuse live proof for #94 (PID namespace
+  forcing) and the U1 packet gap audit for #93/#55 (docs + draft #55 comment).
+  Remaining after those: #92 (needs a human at Windows Narrator), #126
+  (needs a live Windows host), #60 W2 (site-repo owner action), #56 (GUI
+  read-path slice to be filed on ship), #55/#54 (owner/U1-gated).
