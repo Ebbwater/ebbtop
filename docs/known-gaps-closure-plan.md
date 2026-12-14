@@ -540,3 +540,19 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   old draft (header carrier; ws pairing is plain http) — owner review +
   Privacy date bump before site merge; key fingerprint verified against
   pin, backup/passphrase commands in packet (owner executes).
+- 2026-12-13: **Round 3 progress:** P0 merged (`d517f29` via merge) + pushed;
+  manual release-verify on v0.5.2 = **success** (run 49195109432) — daily
+  regression closed. P1: SA2 merged origin/main into PR #16 branch
+  (`85ae464`, only CHANGELOG conflicted), coordinator fixed pin-bump fallout
+  (`arch` fixture, `0d5382e`, cockpit-ui tests green) and pushed; PR checks:
+  Linux/macOS/Windows/cross-build ✓, **MSIX ✗** — branch's `/releases/latest`
+  literals trip main's store guard; SA2 follow-up dispatched to cfg-gate the
+  ebbtop install runner out of `store` builds + push + watch. P3 prep merged
+  (`6844e38` via `6eb31f7`: release-notes-0.5.3 + runbook; rehearsal 50/50,
+  real-key signing smoke green on throwaway files), version bumped to 0.5.3
+  (`c4855ce`: Cargo.toml/lock/AppxManifest), store-listing renewed
+  (`c55e531`, measured 935/366/384, old blocks moved to Previous). Tag +
+  sign-commit + publish remain the owner button per runbook. P5: #91 merged
+  (`e25330b`+`0f954c8` via merge; a11y 25 + l10n 31 green on main) — A-11
+  AccessKit language plugin done, A-10 was already resolved in-tree;
+  `docs/backlog-next-specs.md` scopes #92/#132/#126/#93/#94/#54/parents.
