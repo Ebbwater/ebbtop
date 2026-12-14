@@ -38,6 +38,25 @@ that reads the same public API and writes one journal line if the agent is
 behind; a fresh install does not add it. Both are plain reads of a public
 release list, with no identifier and no usage data.
 
+### Update channels (GitHub build only)
+
+**Settings > Updates** carries a channel setting: **Stable** (the default, the
+newest tagged release) or **Dev**. Dev is an explicitly unstable, opt-in
+channel for operators who would patch `main` anyway: it offers rolling `main`
+builds, which may break and may be replaced at any time. A Dev build is
+stamped `<next-stable>-dev.<build number>` (the `dev-build` workflow's run
+number) with its full commit in the release's `BUILD` asset; the Dev check
+reads a small plain-text version asset under the fixed `dev` prerelease, so
+it costs no API quota and a failed check is quiet. When the newest stable
+release reaches a Dev build's base version, the Dev check surfaces that
+stable release as the update — switching back to Stable stays your choice in
+Settings, never a forced switch — and the updater never installs a build
+older than the running one on either channel. There is no Store equivalent
+(the Store build has no updater and no channel setting), and Dev assets are
+unsigned like the GitHub release assets. **Beta** is not a synonym for Dev:
+that word stays reserved for a future soaked release candidate on its way to
+Stable, which would be a separate channel with a fixed candidate tag.
+
 **Ask your agent.** Paste:
 ```text
 Install the EbbTop agent on this host from https://github.com/Ebbwater/ebbtop.
