@@ -134,6 +134,7 @@ async fn respond_per_pid_cached<T, Fut>(
 struct RefusalMemo {
     detail: bool,
     journal: bool,
+    observations: bool,
 }
 
 impl RefusalMemo {
@@ -144,6 +145,7 @@ impl RefusalMemo {
         let slot = match kind {
             "detail" => &mut self.detail,
             "journal" => &mut self.journal,
+            "observations" => &mut self.observations,
             _ => return true,
         };
         !std::mem::replace(slot, true)
@@ -217,6 +219,46 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                     }
                 };
                 let _ = send_json(&mut socket, &labels).await;
+            }
+            Message::Text(ref text) if text == crate::observations::QUERY => {
+                // Additive JSON control plane, like `get_container_labels`,
+                // but **operator token only**: recorded observations name
+                // processes and workloads that may already have exited, which
+                // is the same class of thing detail and journal expose and
+                // both of those refuse for a read-only token (see
+                // `AuthScope::allows_observations`). The refusal is the same
+                // stable, code-free `read-only token scope` reason.
+                //
+                // Reading the file is blocking I/O over up to 16 MiB, so it
+                // runs on the blocking pool: the metrics path must never
+                // wait behind a reply that parses a whole hour of records.
+                if !scope.allows_observations() {
+                    refuse_read_only(&mut socket, "observations", text, &mut memo).await;
+                    continue;
+                }
+                let path = state.observations_path();
+                let recording = state
+                    .spike_record
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let version = state.agent_version.clone();
+                let reply = tokio::task::spawn_blocking(move || {
+                    crate::observations::read_reply(&path, recording, &version)
+                })
+                .await;
+                match reply {
+                    Ok(reply) => {
+                        let _ = send_json(&mut socket, &reply).await;
+                    }
+                    Err(_) => {
+                        // The blocking task itself died. Answer with a fixed
+                        // string that names nothing about the file.
+                        let body = serde_json::json!({
+                            "error": "spike observations unavailable",
+                            "request": "observations",
+                        });
+                        let _ = send_json(&mut socket, &body).await;
+                    }
+                }
             }
             Message::Text(ref text) if text == "get_processes" => {
                 let payload = collect_processes_all(&state).await;
@@ -503,6 +545,15 @@ mod tests {
                 .is_none()
         );
 
+        // The #137 observation query is a third refusal class with the same
+        // stable body and its own one-line-per-connection audit.
+        let (body, line) = refusal("observations", crate::observations::QUERY, &mut memo);
+        assert_eq!(body["error"], crate::kill::ERR_READ_ONLY_SCOPE);
+        assert_eq!(body["request"], "observations");
+        let line = line.expect("the first observations refusal journals");
+        assert!(line.contains("ebbtop observations request"), "{line}");
+        assert!(!line.contains("token="), "{line}");
+
         // An unknown class is never sampled away (a future class fails open).
         assert!(refusal("future", "x", &mut memo).1.is_some());
         assert!(refusal("future", "x", &mut memo).1.is_some());
@@ -579,5 +630,142 @@ mod tests {
             lines.iter().any(|l| l.contains("ebbtop journal request")),
             "{lines:?}"
         );
+    }
+
+    /// The #137 read path over a real WebSocket: the operator is answered
+    /// with the observation schema, a paired read-only token is refused with
+    /// the stable code-free reason, and a wrong or absent token is closed
+    /// before it can ask at all. The refusal journal line carries the request
+    /// text, never the credential.
+    #[tokio::test]
+    async fn spike_observations_answer_the_operator_and_refuse_a_paired_token() {
+        use futures_util::SinkExt;
+        use std::net::SocketAddr;
+        use tokio_tungstenite::tungstenite::Message as TMsg;
+
+        /// A reply may be gzipped text; either way the body is JSON.
+        fn body(frame: TMsg) -> String {
+            use std::io::Read;
+            match frame {
+                TMsg::Text(t) => t.to_string(),
+                TMsg::Binary(b) => {
+                    let mut s = String::new();
+                    flate2::read::GzDecoder::new(&b[..])
+                        .read_to_string(&mut s)
+                        .expect("gzip reply");
+                    s
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::with_pairing_dir(dir.path());
+        state.auth_token = Some("manual-operator-token-for-tests".into());
+        state
+            .spike_record
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let rec = state.pairing.issue(Some("laptop")).unwrap();
+        // Seed one sample so the reply exercises the file reader, not just
+        // the scope check. `spike_record` stays off: status is independent
+        // of whether the file already holds history.
+        {
+            let mut seed =
+                crate::observations::ServerRecorder::new(state.observations_path()).unwrap();
+            seed.record_rows(
+                1_000,
+                &[crate::recorder::SampleRow {
+                    pid: 7,
+                    start_ticks: 111,
+                    comm: "burner".into(),
+                    workload: "host".into(),
+                    cpu_ticks: 100,
+                    rss_kb: 2048,
+                }],
+            )
+            .unwrap();
+            seed.finish().unwrap();
+        }
+        let app = crate::server::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // Operator: the full reply, with the schema marker and the record.
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws?token=manual-operator-token-for-tests"
+        ))
+        .await
+        .expect("operator connect");
+        ws.send(TMsg::Text(crate::observations::QUERY.into()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures_util::StreamExt::next(&mut ws),
+        )
+        .await
+        .expect("operator reply timed out")
+        .expect("operator stream ended")
+        .expect("operator ws error");
+        let v: serde_json::Value = serde_json::from_str(&body(frame)).unwrap();
+        assert_eq!(v["schema"], crate::observations::SCHEMA);
+        assert_eq!(v["recording"], "off");
+        assert_eq!(v["records"][0]["pid"], 7);
+        assert_eq!(v["identities"][0]["comm"], "burner");
+        drop(ws);
+
+        // Paired read-only token: refused, same reason as detail and journal.
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={}", rec.token))
+                .await
+                .expect("paired connect");
+        ws.send(TMsg::Text(crate::observations::QUERY.into()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures_util::StreamExt::next(&mut ws),
+        )
+        .await
+        .expect("paired reply timed out")
+        .expect("paired stream ended")
+        .expect("paired ws error");
+        let v: serde_json::Value = serde_json::from_str(&body(frame)).unwrap();
+        assert_eq!(v["error"], crate::kill::ERR_READ_ONLY_SCOPE);
+        assert_eq!(v["request"], "observations");
+        drop(ws);
+
+        // Wrong and absent tokens: the upgrade completes and closes, with no
+        // reply a client could mistake for observations.
+        for url in [
+            format!("ws://{addr}/ws?token=wrong"),
+            format!("ws://{addr}/ws"),
+        ] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(url)
+                .await
+                .expect("connect for the refusal path");
+            let _ = ws.send(TMsg::Text(crate::observations::QUERY.into())).await;
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                futures_util::StreamExt::next(&mut ws),
+            )
+            .await;
+            match next {
+                Ok(Some(Ok(TMsg::Text(t)))) => {
+                    panic!("an unauthenticated peer must not be answered: {t}")
+                }
+                Ok(Some(Ok(TMsg::Binary(b)))) => {
+                    panic!("an unauthenticated peer must not be answered: {b:?}")
+                }
+                _ => {}
+            }
+        }
     }
 }
