@@ -395,6 +395,11 @@ strings! {
         "代理 {} 落后于 EbbTop {}；升级命令：{}；若仍落后，请查看 {}",
         "代理程式 {} 落後於 EbbTop {}；升級指令：{}；若仍落後，請查看 {}"
     ),
+    LegacyCarrierNote => (
+        "This agent predates the header token carrier (older than 0.5.3) and accepted the token through the legacy ?token= fallback — your token is not wrong. Upgrade the agent to 0.5.3 or newer with the pinned upgrade command in the outdated-agent notice above in Settings > Connection; the legacy fallback will be removed once the upgrade sequence is complete.",
+        "此代理早于头部令牌载体（版本低于 0.5.3），它通过旧版 ?token= 回退方式接受了令牌——您的令牌没有错。请用“设置 > 连接”中上方过期代理通知里的固定升级命令，将代理升级到 0.5.3 或更高版本；旧版回退将在升级顺序完成后移除。",
+        "此代理程式早於標頭權杖載體（版本低於 0.5.3），它透過舊版 ?token= 回退方式接受了權杖——您的權杖沒有錯。請用「設定 > 連線」中上方過期代理程式通知裡的固定升級指令，將代理程式升級到 0.5.3 或更高版本；舊版回退將在升級順序完成後移除。"
+    ),
     BtnDismiss => ("Dismiss", "忽略", "忽略"),
     // ---- Pushed agent upgrade (0.5.1) ------------------------------------
     BtnSendPackage => ("Send package to host", "发送安装包到主机", "傳送安裝包到主機"),
@@ -478,6 +483,20 @@ strings! {
         "此稳定版是您的开发版构建所基于的版本。更新将安装它；是否继续使用开发频道由您在设置中决定。",
         "此穩定版是您的開發版建置所基於的版本。更新將安裝它；是否繼續使用開發頻道由您在設定中決定。"
     ),
+    // Client-updater preflight (#safeguard 3): behind hosts are named with
+    // the minimum compatible agent twice (older than {}, upgrade to {}
+    // or newer); unknown hosts are a separate line, rendered only when
+    // some host has not reported a readable agent version yet.
+    UpdateAgentsBehind => (
+        "Agents behind: {} run an agent older than {}. This update still works with them through the legacy token carrier, but upgrade those agents to {} or newer.",
+        "代理落后：{} 运行的代理版本低于 {}。本次更新仍可通过旧版令牌载体与它们配合使用，但请将这些代理升级到 {} 或更高版本。",
+        "代理程式落後：{} 執行的代理程式版本低於 {}。本次更新仍可透過舊版權杖載體與它們配合使用，但請將這些代理程式升級到 {} 或更高版本。"
+    ),
+    UpdateAgentsUnknown => (
+        "Not reported yet: {}. If any of these run EbbTop 0.5.2 or older, upgrade its agent before or soon after this update.",
+        "尚未报告：{}。如果其中任何主机运行的是 EbbTop 0.5.2 或更早版本，请在此次更新之前或之后尽快升级其代理。",
+        "尚未回報：{}。如果其中任何主機執行的是 EbbTop 0.5.2 或更早版本，請在此次更新之前或之後儘快升級其代理程式。"
+    ),
 
     // ---- Process table and detail pane -----------------------------------
     WaitingForData => ("waiting for data", "正在等待数据", "正在等待資料"),
@@ -550,9 +569,9 @@ strings! {
     // ---- Classified connection failures (English must equal core) --------
     ErrAuthRefusedHeadline => ("Closed right after the handshake", "握手后立即关闭", "握手後立即關閉"),
     ErrAuthRefusedNextAction => (
-        "EbbTop infers this from one observation: the endpoint accepted the WebSocket handshake and closed at once. The EbbTop agent closes that way to refuse a token. Re-copy the token on the agent host (`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`), paste it again and Test. The close is not proof: another WebSocket service at that host and port can close the same way, so also confirm the host and port point at the EbbTop agent (default port 45976). If both are right and the token is definitely the current one, the agent may have been reinstalled with a new token: run `systemctl --user status ebbtop-agent` on the agent host.",
-        "EbbTop 只凭一次观察作出这一判断：端点接受了 WebSocket 握手后立即关闭。EbbTop 代理拒绝令牌时就是这样关闭的。请在代理主机上重新复制令牌（`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`），再次粘贴并测试。关闭本身不是证据：该主机和端口上的其他 WebSocket 服务也可能这样关闭，因此还要确认主机和端口指向的是 EbbTop 代理（默认端口 45976）。如果两者都正确且令牌确定是最新的，代理可能已用新令牌重新安装：在代理主机上运行 `systemctl --user status ebbtop-agent`。",
-        "EbbTop 只憑一次觀察作出這項判斷：端點接受了 WebSocket 握手後立即關閉。EbbTop 代理程式拒絕權杖時就是這樣關閉的。請在代理主機上重新複製權杖（`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`），再次貼上並測試。關閉本身不是證據：該主機和連接埠上的其他 WebSocket 服務也可能這樣關閉，因此還要確認主機和連接埠指向的是 EbbTop 代理程式（預設連接埠 45976）。如果兩者都正確且權杖確定是最新的，代理程式可能已用新權杖重新安裝：在代理主機上執行 `systemctl --user status ebbtop-agent`。"
+        "EbbTop infers this from one observation: the endpoint accepted the WebSocket handshake and closed at once. Both token carriers have already been tried where a token was supplied — the Authorization header and the legacy `?token=` query — so a refused token is only one possibility, not proof: another WebSocket service at that host and port can close the same way. Confirm the host and port point at the EbbTop agent (default port 45976) and confirm the agent version (`systemctl --user status ebbtop-agent` on the agent host): an agent older than 0.5.3 cannot read the header token and needs the legacy query carrier, which was also tried here before you re-pair. Only if the agent version and port are right, re-copy the token on the agent host (`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`), paste it again and Test; if both carriers still fail and the token is definitely the current one, the agent may have been reinstalled with a new token.",
+        "EbbTop 只凭一次观察作出这一判断：端点接受了 WebSocket 握手后立即关闭。若提供了令牌，这里已经试过两种令牌载体——Authorization 标头和旧版 `?token=` 查询——因此令牌被拒绝只是可能之一，并非证据：该主机和端口上的其他 WebSocket 服务也可能这样关闭。请确认主机和端口指向的是 EbbTop 代理（默认端口 45976），并确认代理版本（在代理主机上运行 `systemctl --user status ebbtop-agent`）：早于 0.5.3 的代理无法读取标头令牌，需要旧版查询载体，在重新配对之前这里已经试过。只有在代理版本和端口都正确时，才在代理主机上重新复制令牌（`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`），再次粘贴并测试；如果两种载体都失败且令牌确定是最新的，代理可能已用新令牌重新安装。",
+        "EbbTop 只憑一次觀察作出這項判斷：端點接受了 WebSocket 握手後立即關閉。若提供了權杖，這裡已經試過兩種權杖載體——Authorization 標頭和舊版 `?token=` 查詢——因此權杖被拒絕只是可能之一，並非證據：該主機和連接埠上的其他 WebSocket 服務也可能這樣關閉。請確認主機和連接埠指向的是 EbbTop 代理程式（預設連接埠 45976），並確認代理程式版本（在代理主機上執行 `systemctl --user status ebbtop-agent`）：早於 0.5.3 的代理程式無法讀取標頭權杖，需要舊版查詢載體，在重新配對之前這裡已經試過。只有在代理程式版本和連接埠都正確時，才在代理程式主機上重新複製權杖（`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`），再次貼上並測試；如果兩種載體都失敗且權杖確定是最新的，代理程式可能已用新權杖重新安裝。"
     ),
     ErrUnreachableHeadline => ("No route to the agent", "无法连接到代理", "無法連線到代理程式"),
     ErrUnreachableNextAction => (

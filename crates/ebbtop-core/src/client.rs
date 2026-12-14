@@ -55,6 +55,11 @@ pub const SCOPE_READ_ONLY: &str = "read_only";
 /// an agent test pins the two strings together.
 pub const ERR_READ_ONLY_SCOPE: &str = "read-only token scope";
 
+/// The neutral close text [`read_reply`] emits when the agent closes before
+/// answering. Shared by classification and the run loop's legacy-carrier
+/// fallback so the marker is never duplicated as a literal.
+pub(crate) const CLOSED_BEFORE_REPLY: &str = "agent closed the connection before replying";
+
 /// What a stored credential may do with the agent.
 ///
 /// Persisted beside the source (never in the credential store), because it is
@@ -98,6 +103,35 @@ impl Scope {
     }
 }
 
+/// How the token travels in the WebSocket handshake.
+///
+/// [`TokenCarrier::LegacyQuery`] is a time-boxed compat bridge for agents
+/// older than 0.5.3, which only understand `?token=` and silently refuse the
+/// `Authorization` header carrier current agents accept. Removal is sequenced
+/// after the cockpit-360 pin bump plus one full release overlap, once no
+/// supported agent in the field predates 0.5.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenCarrier {
+    /// `Authorization: Bearer <token>` header (current agents, >= 0.5.3).
+    Header,
+    /// `?token=<token>` query pair, for agents < 0.5.3 only.
+    LegacyQuery,
+}
+
+impl TokenCarrier {
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Self::LegacyQuery)
+    }
+
+    /// Stable tag for scrubbed logs. Never carries the token itself.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::LegacyQuery => "legacy-query",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ClientConfig {
     /// e.g. `ws://agent-host:45976/ws`
@@ -116,6 +150,11 @@ pub struct ClientConfig {
     /// no reply in time. Shared across reconnects (like `session_read_only`),
     /// so the client never asks that agent again for its lifetime.
     pub labels_unsupported: Arc<AtomicBool>,
+    /// Set once the header carrier has been refused with a close before
+    /// replying, so later attempts in this client's lifetime use the legacy
+    /// `?token=` query carrier for a pre-0.5.3 agent. Shared across
+    /// reconnects like `labels_unsupported`; see [`TokenCarrier`].
+    pub legacy_carrier: Arc<AtomicBool>,
     /// Set by the GUI when the spike-observations panel needs a fresh answer.
     /// The session swaps it back to false and sends exactly one request per
     /// set, so an open panel never turns into a 1 Hz poll of a 16 MiB file.
@@ -160,6 +199,7 @@ impl ClientConfig {
             scope: Scope::Full,
             session_read_only: Arc::new(AtomicBool::new(false)),
             labels_unsupported: Arc::new(AtomicBool::new(false)),
+            legacy_carrier: Arc::new(AtomicBool::new(false)),
             observations_requested: Arc::new(AtomicBool::new(false)),
             observations_unsupported: Arc::new(AtomicBool::new(false)),
             tick: Duration::from_millis(1000),
@@ -191,6 +231,24 @@ impl ClientConfig {
     /// time only, so the caller emits one event per session.
     pub fn mark_read_only(&self) -> bool {
         !self.session_read_only.swap(true, Ordering::Relaxed)
+    }
+
+    /// The token carrier the next handshake must use: the legacy query
+    /// carrier once [`ClientConfig::mark_legacy_carrier`] has fired, the
+    /// header carrier otherwise.
+    pub fn carrier(&self) -> TokenCarrier {
+        if self.legacy_carrier.load(Ordering::Relaxed) {
+            TokenCarrier::LegacyQuery
+        } else {
+            TokenCarrier::Header
+        }
+    }
+
+    /// Switch later handshakes to the legacy query carrier after the header
+    /// carrier was refused. Returns true the first time only, mirroring
+    /// [`ClientConfig::mark_read_only`].
+    pub fn mark_legacy_carrier(&self) -> bool {
+        !self.legacy_carrier.swap(true, Ordering::Relaxed)
     }
 
     /// Ask the next tick for one spike-observations reply. One-shot: the
@@ -249,6 +307,10 @@ pub enum Event {
     /// refused a request, or the stored scope said so). Emitted once per
     /// session; the detail pane explains it and the kill action is disabled.
     ReadOnlySession,
+    /// This session authenticated with the legacy `?token=` query carrier
+    /// because the agent predates header auth (< 0.5.3). Emitted once per
+    /// session, after `Connected`, mirroring `ReadOnlySession`.
+    LegacyCarrier,
 }
 
 /// The outcome of one spike-observations request. `Failed` carries an already
@@ -381,12 +443,36 @@ fn connect_request(base: &str, token: Option<&str>) -> anyhow::Result<Request<()
     Ok(req)
 }
 
+/// Build the handshake request for one [`TokenCarrier`]. Exactly one carrier
+/// is ever used per request: `Header` is the existing header-only behaviour,
+/// while `LegacyQuery` (agents < 0.5.3 only, see [`TokenCarrier`]) puts the
+/// token in the `?token=` query pair on the normalized URL from
+/// [`connect_url`] — which strips any pasted token first — and sends no
+/// `Authorization` header. An empty or absent token uses neither carrier.
+pub fn connect_request_with_carrier(
+    base: &str,
+    token: Option<&str>,
+    carrier: TokenCarrier,
+) -> anyhow::Result<Request<()>> {
+    if carrier.is_legacy() {
+        let mut url = connect_url(base, None)?;
+        if let Some(t) = token.filter(|t| !t.is_empty()) {
+            url.query_pairs_mut().append_pair("token", t);
+        }
+        return Ok(url.as_str().into_client_request()?);
+    }
+    connect_request(base, token)
+}
+
 /// One-shot connection check: connect, fetch one metrics snapshot, close.
 /// Used by the Settings test button and onboarding. Errors never contain
 /// the token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeOk {
     pub hostname: String,
+    /// The carrier that authenticated: `Header`, or `LegacyQuery` when the
+    /// agent only answered the legacy `?token=` carrier (pre-0.5.3).
+    pub carrier: TokenCarrier,
 }
 
 pub async fn probe_once(
@@ -394,28 +480,52 @@ pub async fn probe_once(
     token: Option<&str>,
     deadline: Duration,
 ) -> Result<ProbeOk, String> {
-    let r: anyhow::Result<ProbeOk> = async {
-        let req = connect_request(base, token)?;
-        let (mut ws, _) = timeout(
-            deadline,
-            tokio_tungstenite::connect_async_with_config(req, Some(ws_config()), false),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("connect timed out"))??;
-        let m = request(
-            &mut ws,
-            "get_metrics",
-            "get_metrics",
-            deadline,
-            wire::decode_metrics,
-        )
-        .await?;
-        Ok(ProbeOk {
-            hostname: m.hostname,
-        })
+    let first = probe_once_with_carrier(base, token, deadline, TokenCarrier::Header).await;
+    match first {
+        Ok(ok) => Ok(ok),
+        Err(e) => {
+            let first_err = redact(error_text(&e), token);
+            let has_token = token.is_some_and(|t| !t.is_empty());
+            if !has_token || ProbeFailure::classify(&first_err) != ProbeFailure::AuthRefused {
+                return Err(first_err);
+            }
+            // A close before replying may be a pre-0.5.3 agent refusing the
+            // header carrier it cannot read, not a bad token: retry once on
+            // the legacy query carrier. If that also fails, the caller sees
+            // the first (header) error, as before.
+            match probe_once_with_carrier(base, token, deadline, TokenCarrier::LegacyQuery).await {
+                Ok(ok) => Ok(ok),
+                Err(_) => Err(first_err),
+            }
+        }
     }
-    .await;
-    r.map_err(|e| redact(error_text(&e), token))
+}
+
+async fn probe_once_with_carrier(
+    base: &str,
+    token: Option<&str>,
+    deadline: Duration,
+    carrier: TokenCarrier,
+) -> anyhow::Result<ProbeOk> {
+    let req = connect_request_with_carrier(base, token, carrier)?;
+    let (mut ws, _) = timeout(
+        deadline,
+        tokio_tungstenite::connect_async_with_config(req, Some(ws_config()), false),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect timed out"))??;
+    let m = request(
+        &mut ws,
+        "get_metrics",
+        "get_metrics",
+        deadline,
+        wire::decode_metrics,
+    )
+    .await?;
+    Ok(ProbeOk {
+        hostname: m.hostname,
+        carrier,
+    })
 }
 
 /// User-facing probe failure: separates token rejection from unreachable
@@ -423,8 +533,8 @@ pub async fn probe_once(
 /// connection. Kept for callers that only have one line to spend; the
 /// structured form is [`Diagnosis`].
 pub fn probe_hint(err: &str) -> String {
-    if err.contains("wrong token") {
-        "token rejected: check the token and try again".to_string()
+    if err.contains(CLOSED_BEFORE_REPLY) || err.contains("wrong token") {
+        "closed before replying: token refused or agent too old for this client".to_string()
     } else {
         format!("cannot reach agent: {err}")
     }
@@ -488,14 +598,19 @@ impl ProbeFailure {
         match self {
             Self::AuthRefused => {
                 "EbbTop infers this from one observation: the endpoint accepted the WebSocket \
-                 handshake and closed at once. The EbbTop agent closes that way to refuse a \
-                 token. Re-copy the token on the agent host \
-                 (`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`), paste it again and \
-                 Test. The close is not proof: another WebSocket service at that host and port \
-                 can close the same way, so also confirm the host and port point at the EbbTop \
-                 agent (default port 45976). If both are right and the token is definitely the \
-                 current one, the agent may have been reinstalled with a new token: run \
-                 `systemctl --user status ebbtop-agent` on the agent host."
+                 handshake and closed at once. Both token carriers have already been tried \
+                 where a token was supplied — the Authorization header and the legacy \
+                 `?token=` query — so a refused token is only one possibility, not proof: \
+                 another WebSocket service at that host and port can close the same way. \
+                 Confirm the host and port point at the EbbTop agent (default port 45976) \
+                 and confirm the agent version (`systemctl --user status ebbtop-agent` on \
+                 the agent host): an agent older than 0.5.3 cannot read the header token \
+                 and needs the legacy query carrier, which was also tried here before you \
+                 re-pair. Only if the agent version and port are right, re-copy the token \
+                 on the agent host (`ssh user@host cat ~/services/ebbtop-agent/ebbtop.token`), \
+                 paste it again and Test; if both carriers still fail and the token is \
+                 definitely the current one, the agent may have been reinstalled with a \
+                 new token."
             }
             Self::Unreachable => {
                 "Nothing is reachable at that address. Check the IP or hostname, that this \
@@ -528,7 +643,7 @@ impl ProbeFailure {
     /// more than one symptom, and the most specific evidence wins.
     pub fn classify(err: &str) -> Self {
         let e = err.to_ascii_lowercase();
-        if e.contains("wrong token") {
+        if e.contains(CLOSED_BEFORE_REPLY) || e.contains("wrong token") {
             return Self::AuthRefused;
         }
         if e.contains("timed out") || e.contains("no reply within") || e.contains("deadline") {
@@ -664,7 +779,9 @@ pub async fn run_with_kill<F: FnMut(Event) + Send>(
         attempt += 1;
         emit(Event::Connecting { attempt });
         let mut got_data = false;
+        let carrier_before = cfg.carrier();
         let res = session(&cfg, &mut emit, &mut got_data, kill_rx.as_mut()).await;
+        let session_failed = res.is_err();
         if got_data {
             backoff = Duration::ZERO;
             attempt = 0;
@@ -674,6 +791,16 @@ pub async fn run_with_kill<F: FnMut(Event) + Send>(
             Ok(()) => "closed".to_string(),
             Err(e) => redact(error_text(&e), cfg.token.as_deref()),
         };
+        // A pre-0.5.3 agent upgrades then closes on the header carrier it
+        // cannot read, before any data: switch this client's later attempts
+        // to the legacy query carrier instead of repeating the refusal.
+        if session_failed
+            && !got_data
+            && !carrier_before.is_legacy()
+            && reason.contains(CLOSED_BEFORE_REPLY)
+        {
+            cfg.mark_legacy_carrier();
+        }
         emit(Event::Disconnected {
             reason,
             retry_in: backoff,
@@ -688,7 +815,8 @@ async fn session<F: FnMut(Event)>(
     got_data: &mut bool,
     kill_rx: Option<&mut UnboundedReceiver<KillJob>>,
 ) -> anyhow::Result<()> {
-    let req = connect_request(&cfg.url, cfg.token.as_deref())?;
+    let carrier = cfg.carrier();
+    let req = connect_request_with_carrier(&cfg.url, cfg.token.as_deref(), carrier)?;
     let (mut ws, _) = timeout(
         cfg.connect_timeout,
         tokio_tungstenite::connect_async_with_config(req, Some(ws_config()), false),
@@ -711,6 +839,11 @@ async fn session<F: FnMut(Event)>(
     // later is announced in the same way.
     if cfg.read_only() {
         emit(Event::ReadOnlySession);
+    }
+    // One announcement per legacy-carrier session, mirroring the read-only
+    // one above, so the UI can say why this agent needed `?token=`.
+    if carrier.is_legacy() {
+        emit(Event::LegacyCarrier);
     }
     loop {
         // Between ticks (never mid-reply): serve one queued kill first if
@@ -993,23 +1126,43 @@ type Ws =
 /// "older": a caller must not hide a feature on a version it could not
 /// read, and the feature's own unavailable rendering carries the absence.
 fn agent_predates(agent_version: Option<&str>, floor: (u64, u64, u64)) -> bool {
-    let Some(v) = agent_version else {
-        return false;
-    };
-    let core = v
+    agent_version
+        .and_then(parse_agent_version)
+        .is_some_and(|v| v < floor)
+}
+
+/// Parse a strict three-part `major.minor.patch` agent version (optional
+/// leading `v`, `-pre`/`+build` suffixes ignored). Anything else — absent,
+/// two-part, `dev` — is unreadable and returns `None`.
+fn parse_agent_version(agent_version: &str) -> Option<(u64, u64, u64)> {
+    let core = agent_version
         .trim()
         .trim_start_matches('v')
         .split(['-', '+'])
         .next()
         .unwrap_or("");
-    let parts: Vec<u64> = match core.split('.').map(str::parse).collect() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
+    let parts: Vec<u64> = core
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
     if parts.len() != 3 {
-        return false;
+        return None;
     }
-    (parts[0], parts[1], parts[2]) < floor
+    Some((parts[0], parts[1], parts[2]))
+}
+
+/// True only when the agent reports a *readable* version at or after `floor`.
+/// Unlike [`agent_predates`], an absent or unreadable version is not enough:
+/// callers clearing a legacy state (see `history`) must keep it until a
+/// current agent proves itself.
+pub(crate) fn agent_version_is_at_least(
+    agent_version: Option<&str>,
+    floor: (u64, u64, u64),
+) -> bool {
+    agent_version
+        .and_then(parse_agent_version)
+        .is_some_and(|v| v >= floor)
 }
 
 /// True when the agent reports a version older than 0.4.1, the first agent
@@ -1084,12 +1237,12 @@ async fn read_reply<T>(
 ) -> anyhow::Result<T> {
     loop {
         match ws.next().await {
-            None => anyhow::bail!("agent closed the connection (wrong token?)"),
+            None => anyhow::bail!("{}", CLOSED_BEFORE_REPLY),
             Some(Err(e)) => return Err(e.into()),
             Some(Ok(Message::Text(t))) => return decode(Frame::Text(t.as_str())),
             Some(Ok(Message::Binary(b))) => return decode(Frame::Binary(&b)),
             Some(Ok(Message::Close(_))) => {
-                anyhow::bail!("agent closed the connection (wrong token?)")
+                anyhow::bail!("{}", CLOSED_BEFORE_REPLY)
             }
             Some(Ok(_)) => continue, // ping/pong/frame
         }
@@ -1192,6 +1345,54 @@ mod tests {
             req.headers().get(header::AUTHORIZATION).unwrap(),
             "Bearer header-tok"
         );
+    }
+
+    #[test]
+    fn legacy_carrier_puts_the_token_in_the_query_and_header_carrier_never_does() {
+        assert_eq!(TokenCarrier::Header.tag(), "header");
+        assert_eq!(TokenCarrier::LegacyQuery.tag(), "legacy-query");
+        assert!(!TokenCarrier::Header.is_legacy());
+        assert!(TokenCarrier::LegacyQuery.is_legacy());
+
+        // Legacy: `?token=` on the normalized URL, no Authorization header,
+        // and a pasted query token is replaced rather than kept.
+        let req = connect_request_with_carrier(
+            "ws://h:1/ws?token=pasted&x=1",
+            Some("a b&c"),
+            TokenCarrier::LegacyQuery,
+        )
+        .unwrap();
+        assert!(
+            req.uri().to_string().contains("token="),
+            "legacy request must carry ?token=: {}",
+            req.uri()
+        );
+        assert!(!req.uri().to_string().contains("pasted"));
+        assert!(req.uri().to_string().contains("x=1"));
+        assert!(
+            req.headers().get(header::AUTHORIZATION).is_none(),
+            "legacy request must not also send the header carrier"
+        );
+
+        // Header: never a query token, exactly the old behaviour.
+        let req =
+            connect_request_with_carrier("ws://h:1/ws", Some("header-tok"), TokenCarrier::Header)
+                .unwrap();
+        assert!(!req.uri().to_string().contains("?token="));
+        assert!(!req.uri().to_string().contains("token="));
+        assert_eq!(
+            req.headers().get(header::AUTHORIZATION).unwrap(),
+            "Bearer header-tok"
+        );
+
+        // Tokenless uses neither carrier, whichever was asked for.
+        for carrier in [TokenCarrier::Header, TokenCarrier::LegacyQuery] {
+            for token in [None, Some("")] {
+                let req = connect_request_with_carrier("ws://h:1/ws", token, carrier).unwrap();
+                assert_eq!(req.uri().to_string(), "ws://h:1/ws");
+                assert!(req.headers().get(header::AUTHORIZATION).is_none());
+            }
+        }
     }
 
     #[test]
@@ -1439,6 +1640,7 @@ mod tests {
                 format!("kill:{}", r.error.as_deref().unwrap_or("ok"))
             }
             Event::ReadOnlySession => "readonly".into(),
+            Event::LegacyCarrier => "legacy-carrier".into(),
             Event::Disconnected { .. } => "down".into(),
             Event::Connecting { .. } => "connecting".into(),
             Event::Connected => "connected".into(),
@@ -2000,9 +2202,17 @@ mod tests {
     }
 
     #[test]
-    fn probe_hint_names_rejection() {
-        let h = probe_hint("kill: agent closed the connection (wrong token?)");
-        assert!(h.contains("token rejected"), "unhelpful: {h}");
+    fn probe_hint_is_neutral_when_the_agent_closes_before_replying() {
+        for err in [
+            "get_metrics: agent closed the connection before replying",
+            "kill: agent closed the connection (wrong token?)",
+        ] {
+            let h = probe_hint(err);
+            assert_eq!(
+                h, "closed before replying: token refused or agent too old for this client",
+                "unhelpful: {h}"
+            );
+        }
     }
 
     #[test]
@@ -2031,7 +2241,9 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        assert_eq!(r.expect("probe").hostname, "fakehost");
+        let ok = r.expect("probe");
+        assert_eq!(ok.hostname, "fakehost");
+        assert_eq!(ok.carrier, TokenCarrier::Header);
     }
 
     // ---- E4: actionable pairing diagnostics -------------------------------
@@ -2043,18 +2255,217 @@ mod tests {
     /// a probe, a diagnosis, a log line or a support summary.
     const SENTINEL: &str = "DUMMYSENTINEL0123456789abcdef0123456789abcdef0123456789abcdef0123";
 
+    /// A pre-0.5.3-style agent: it completes the upgrade, then answers only
+    /// when the expected token arrived in the `?token=` query. Header (or
+    /// wrong-query) attempts are read once and closed, like the real legacy
+    /// token gate. Records the carrier of each handshake ("header",
+    /// "legacy-query" or "none") without ever recording the token itself.
+    /// Answers metrics/processes/disks on an accepted legacy session, so the
+    /// same fixture drives `probe_once` and the full session loop.
+    #[allow(clippy::result_large_err)] // accept_hdr_async mandates this Err type
+    async fn query_only_agent(
+        expected_token: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
+        use prost::Message as _;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let seen = saw.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen_cb = seen.clone();
+                let accepted_slot = std::sync::Arc::new(std::sync::Mutex::new(false));
+                let accepted_cb = accepted_slot.clone();
+                use tokio_tungstenite::tungstenite::handshake::server::{
+                    ErrorResponse as ServerErrorResponse, Request as ServerRequest,
+                    Response as ServerResponse,
+                };
+                let ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    move |req: &ServerRequest,
+                          resp: ServerResponse|
+                          -> Result<ServerResponse, ServerErrorResponse> {
+                        let uri = req.uri().to_string();
+                        let has_auth = req.headers().contains_key(header::AUTHORIZATION);
+                        let legacy_ok =
+                            !has_auth && uri.contains(&format!("token={expected_token}"));
+                        seen_cb.lock().unwrap().push(if uri.contains("token=") {
+                            "legacy-query"
+                        } else if has_auth {
+                            "header"
+                        } else {
+                            "none"
+                        });
+                        *accepted_cb.lock().unwrap() = legacy_ok;
+                        Ok(resp)
+                    },
+                )
+                .await;
+                let Ok(mut ws) = ws else { continue };
+                let accepted = *accepted_slot.lock().unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Some(req) = msg.to_text().ok().map(str::to_string) else {
+                        continue;
+                    };
+                    if !accepted {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                    let reply = if req == "get_metrics" {
+                        Some(Message::text(
+                            r#"{"sampled_at_ms":1700000000000,"cpu_total":1.0,"cpu_per_core":[1.0],"mem_total":8,"mem_used":4,"swap_total":0,"swap_used":0,"hostname":"legacyhost","agent_version":"0.4.4"}"#,
+                        ))
+                    } else if req == "get_processes" {
+                        let p = Processes {
+                            process_count: 0,
+                            rows: Vec::new(),
+                            sampled_at_ms: 1700000000000,
+                        };
+                        let mut buf = Vec::new();
+                        p.encode(&mut buf).expect("encode");
+                        Some(Message::binary(buf))
+                    } else if req == "get_disks" {
+                        Some(Message::text("[]"))
+                    } else {
+                        None
+                    };
+                    if let Some(r) = reply {
+                        let _ = ws.send(r).await;
+                    }
+                }
+            }
+        });
+        (addr, saw)
+    }
+
+    #[tokio::test]
+    async fn probe_falls_back_to_the_legacy_query_carrier_against_a_query_only_agent() {
+        let (addr, saw) = query_only_agent(SENTINEL).await;
+        let ok = probe_once(
+            &format!("ws://{addr}/ws"),
+            Some(SENTINEL),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("the legacy query carrier must be answered");
+        assert_eq!(ok.hostname, "legacyhost");
+        assert_eq!(ok.carrier, TokenCarrier::LegacyQuery);
+        assert_eq!(ok.carrier.tag(), "legacy-query");
+        assert_eq!(
+            saw.lock().unwrap().clone(),
+            vec!["header", "legacy-query"],
+            "header first, then exactly one legacy retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reports_auth_refused_when_both_carriers_are_refused() {
+        // The fixture expects a different token, so header and legacy-query
+        // attempts are both closed: the header error comes back classified.
+        let (addr, saw) = query_only_agent("a-different-token").await;
+        let e = probe_once(
+            &format!("ws://{addr}/ws"),
+            Some(SENTINEL),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("both carriers refused must fail the probe");
+        assert_eq!(
+            e,
+            "get_metrics: agent closed the connection before replying"
+        );
+        let d = Diagnosis::from_error(&e);
+        assert_eq!(d.kind, ProbeFailure::AuthRefused, "detail: {e}");
+        assert_close_guidance_is_uncertain(d.next_action());
+        assert!(!e.contains(SENTINEL), "probe error leaked the token: {e}");
+        assert_eq!(saw.lock().unwrap().clone(), vec!["header", "legacy-query"]);
+    }
+
+    #[tokio::test]
+    async fn probe_makes_a_single_attempt_without_a_token() {
+        for token in [None, Some("")] {
+            let (addr, saw) = query_only_agent(SENTINEL).await;
+            let e = probe_once(&format!("ws://{addr}/ws"), token, Duration::from_secs(3))
+                .await
+                .expect_err("a query-only agent must refuse a tokenless probe");
+            assert_eq!(
+                ProbeFailure::classify(&e),
+                ProbeFailure::AuthRefused,
+                "detail: {e}"
+            );
+            assert_eq!(
+                saw.lock().unwrap().clone(),
+                vec!["none"],
+                "a tokenless probe must not retry on the legacy carrier"
+            );
+        }
+        // A tokenless success reports the header carrier (the only attempt).
+        let (addr, saw) = fake_agent(false).await;
+        let ok = probe_once(&format!("ws://{addr}/ws"), None, Duration::from_secs(3))
+            .await
+            .expect("an agent that answers anonymously must pass tokenless");
+        assert_eq!(ok.carrier, TokenCarrier::Header);
+        assert_eq!(saw.lock().unwrap().connections, 1);
+    }
+
+    #[tokio::test]
+    async fn a_header_close_before_replying_switches_the_session_to_the_legacy_carrier() {
+        let (addr, saw) = query_only_agent(SENTINEL).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some(SENTINEL.into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.backoff_min = Duration::from_millis(10);
+        cfg.backoff_max = Duration::from_millis(50);
+        let cfg_check = cfg.clone();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ev_seen = events.clone();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            let label = match &ev {
+                Event::LegacyCarrier => "legacy-carrier",
+                Event::Metrics { .. } => "metrics",
+                Event::Connected => "connected",
+                _ => "other",
+            };
+            ev_seen.lock().unwrap().push(label.to_string());
+        }));
+        wait_for(|| events.lock().unwrap().iter().any(|e| e == "legacy-carrier")).await;
+        wait_for(|| events.lock().unwrap().iter().any(|e| e == "metrics")).await;
+        task.abort();
+        assert_eq!(cfg_check.carrier(), TokenCarrier::LegacyQuery);
+        assert_eq!(saw.lock().unwrap().clone(), vec!["header", "legacy-query"]);
+        let events = events.lock().unwrap().clone();
+        assert_eq!(
+            events.iter().filter(|e| *e == "legacy-carrier").count(),
+            1,
+            "one legacy announcement per session: {events:?}"
+        );
+    }
+
     #[tokio::test]
     async fn probe_classifies_agent_style_close_as_auth_refusal() {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
-            // The agent reads the request and then closes on a bad token.
-            let _ = ws.next().await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let _ = ws.close(None).await;
+            // Loop: the probe retries once on the legacy carrier, so both
+            // attempts must meet the same close.
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                // The agent reads the request and then closes on a bad token.
+                let _ = ws.next().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = ws.close(None).await;
+            }
         });
         let e = probe_once(
             &format!("ws://{addr}/ws"),
@@ -2086,10 +2497,15 @@ mod tests {
         for need in [
             "infers",
             "handshake",
-            "Re-copy the token",
+            "Both token carriers have already been tried",
+            "only one possibility",
+            "0.5.3",
+            "legacy",
+            "agent version",
             "another WebSocket service",
             "host and port point at the EbbTop agent",
             "systemctl --user status ebbtop-agent",
+            "re-copy the token",
         ] {
             assert!(
                 action.contains(need),
@@ -2113,15 +2529,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
-            let _ = ws.next().await;
-            let _ = ws
-                .close(Some(CloseFrame {
-                    code: CloseCode::Normal,
-                    reason: "service shutting down".into(),
-                }))
-                .await;
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let _ = ws.next().await;
+                let _ = ws
+                    .close(Some(CloseFrame {
+                        code: CloseCode::Normal,
+                        reason: "service shutting down".into(),
+                    }))
+                    .await;
+            }
         });
         let e = probe_once(
             &format!("ws://{addr}/ws"),
@@ -2131,7 +2550,7 @@ mod tests {
         .await
         .expect_err("a benign non-agent close must fail the probe");
         assert_eq!(
-            e, "get_metrics: agent closed the connection (wrong token?)",
+            e, "get_metrics: agent closed the connection before replying",
             "the wire no longer hides the non-agent close; revisit the guidance"
         );
         let d = Diagnosis::from_error(&e);
@@ -2151,15 +2570,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
-            let _ = ws.next().await;
-            let _ = ws
-                .close(Some(CloseFrame {
-                    code: CloseCode::Policy,
-                    reason: "go away".into(),
-                }))
-                .await;
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let _ = ws.next().await;
+                let _ = ws
+                    .close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: "go away".into(),
+                    }))
+                    .await;
+            }
         });
         let e = probe_once(
             &format!("ws://{addr}/ws"),
@@ -2168,7 +2590,10 @@ mod tests {
         )
         .await
         .expect_err("a policy close must fail the probe");
-        assert_eq!(e, "get_metrics: agent closed the connection (wrong token?)");
+        assert_eq!(
+            e,
+            "get_metrics: agent closed the connection before replying"
+        );
         let d = Diagnosis::from_error(&e);
         assert_eq!(d.kind, ProbeFailure::AuthRefused);
         assert_close_guidance_is_uncertain(d.next_action());
@@ -2289,6 +2714,12 @@ mod tests {
 
     #[test]
     fn classification_reads_the_most_specific_evidence() {
+        // The current neutral marker and the legacy wording both classify as
+        // a refused close (old strings may still be in flight).
+        assert_eq!(
+            ProbeFailure::classify("get_metrics: agent closed the connection before replying"),
+            ProbeFailure::AuthRefused
+        );
         assert_eq!(
             ProbeFailure::classify("get_metrics: agent closed the connection (wrong token?)"),
             ProbeFailure::AuthRefused

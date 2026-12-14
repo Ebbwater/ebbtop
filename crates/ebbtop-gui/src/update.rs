@@ -172,11 +172,62 @@ pub enum CheckOutcome {
         /// stable release, not a Dev build, so the dialog can say so
         /// plainly. Accepting it never switches the configured channel.
         stable_migration: bool,
+        /// First fully-compatible agent for `version` (see
+        /// `version::min_agent_for_client`), when the offered release
+        /// crosses a breaking wire/carrier change. Drives the dialog's
+        /// preflight warning only: the core's legacy-carrier fallback
+        /// keeps older agents working, so this never hard-blocks an
+        /// update (a block would trap updates for unreachable/unknown
+        /// hosts and cannot apply to Store builds, which have no
+        /// updater dialog at all).
+        min_agent: Option<String>,
     },
     UpToDate {
         version: String,
     },
     Failed(String),
+}
+
+/// Preflight result for one offered client release: which configured
+/// hosts run an agent behind the release's minimum compatible agent,
+/// and which have not reported a readable version at all.
+///
+/// Warning + acknowledgement only, never a hard block: the core's
+/// legacy-carrier fallback keeps older agents working after the client
+/// updates, a hard block would trap updates forever for hosts that are
+/// unreachable or never report, and Store builds (which auto-update with
+/// no dialog) cannot be blocked this way at all. Clicking Download in
+/// the dialog after seeing this warning is the acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPreflight {
+    pub min_agent: String,
+    pub behind: Vec<String>,
+    pub unknown: Vec<String>,
+}
+
+/// Classify `sources` — `(host name, reported agent version)` in
+/// configured order — against `min_agent`. A host is behind only when
+/// its version is readable (`agent_version_label` parses it) and older
+/// than the minimum; a missing or unreadable version is unknown, never
+/// behind. Source order is preserved in both lists.
+pub fn agent_preflight(sources: &[(String, Option<String>)], min_agent: &str) -> AgentPreflight {
+    let mut behind = Vec::new();
+    let mut unknown = Vec::new();
+    for (name, version) in sources {
+        match version {
+            Some(v) if crate::version::agent_version_label(Some(v)).is_some() => {
+                if crate::version::agent_behind(v, min_agent) {
+                    behind.push(name.clone());
+                }
+            }
+            _ => unknown.push(name.clone()),
+        }
+    }
+    AgentPreflight {
+        min_agent: min_agent.to_string(),
+        behind,
+        unknown,
+    }
 }
 
 /// Decide the outcome of a check from this build's version and the fetch
@@ -189,10 +240,12 @@ pub fn decide(current: &str, fetched: Result<String, String>) -> CheckOutcome {
             if tag.is_empty() {
                 CheckOutcome::Failed("no release tag".into())
             } else if is_update_available(current, &tag) {
+                let min_agent = crate::version::min_agent_for_client(&tag).map(|s| s.to_string());
                 CheckOutcome::Available {
                     assets: known_release_assets(&tag),
                     version: tag,
                     stable_migration: false,
+                    min_agent,
                 }
             } else {
                 CheckOutcome::UpToDate { version: tag }
@@ -235,17 +288,21 @@ pub fn decide_dev(
                 return CheckOutcome::Failed("no release tag".into());
             };
             if let Some(tag) = stable_migration_tag(current, &stable_fetched) {
+                let min_agent = crate::version::min_agent_for_client(&tag).map(|s| s.to_string());
                 return CheckOutcome::Available {
                     assets: known_release_assets(&tag),
                     version: tag,
                     stable_migration: true,
+                    min_agent,
                 };
             }
             if is_update_available(current, &dev) {
+                let min_agent = crate::version::min_agent_for_client(&dev).map(|s| s.to_string());
                 CheckOutcome::Available {
                     assets: known_release_assets(DEV_TAG),
                     version: dev,
                     stable_migration: false,
+                    min_agent,
                 }
             } else {
                 CheckOutcome::UpToDate { version: dev }
@@ -265,6 +322,9 @@ pub enum UpdateStatus {
         /// Dev -> Stable migration offer (#132); see
         /// `CheckOutcome::Available::stable_migration`.
         stable_migration: bool,
+        /// First fully-compatible agent for `version`; see
+        /// `CheckOutcome::Available::min_agent`.
+        min_agent: Option<String>,
     },
     UpToDate {
         version: String,
@@ -276,6 +336,7 @@ pub enum UpdateStatus {
         version: String,
         assets: Vec<ReleaseAsset>,
         stable_migration: bool,
+        min_agent: Option<String>,
     },
     /// Verified download in flight; `done` is bytes written so far.
     Downloading {
@@ -445,10 +506,12 @@ impl UpdateCheck {
                         version,
                         assets,
                         stable_migration,
+                        min_agent,
                     } => UpdateStatus::Available {
                         version,
                         assets,
                         stable_migration,
+                        min_agent,
                     },
                     CheckOutcome::UpToDate { version } => UpdateStatus::UpToDate { version },
                     CheckOutcome::Failed(e) => UpdateStatus::Failed(e),
@@ -574,12 +637,14 @@ impl UpdateCheck {
             version,
             assets,
             stable_migration,
+            min_agent,
         } = &self.status
         {
             self.status = UpdateStatus::Accepted {
                 version: version.clone(),
                 assets: assets.clone(),
                 stable_migration: *stable_migration,
+                min_agent: min_agent.clone(),
             };
         }
     }
@@ -1172,6 +1237,7 @@ mod tests {
             version: "v0.3.0".into(),
             assets: Vec::new(),
             stable_migration: false,
+            min_agent: None,
         };
         assert!(
             !u.should_prompt(),
@@ -1181,6 +1247,7 @@ mod tests {
             version: "v0.4.0".into(),
             assets: Vec::new(),
             stable_migration: false,
+            min_agent: None,
         };
         assert!(u.should_prompt(), "a newer version must still prompt");
     }
@@ -1281,9 +1348,11 @@ mod tests {
                 version,
                 assets,
                 stable_migration,
+                min_agent,
             } => {
                 assert_eq!(version, "v9.9.9");
                 assert!(!stable_migration, "the stable channel never migrates");
+                assert_eq!(min_agent.as_deref(), Some("0.5.3"));
                 assert_eq!(
                     ebbtop_core::update::release_asset_url(&assets, "ebbtop.exe").as_deref(),
                     Some("https://github.com/Ebbwater/ebbtop/releases/download/v9.9.9/ebbtop.exe")
@@ -1296,6 +1365,68 @@ mod tests {
                     .as_deref(),
                     Some("https://github.com/Ebbwater/ebbtop/releases/download/v9.9.9/SHA256SUMS")
                 );
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preflight_splits_behind_unknown_and_current_in_order() {
+        let sources: Vec<(String, Option<String>)> = vec![
+            ("old".into(), Some("0.5.2".into())),
+            ("silent".into(), None),
+            ("current".into(), Some("0.5.3".into())),
+            ("ahead".into(), Some("v0.6.0".into())),
+            ("junk".into(), Some("not-a-version".into())),
+            ("v-prefixed-old".into(), Some("v0.5.1".into())),
+        ];
+        let p = agent_preflight(&sources, "0.5.3");
+        assert_eq!(p.min_agent, "0.5.3");
+        // Order preserved; ahead/current are in neither list.
+        assert_eq!(p.behind, vec!["old", "v-prefixed-old"]);
+        assert_eq!(p.unknown, vec!["silent", "junk"]);
+    }
+
+    #[test]
+    fn preflight_malformed_is_unknown_never_behind_and_empty_is_empty() {
+        let p = agent_preflight(
+            &[
+                ("a".into(), Some("dev".into())),
+                ("b".into(), Some("".into())),
+                ("c".into(), Some("0..3".into())),
+            ],
+            "0.5.3",
+        );
+        assert!(p.behind.is_empty(), "malformed must not read as behind");
+        assert_eq!(p.unknown, vec!["a", "b", "c"]);
+
+        let empty = agent_preflight(&[], "0.5.3");
+        assert_eq!(empty.min_agent, "0.5.3");
+        assert!(empty.behind.is_empty() && empty.unknown.is_empty());
+    }
+
+    #[test]
+    fn decide_carries_min_agent_for_breaking_releases_only() {
+        match decide("0.5.2", Ok("v0.5.3".into())) {
+            CheckOutcome::Available { min_agent, .. } => {
+                assert_eq!(min_agent.as_deref(), Some("0.5.3"));
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+        match decide("0.5.2", Ok("v0.5.2".into())) {
+            // Not newer than current, so no offer at all; the None case is
+            // exercised through a pre-break newer tag instead.
+            CheckOutcome::UpToDate { .. } => {}
+            other => panic!("expected UpToDate, got {other:?}"),
+        }
+        match decide("0.5.1", Ok("v0.5.2".into())) {
+            CheckOutcome::Available { min_agent, .. } => assert_eq!(min_agent, None),
+            other => panic!("expected Available, got {other:?}"),
+        }
+        // Dev offer: a stamp whose base crosses the break carries it.
+        match decide_dev("0.5.3", Ok("0.5.4-dev.3".into()), Ok("v0.5.3".into())) {
+            CheckOutcome::Available { min_agent, .. } => {
+                assert_eq!(min_agent.as_deref(), Some("0.5.3"));
             }
             other => panic!("expected Available, got {other:?}"),
         }
@@ -1347,9 +1478,11 @@ mod tests {
                 version,
                 assets,
                 stable_migration,
+                min_agent,
             } => {
                 assert_eq!(version, "0.5.1-dev.42");
                 assert!(!stable_migration);
+                assert_eq!(min_agent, None, "0.5.1-dev.42 predates the break");
                 assert_eq!(
                     ebbtop_core::update::release_asset_url(&assets, "ebbtop.exe").as_deref(),
                     Some("https://github.com/Ebbwater/ebbtop/releases/download/dev/ebbtop.exe")
@@ -1394,9 +1527,11 @@ mod tests {
                 version,
                 assets,
                 stable_migration,
+                min_agent,
             } => {
                 assert_eq!(version, "v0.5.1");
                 assert!(stable_migration);
+                assert_eq!(min_agent, None, "v0.5.1 predates the break");
                 assert_eq!(
                     ebbtop_core::update::release_asset_url(&assets, "ebbtop.exe").as_deref(),
                     Some("https://github.com/Ebbwater/ebbtop/releases/download/v0.5.1/ebbtop.exe")
@@ -1616,10 +1751,11 @@ mod tests {
             version: "v0.5.1".into(),
             assets: Vec::new(),
             stable_migration: true,
+            min_agent: Some("0.5.3".into()),
         };
         c.accept();
         assert!(
-            matches!(c.status(), UpdateStatus::Accepted { version, stable_migration: true, .. } if version == "v0.5.1"),
+            matches!(c.status(), UpdateStatus::Accepted { version, stable_migration: true, min_agent: Some(m), .. } if version == "v0.5.1" && m == "0.5.3"),
             "got {:?}",
             c.status()
         );

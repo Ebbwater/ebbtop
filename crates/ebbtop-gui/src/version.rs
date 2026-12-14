@@ -208,6 +208,52 @@ pub fn agent_behind(agent: &str, target: &str) -> bool {
     compare_versions(agent, target) == Some(Ordering::Less)
 }
 
+/// First fully-compatible agent for a client release at or past a breaking
+/// wire/carrier change, or `None` when no known entry applies (older
+/// clients, or a string this build cannot parse at all).
+///
+/// Pure table, newest threshold last: each row is
+/// `(lowest breaking client version, first fully-compatible agent)`.
+/// Release checklist: add a row in the same release that introduces a
+/// breaking wire/carrier change, naming the first agent release that speaks
+/// the new carrier natively.
+///
+/// The compare is on the numeric core only, so a Dev stamp counts by its
+/// base (`0.5.4-dev.3` and `0.5.3-dev.42` both count as `>= 0.5.3`): a Dev
+/// build already carries the breaking change its base is heading for.
+///
+/// This feeds a warning only, never a hard block: the core's legacy-carrier
+/// fallback keeps older agents working, a hard block would trap updates
+/// for unreachable/unknown hosts forever, and it cannot apply to Store
+/// builds at all (they have no updater dialog to block in).
+#[allow(dead_code)] // updater is compiled out of Store builds; tested in both
+pub fn min_agent_for_client(client_version: &str) -> Option<&'static str> {
+    // (breaking client core, first fully-compatible agent). Add an entry
+    // here in the same release that introduces a breaking change.
+    const TABLE: &[(&[u64], &str)] = &[(&[0, 5, 3], "0.5.3")];
+    let parsed = parse_version(client_version)?;
+    let mut min_agent = None;
+    for (core, agent) in TABLE {
+        let len = parsed.nums.len().max(core.len());
+        let ord = (0..len)
+            .map(|i| {
+                parsed
+                    .nums
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&core.get(i).copied().unwrap_or(0))
+            })
+            .fold(Ordering::Equal, |acc, ord| {
+                if acc != Ordering::Equal { acc } else { ord }
+            });
+        if ord != Ordering::Less {
+            min_agent = Some(*agent);
+        }
+    }
+    min_agent
+}
+
 /// True when both strings name the same version, tolerating a leading `v`,
 /// missing trailing components (`0.3` == `0.3.0`) and build metadata.
 pub fn same_version(a: &str, b: &str) -> bool {
@@ -311,6 +357,39 @@ pub fn should_show_agent_notice(agent: Option<&str>, dismissed: &str, target: &s
     agent_behind(version, target)
 }
 
+/// The agent version to act on this frame: the live report when it names
+/// anything at all, else the last readable version remembered for the
+/// source (`Source::last_agent_version`), else `None`.
+///
+/// A malformed live value still wins over the remembered one: it preserves
+/// the current "a version this build cannot read renders unknown and never
+/// counts as old" behaviour, rather than resurrecting a stale remembered
+/// build behind a host that is in fact reporting something unreadable.
+/// Only an absent or blank live report falls back.
+pub fn effective_agent_version<'a>(
+    live: Option<&'a str>,
+    persisted: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(live) = live.filter(|v| !v.trim().is_empty()) {
+        return Some(live);
+    }
+    persisted.filter(|v| !v.trim().is_empty())
+}
+
+/// The version to persist for a source after seeing `live` this frame.
+///
+/// Only a readable version (one [`agent_version_label`] accepts) replaces
+/// the remembered one, trimmed as reported; anything else — absent, blank
+/// or malformed — keeps what was remembered. Only readable versions are
+/// ever persisted, so a junk live report can neither overwrite a good
+/// remembered build nor become one.
+pub fn remember_agent_version(persisted: &Option<String>, live: Option<&str>) -> Option<String> {
+    match live {
+        Some(live) if agent_version_label(Some(live)).is_some() => Some(live.trim().to_string()),
+        _ => persisted.clone(),
+    }
+}
+
 /// Closes the loop the notice opens: remembers the agent build a host was
 /// behind on, and reports the one log line that says it caught up.
 ///
@@ -370,6 +449,23 @@ mod tests {
         // always compared release tags.
         assert!(agent_behind("0.3", "0.3.1"));
         assert!(!agent_behind("0.3.0", "0.3"));
+    }
+
+    #[test]
+    fn min_agent_table_covers_the_known_breaking_release() {
+        assert_eq!(min_agent_for_client("0.5.2"), None);
+        assert_eq!(min_agent_for_client("v0.5.2"), None);
+        assert_eq!(min_agent_for_client("0.5.3"), Some("0.5.3"));
+        assert_eq!(min_agent_for_client("v0.5.3"), Some("0.5.3"));
+        assert_eq!(min_agent_for_client("0.6.0"), Some("0.5.3"));
+        // Dev stamps count by their base, whichever side of the release.
+        assert_eq!(min_agent_for_client("0.5.4-dev.3"), Some("0.5.3"));
+        assert_eq!(min_agent_for_client("0.5.3-dev.42"), Some("0.5.3"));
+        assert_eq!(min_agent_for_client("0.5.2-dev.42"), None);
+        // Junk and older shapes are unknown, never a guessed minimum.
+        for junk in ["", "dev", "garbage", "0.5.x", "0..3", "  "] {
+            assert_eq!(min_agent_for_client(junk), None, "{junk:?}");
+        }
     }
 
     #[test]
@@ -438,6 +534,76 @@ mod tests {
         assert!(!should_show_agent_notice(Some("0.4.4"), "v0.4.4", "0.5.1"));
         assert!(!should_show_agent_notice(Some("v0.4.4"), "0.4.4", "0.5.1"));
         assert!(!should_show_agent_notice(Some("0.4.4"), "0.4.4", "0.5.1"));
+    }
+
+    /// Safeguard #2: a DOWN host reports no live version after a restart, so
+    /// the remembered build is the effective one — but a malformed live
+    /// report still wins (unknown, never old), and only readable live
+    /// versions are ever remembered.
+    #[test]
+    fn the_effective_version_falls_back_to_the_remembered_one() {
+        // Live wins over persisted, readable or not.
+        assert_eq!(
+            effective_agent_version(Some("0.5.1"), Some("0.4.4")),
+            Some("0.5.1")
+        );
+        assert_eq!(
+            effective_agent_version(Some("dev"), Some("0.4.4")),
+            Some("dev")
+        );
+        assert!(!should_show_agent_notice(
+            effective_agent_version(Some("dev"), Some("0.4.4")),
+            "",
+            "0.5.1"
+        ));
+        // Absent or blank live falls back to the remembered build, which
+        // then drives the notice exactly as a live report would.
+        for live in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                effective_agent_version(live, Some("0.4.4")),
+                Some("0.4.4"),
+                "{live:?} must fall back to the remembered version"
+            );
+            assert!(should_show_agent_notice(
+                effective_agent_version(live, Some("0.4.4")),
+                "",
+                "0.5.1"
+            ));
+        }
+        // Nothing remembered and nothing live: still unknown.
+        assert_eq!(effective_agent_version(None, None), None);
+        assert_eq!(effective_agent_version(Some(""), Some("")), None);
+        assert_eq!(effective_agent_version(None, Some("  ")), None);
+
+        // Remembering: a readable live version replaces the remembered
+        // one (trimmed); anything else keeps it and never persists junk.
+        let persisted = Some("0.4.4".to_string());
+        assert_eq!(
+            remember_agent_version(&persisted, Some("0.5.1")),
+            Some("0.5.1".to_string())
+        );
+        assert_eq!(
+            remember_agent_version(&persisted, Some(" 0.5.1 ")),
+            Some("0.5.1".to_string())
+        );
+        assert_eq!(
+            remember_agent_version(&persisted, Some("v0.5.1")),
+            Some("v0.5.1".to_string())
+        );
+        for live in [None, Some(""), Some("   "), Some("dev"), Some("0..3")] {
+            assert_eq!(
+                remember_agent_version(&persisted, live),
+                persisted,
+                "{live:?} must not overwrite the remembered version"
+            );
+        }
+        // With nothing remembered, only a readable live version creates one.
+        assert_eq!(remember_agent_version(&None, Some("dev")), None);
+        assert_eq!(remember_agent_version(&None, None), None);
+        assert_eq!(
+            remember_agent_version(&None, Some("0.4.4")),
+            Some("0.4.4".to_string())
+        );
     }
 
     /// The notice compares the agent with the release *target*, not with this

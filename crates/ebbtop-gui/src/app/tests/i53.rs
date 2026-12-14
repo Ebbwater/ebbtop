@@ -177,6 +177,7 @@ fn build_app(sc: &Scenario) -> App {
             // source here would render a different detail pane and hide the
             // read-only consequence the test asserts.
             scope: client::Scope::from_wire(&sc.pairing.scope),
+            last_agent_version: None,
         }],
         active: 0,
         ..Config::default()

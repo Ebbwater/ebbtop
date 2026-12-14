@@ -351,6 +351,18 @@ command when the host is behind. An agent that reports no version (an older
 build) or a string this client cannot read shows as `unknown` and never raises
 the notice.
 
+##### Client/agent compatibility
+
+Client and agent are installed independently, so a mixed pair must still
+work: a 0.5.3-and-later client sends the token in the `Authorization`
+header and, against a pre-0.5.3 agent that closes before replying, falls
+back to the legacy `?token=` query and nags to upgrade the agent; a
+pre-0.5.3 client still works against a 0.5.3-and-later agent, which accepts
+the query form during the overlap release. Agents-first remains the
+preferred upgrade order, but it is no longer required for correctness. See
+`docs/release-compatibility.md` for the full matrix and the overlap rule
+every carrier change must follow.
+
 The staged binary must report the version in the package's `BUILD` and answer
 an authenticated loopback probe before the live binary is replaced. The
 packaged unit is started under a temporary name first. If this host's systemd

@@ -1838,8 +1838,39 @@ impl App {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         // Issue 17: the configured host's agent version is already on the
         // wire. Mirror it for Settings and decide on the dismissible notice.
+        // Safeguard #2: when the host reports nothing live (absent or
+        // blank), the last readable version remembered for the active
+        // source is effective instead, so a host DOWN from version skew
+        // after a client update/restart still raises the notice. A
+        // malformed live report still wins (see `effective_agent_version`).
         let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.clone());
-        self.agent_version_seen = agent_ver;
+        let persisted_ver = self
+            .cfg
+            .active_source()
+            .and_then(|s| s.last_agent_version.clone());
+        let effective =
+            version::effective_agent_version(agent_ver.as_deref(), persisted_ver.as_deref());
+        self.agent_version_seen = effective.map(|v| v.to_string());
+        // Remember a readable live version for this source. This block runs
+        // per frame, so the config is written (and the line logged) only on
+        // the frame the remembered value actually changes — never per frame.
+        // The line carries the source name and the version label only,
+        // scrubbed of the token; never a URL.
+        let remembered = version::remember_agent_version(&persisted_ver, agent_ver.as_deref());
+        if remembered != persisted_ver && self.cfg.sources.get(self.cfg.active).is_some() {
+            let source_name = self.cfg.sources[self.cfg.active].name.clone();
+            self.cfg.sources[self.cfg.active].last_agent_version = remembered.clone();
+            let _ = store::save_config(&self.cfg);
+            if let Some(label) = remembered
+                .as_deref()
+                .and_then(|v| version::agent_version_label(Some(v)))
+            {
+                store::append_log(&store::scrub_secret(
+                    &format!("agent version remembered source={source_name} version={label}"),
+                    self.token.as_deref(),
+                ));
+            }
+        }
         // 0.5.1: the push needs the host's architecture and, to tell a restart
         // from a slow upgrade, its per-boot nonce. Both are additive fields a
         // legacy agent simply does not report.
@@ -2281,7 +2312,15 @@ impl App {
         // and hidden on narrow bars so the fixed control cluster never moves.
         // A version this build cannot read renders as the localized unknown
         // word, never as a version and never as outdated.
-        let agent_ver = st.metrics.as_ref().and_then(|m| m.agent_version.as_deref());
+        // Safeguard #2: with no live report, the last readable version
+        // remembered for the active source stands in, so a DOWN host is
+        // still flagged behind instead of reading plain "unknown".
+        let live_ver = st.metrics.as_ref().and_then(|m| m.agent_version.as_deref());
+        let persisted_ver = self
+            .cfg
+            .active_source()
+            .and_then(|s| s.last_agent_version.as_deref());
+        let agent_ver = version::effective_agent_version(live_ver, persisted_ver);
         let agent_parsed = version::agent_version_label(agent_ver);
         // Slice A: the host is compared with the newest release tag the updater
         // fetched, not with this build. A client that is itself behind the
@@ -4204,6 +4243,7 @@ impl App {
             name: name.trim().to_string(),
             url: normalized,
             scope,
+            last_agent_version: None,
         });
         if self.cfg.sources.len() == 1 {
             self.cfg.active = 0;
@@ -4315,6 +4355,13 @@ impl App {
         self.source_failure = None;
         rt.spawn(async move {
             let r = client::probe_once(&url, token.as_deref(), Duration::from_secs(5)).await;
+            if matches!(
+                r.as_ref().map(|ok| ok.carrier),
+                Ok(client::TokenCarrier::LegacyQuery)
+            ) {
+                // Scrubbed line only: never the token or the URL it rode in on.
+                store::append_log("probe ok carrier=legacy-query");
+            }
             let _ = tx.send(r.map(|ok| ok.hostname));
         });
     }
@@ -4451,6 +4498,13 @@ impl App {
         rt.spawn(async move {
             let r =
                 client::probe_once(&normalized, Some(tok.as_str()), Duration::from_secs(5)).await;
+            if matches!(
+                r.as_ref().map(|ok| ok.carrier),
+                Ok(client::TokenCarrier::LegacyQuery)
+            ) {
+                // Scrubbed line only: never the token or the URL it rode in on.
+                store::append_log("probe ok carrier=legacy-query");
+            }
             let _ = tx.send(r.map(|ok| ok.hostname));
         });
     }
@@ -4719,6 +4773,7 @@ impl App {
             name: name.clone(),
             url: normalized,
             scope: client::Scope::from_wire(&out.scope),
+            last_agent_version: None,
         });
         if first {
             self.cfg.active = 0;
@@ -6084,6 +6139,22 @@ impl App {
             self.agent_upgrade_controls(ui);
             ui.add_space(4.0);
         }
+        // Legacy carrier (#4 safeguard): this session authenticated through
+        // the pre-0.5.3 `?token=` fallback, so the agent predates the header
+        // token carrier — the token is not wrong. The pinned upgrade command
+        // is the one in the outdated-agent notice above.
+        let legacy_carrier = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.legacy_carrier
+        };
+        if legacy_carrier {
+            ui.label(
+                RichText::new(l10n::text(loc, Key::LegacyCarrierNote))
+                    .small()
+                    .color(w::warn()),
+            );
+            ui.add_space(4.0);
+        }
         // Connection-time guidance for the token this tab can overwrite: the
         // same transport fact the wizard and Sources carry, beside the URL
         // field that decides its second line.
@@ -6414,11 +6485,13 @@ impl App {
                     UpdateStatus::Available {
                         version,
                         stable_migration,
+                        min_agent,
                         ..
                     }
                     | UpdateStatus::Accepted {
                         version,
                         stable_migration,
+                        min_agent,
                         ..
                     } => {
                         ui.label(l10n::fmt(
@@ -6433,6 +6506,66 @@ impl App {
                         // the stable; it never flips the channel).
                         if *stable_migration {
                             ui.label(l10n::text(loc, Key::UpdateStableMigrationNote));
+                        }
+                        // Agent preflight (safeguard #3): when this release
+                        // crosses a breaking carrier change, warn about
+                        // configured hosts whose agents are behind the new
+                        // client's minimum, and about hosts that have not
+                        // reported a version yet. Warning only — never a
+                        // hard block (the legacy-carrier fallback keeps old
+                        // agents working; a block would trap updates for
+                        // unreachable/unknown hosts and cannot apply to
+                        // Store builds). Shown on Available only; Accepted
+                        // needs no warning. Clicking Download below after
+                        // this warning is the acknowledgement.
+                        if matches!(self.update.status(), UpdateStatus::Available { .. })
+                            && let Some(min_agent) = min_agent
+                        {
+                            // Active host: live version seen this session
+                            // (effective live-or-persisted), falling back
+                            // to its persisted last version; every other
+                            // host uses its persisted last version.
+                            let sources: Vec<(String, Option<String>)> = self
+                                .cfg
+                                .sources
+                                .iter()
+                                .enumerate()
+                                .map(|(i, s)| {
+                                    let version = if i == self.cfg.active {
+                                        self.agent_version_seen
+                                            .clone()
+                                            .or_else(|| s.last_agent_version.clone())
+                                    } else {
+                                        s.last_agent_version.clone()
+                                    };
+                                    (s.name.clone(), version)
+                                })
+                                .collect();
+                            let preflight = update::agent_preflight(&sources, min_agent);
+                            let min_label = version::agent_version_label(Some(min_agent))
+                                .unwrap_or_else(|| format!("v{min_agent}"));
+                            if !preflight.behind.is_empty() {
+                                let behind = preflight.behind.join(", ");
+                                ui.label(
+                                    RichText::new(l10n::fmt(
+                                        loc,
+                                        Key::UpdateAgentsBehind,
+                                        &[&behind, &min_label, &min_label],
+                                    ))
+                                    .color(w::warn()),
+                                );
+                            }
+                            if !preflight.unknown.is_empty() {
+                                let unknown = preflight.unknown.join(", ");
+                                ui.label(
+                                    RichText::new(l10n::fmt(
+                                        loc,
+                                        Key::UpdateAgentsUnknown,
+                                        &[&unknown],
+                                    ))
+                                    .color(w::dim()),
+                                );
+                            }
                         }
                         ui.horizontal(|ui| {
                             if ui.button(l10n::text(loc, Key::BtnDownload)).clicked() {
@@ -8708,6 +8841,69 @@ mod tests {
                 "{raw:?}: raw junk leaked into the row: {all}"
             );
         }
+    }
+
+    /// Safeguard #2: after a client update/restart, a host DOWN from
+    /// version skew reports no live metrics at all. The last readable
+    /// version remembered for its source is then the effective one, so
+    /// the outdated notice still fires instead of a plain "unknown".
+    #[test]
+    fn a_down_host_with_only_a_remembered_version_still_raises_the_notice() {
+        let mut cfg = two_source_cfg();
+        cfg.sources[cfg.active].last_agent_version = Some("0.2.8".into());
+        let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            s.metrics = None;
+        }
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert_eq!(app.agent_version_seen.as_deref(), Some("0.2.8"));
+        assert!(
+            all.contains("behind EbbTop"),
+            "a DOWN host with a remembered old version raised no notice: {all}"
+        );
+        assert!(
+            all.contains("v0.2.8"),
+            "the remembered version was not shown: {all}"
+        );
+        // The remembered value is not rewritten by a frame with no live
+        // report.
+        assert_eq!(
+            app.cfg
+                .active_source()
+                .and_then(|s| s.last_agent_version.as_deref()),
+            Some("0.2.8")
+        );
+
+        // A malformed live report still wins over the remembered one and
+        // is never persisted over it: unknown, quiet, remembered intact.
+        let mut cfg = two_source_cfg();
+        cfg.sources[cfg.active].last_agent_version = Some("0.2.8".into());
+        let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
+        fake_state(&app, client::now_ms());
+        {
+            let shared = app.shared();
+            let mut s = shared.lock().unwrap();
+            s.metrics.as_mut().unwrap().agent_version = Some("dev".to_string());
+        }
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Connection;
+        let all = joined(&render(&mut app, 1200.0, 1000.0));
+        assert_eq!(app.agent_version_seen.as_deref(), Some("dev"));
+        assert!(
+            !all.contains("behind EbbTop"),
+            "a malformed live version raised the notice over the remembered one: {all}"
+        );
+        assert_eq!(
+            app.cfg
+                .active_source()
+                .and_then(|s| s.last_agent_version.as_deref()),
+            Some("0.2.8"),
+            "a malformed live version overwrote the remembered one"
+        );
     }
 
     #[test]
@@ -14063,7 +14259,7 @@ mod tests {
         fill_wizard(&mut auth, "h", "ws://10.0.0.5/ws", SENTINEL);
         deliver_probe(
             &mut auth,
-            Err("get_metrics: agent closed the connection (wrong token?)".into()),
+            Err("get_metrics: agent closed the connection before replying".into()),
         );
         let a = joined(&render(&mut auth, 960.0, 1000.0));
 
@@ -14080,8 +14276,12 @@ mod tests {
             "no auth headline:\n{a}"
         );
         assert!(
-            a.contains("Re-copy the token"),
+            a.contains("re-copy the token"),
             "auth refusal must name the token:\n{a}"
+        );
+        assert!(
+            a.contains("older than 0.5.3"),
+            "legacy-agent carrier case unnamed:\n{a}"
         );
         // F1: the wire cannot confirm a refusal, so the wizard must say the
         // class is an inference and name the non-agent close possibility
@@ -14640,7 +14840,7 @@ mod tests {
         // An auth refusal whose detail quotes the connect URL: both the
         // address and the token must be gone from the summary.
         app.source_failure = Some(client::Diagnosis::from_error(&format!(
-            "get_metrics: agent closed the connection (wrong token?) ws://10.9.9.9:45976/ws?token={SENTINEL}"
+            "get_metrics: agent closed the connection before replying ws://10.9.9.9:45976/ws?token={SENTINEL}"
         )));
         let s = app.support_summary_text();
         assert!(!s.contains(SENTINEL), "summary leaked the token:\n{s}");
@@ -14680,7 +14880,7 @@ mod tests {
         app.settings_open = true;
         app.settings_tab = SettingsTab::Sources;
         app.source_failure = Some(client::Diagnosis::from_error(
-            "get_metrics: agent closed the connection (wrong token?)",
+            "get_metrics: agent closed the connection before replying",
         ));
         let t = render(&mut app, 960.0, 1000.0);
         let j = joined(&t);
@@ -14688,7 +14888,7 @@ mod tests {
             j.contains("Closed right after the handshake"),
             "no headline:\n{j}"
         );
-        assert!(j.contains("Re-copy the token"), "no action:\n{j}");
+        assert!(j.contains("re-copy the token"), "no action:\n{j}");
         // F1 on the Settings surface: same uncertainty text, same endpoint
         // identity check as the wizard.
         assert!(
@@ -14715,7 +14915,7 @@ mod tests {
             // The close-after-handshake guidance is the longest block.
             for err in [
                 "connect timed out",
-                "get_metrics: agent closed the connection (wrong token?)",
+                "get_metrics: agent closed the connection before replying",
             ] {
                 let mut app = wizard_app();
                 fill_wizard(&mut app, "h", "ws://10.0.0.5/ws", SENTINEL);
@@ -14742,7 +14942,7 @@ mod tests {
         for (label, err) in [
             (
                 "close after the handshake",
-                "get_metrics: agent closed the connection (wrong token?)",
+                "get_metrics: agent closed the connection before replying",
             ),
             (
                 "unreachable endpoint",

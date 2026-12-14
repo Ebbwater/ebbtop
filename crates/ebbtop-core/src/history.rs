@@ -240,6 +240,11 @@ pub struct State {
     /// kill action is disabled; it clears only with a fresh `State` (a new
     /// connection for a different source).
     pub scope_read_only: bool,
+    /// True when this session authenticated with the legacy `?token=` query
+    /// carrier because the agent predates header auth (< 0.5.3). Set by
+    /// `Event::LegacyCarrier`; cleared once a metrics frame reports a
+    /// readable agent version at or after 0.5.3.
+    pub legacy_carrier: bool,
     /// Newest on-demand spike-observations answer (issue #137).
     pub observations: ObservationsView,
     prev_metrics_t: Option<u64>,
@@ -277,6 +282,7 @@ impl Default for State {
             kill: None,
             kill_recv_ms: 0,
             scope_read_only: false,
+            legacy_carrier: false,
             observations: ObservationsView::default(),
             prev_metrics_t: None,
             prev_procs_t: None,
@@ -380,10 +386,18 @@ impl State {
                 }
             }
             Event::ReadOnlySession => self.scope_read_only = true,
+            Event::LegacyCarrier => self.legacy_carrier = true,
         }
     }
 
     fn on_metrics(&mut self, m: Metrics, recv_ms: u64) {
+        // A readable >= 0.5.3 agent version proves the header carrier works,
+        // so the legacy flag no longer applies. An unreadable/absent version
+        // proves nothing and leaves it set. Checked before the cache-repeat
+        // early return: the first frame of a reconnect can be a repeat.
+        if crate::client::agent_version_is_at_least(m.agent_version.as_deref(), (0, 5, 3)) {
+            self.legacy_carrier = false;
+        }
         let t = m.sampled_at_ms;
         self.stats.age_ms.push(recv_ms as i64 - t as i64);
         match self.prev_metrics_t {
@@ -1072,6 +1086,50 @@ mod tests {
         assert_eq!(s.sample_age_ms(10_100), Some(-9_900));
         assert_eq!(s.since_new_sample_ms(10_100), Some(95));
         assert!(s.summary_line(10_100).contains("since_new_ms=95"));
+    }
+
+    #[test]
+    fn legacy_carrier_flag_sets_and_clears_only_on_a_readable_current_agent() {
+        let mut s = State::default();
+        assert!(!s.legacy_carrier);
+        s.apply(Event::LegacyCarrier, 0);
+        assert!(s.legacy_carrier);
+
+        // A pre-0.5.3 agent keeps the flag: it really needed the legacy carrier.
+        let mut old = metrics(1_000, 0);
+        old.agent_version = Some("0.4.4".into());
+        s.apply(
+            Event::Metrics {
+                m: old,
+                recv_ms: 1_000,
+            },
+            1_000,
+        );
+        assert!(s.legacy_carrier);
+
+        // An unreadable version proves nothing and must not clear it.
+        let mut dev = metrics(2_000, 0);
+        dev.agent_version = Some("dev".into());
+        s.apply(
+            Event::Metrics {
+                m: dev,
+                recv_ms: 2_000,
+            },
+            2_000,
+        );
+        assert!(s.legacy_carrier);
+
+        // A readable >= 0.5.3 version proves the header carrier works.
+        let mut current = metrics(3_000, 0);
+        current.agent_version = Some("0.5.3".into());
+        s.apply(
+            Event::Metrics {
+                m: current,
+                recv_ms: 3_000,
+            },
+            3_000,
+        );
+        assert!(!s.legacy_carrier);
     }
 
     #[test]

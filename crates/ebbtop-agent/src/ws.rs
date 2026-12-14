@@ -1,7 +1,7 @@
 //! WebSocket upgrade and per-connection handler (request-driven).
 
 use axum::{
-    extract::ws::{Message, WebSocket},
+    extract::ws::{CloseFrame, Message, WebSocket, close_code},
     extract::{Query, State, WebSocketUpgrade},
     http::HeaderMap,
     response::Response,
@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use once_cell::sync::OnceCell;
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 use crate::metrics::{collect_disks, collect_fast_metrics, collect_processes_all};
@@ -35,6 +36,58 @@ impl CompressionCache {
 
 static COMPRESSION_CACHE: OnceCell<Mutex<CompressionCache>> = OnceCell::new();
 
+/// Which carrier a refused token arrived on, for the refusal journal line.
+///
+/// The header is authoritative (see `AppState::authenticate_carriers`), so a
+/// present header token reports `header` even when a query token is also
+/// present; whether the two differed cannot be derived from presence alone
+/// and is never reconstructed from token material for a log line. A malformed
+/// header outranks both. Never log the token or the URL itself.
+fn refusal_carrier_kind(
+    header_is_token: bool,
+    header_malformed: bool,
+    query_present: bool,
+) -> &'static str {
+    if header_malformed {
+        "malformed"
+    } else if header_is_token {
+        "header"
+    } else if query_present {
+        "query"
+    } else {
+        "absent"
+    }
+}
+
+/// At most one token-refusal journal line per minute, process-wide: a client
+/// reconnecting in a loop (or a scanner) must not flood the journal.
+const TOKEN_REFUSAL_JOURNAL_INTERVAL_MS: u64 = 60_000;
+static LAST_TOKEN_REFUSAL_JOURNAL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn refusal_journal_due(last_ms: u64, now_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= TOKEN_REFUSAL_JOURNAL_INTERVAL_MS
+}
+
+fn journal_token_refusal(kind: &str) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    loop {
+        let last = LAST_TOKEN_REFUSAL_JOURNAL_MS.load(Ordering::Relaxed);
+        if !refusal_journal_due(last, now_ms) {
+            return;
+        }
+        if LAST_TOKEN_REFUSAL_JOURNAL_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            eprintln!("ebbtop-agent: ws token refused carrier={kind}");
+            return;
+        }
+    }
+}
+
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -46,11 +99,24 @@ pub async fn ws_handler(
     // old clients (see `AppState::authenticate_carriers` for the conflict
     // rule). The scope decision itself is unchanged, and a refusal keeps
     // the original disposition: complete the upgrade, then close.
-    let Some(scope) = state.authenticate_carriers(
-        crate::upgrade::bearer_token(&headers),
-        q.get("token").map(String::as_str),
-    ) else {
-        return ws.on_upgrade(|socket| async move {
+    let bearer = crate::upgrade::bearer_token(&headers);
+    let query_token = q.get("token").map(String::as_str);
+    let Some(scope) = state.authenticate_carriers(bearer, query_token) else {
+        journal_token_refusal(refusal_carrier_kind(
+            matches!(bearer, crate::upgrade::Bearer::Token(_)),
+            matches!(bearer, crate::upgrade::Bearer::Malformed),
+            query_token.is_some(),
+        ));
+        // Explicit refusal disposition, same upgrade-then-close shape old
+        // clients depend on: a Policy close naming only the refusal, never
+        // any token material.
+        return ws.on_upgrade(|mut socket| async move {
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: close_code::POLICY,
+                    reason: "token refused".into(),
+                })))
+                .await;
             let _ = socket.close().await;
         });
     };
@@ -493,6 +559,70 @@ mod tests {
     }
 
     // ---- Read-only refusal sampling -------------------------------------
+
+    #[test]
+    fn refusal_carrier_kind_names_the_presented_carrier() {
+        // (header_is_token, header_malformed, query_present)
+        assert_eq!(refusal_carrier_kind(true, false, false), "header");
+        // Both present: the authoritative header carrier is the journal kind.
+        assert_eq!(refusal_carrier_kind(true, false, true), "header");
+        assert_eq!(refusal_carrier_kind(false, false, true), "query");
+        assert_eq!(refusal_carrier_kind(false, false, false), "absent");
+        // A malformed header outranks any query token.
+        assert_eq!(refusal_carrier_kind(false, true, true), "malformed");
+        assert_eq!(refusal_carrier_kind(false, true, false), "malformed");
+        assert_eq!(refusal_carrier_kind(true, true, true), "malformed");
+    }
+
+    #[test]
+    fn refusal_journal_is_due_at_most_once_per_minute() {
+        assert!(refusal_journal_due(0, 1_000), "first refusal journals");
+        assert!(!refusal_journal_due(1_000, 1_000));
+        assert!(!refusal_journal_due(1_000, 1_000 + 59_999));
+        assert!(refusal_journal_due(1_000, 1_000 + 60_000));
+        assert!(refusal_journal_due(1_000, 1_000 + 3_600_000));
+    }
+
+    /// A refused token completes the upgrade, then closes with an explicit
+    /// Policy frame naming only the refusal — never a token or URL.
+    #[tokio::test]
+    async fn a_refused_token_closes_with_policy_and_reason() {
+        use std::net::SocketAddr;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::with_pairing_dir(dir.path());
+        state.auth_token = Some("manual-operator-token-for-tests".into());
+        let app = crate::server::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=wrong"))
+            .await
+            .expect("refusal still completes the upgrade");
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures_util::StreamExt::next(&mut ws),
+        )
+        .await
+        .expect("close frame timed out")
+        .expect("stream ended before the close frame")
+        .expect("ws error");
+        match frame {
+            tokio_tungstenite::tungstenite::Message::Close(Some(close)) => {
+                assert_eq!(close.code, CloseCode::Policy);
+                assert_eq!(&*close.reason, "token refused");
+            }
+            other => panic!("expected a Policy close frame, got {other:?}"),
+        }
+    }
 
     /// The client matches on these strings, so they cannot drift apart.
     #[test]

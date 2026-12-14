@@ -2,8 +2,9 @@
 //!
 //! `ebbtop-agent --probe <host:port> [--token-file <path>] [--timeout-ms N]`
 //! opens one WebSocket connection to `/ws`, asks for metrics, and prints one
-//! line: `probe: ok frames=N` on success, or `probe: denied` / `probe:
-//! failed: <reason>` and a nonzero exit. The installers run it after starting
+//! line: `probe: ok frames=N` on success (with a trailing ` legacy-carrier`
+//! when only the legacy `?token=` fallback was accepted), or `probe: denied`
+//! / `probe: failed: <reason>` and a nonzero exit. The installers run it after starting
 //! the service, so "the unit is loaded" and "an authenticated client gets
 //! data" are two separate facts they can both check.
 //!
@@ -17,7 +18,10 @@
 //! The token is read from a file or `EBBTOP_TOKEN`, never from argv, and it
 //! is sent as the `Authorization: Bearer` handshake header of a
 //! loopback/TCP connection — exactly what the desktop client does since
-//! Tier A. Nothing here prints the token.
+//! Tier A. When that carrier is refused, one legacy retry sends it as
+//! `?token=` instead, for an agent that predates the header carrier; the
+//! retry is skipped when no token is set (the requests would be identical).
+//! Nothing here prints the token.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -63,7 +67,13 @@ pub fn read_token_file(path: &str) -> Result<String, String> {
 pub enum ProbeOutcome {
     /// The handshake completed and a metrics-shaped (or requested) frame came
     /// back. `body` is the reply text, which `--dump-*` prints.
-    Ok { frames: usize, body: String },
+    /// `legacy_carrier` is true only when the legacy `?token=` retry was the
+    /// attempt that succeeded (the header carrier was refused first).
+    Ok {
+        frames: usize,
+        body: String,
+        legacy_carrier: bool,
+    },
     /// The server accepted the TCP connection and closed the upgrade:
     /// a missing or wrong token.
     Denied,
@@ -75,7 +85,18 @@ impl ProbeOutcome {
     /// The line the installer parses. Always one line, never a token.
     pub fn line(&self) -> String {
         match self {
-            ProbeOutcome::Ok { frames, .. } => format!("probe: ok frames={frames}"),
+            ProbeOutcome::Ok {
+                frames,
+                legacy_carrier,
+                ..
+            } => format!(
+                "probe: ok frames={frames}{}",
+                if *legacy_carrier {
+                    " legacy-carrier"
+                } else {
+                    ""
+                }
+            ),
             ProbeOutcome::Denied => "probe: denied".to_string(),
             ProbeOutcome::Failed(why) => format!("probe: failed: {why}"),
         }
@@ -237,8 +258,26 @@ pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
-/// The WebSocket upgrade request bytes. The token travels in the
-/// `Authorization: Bearer` handshake header, never in the request path.
+/// The fixed, well-formed handshake key: the response is checked against
+/// it, so a wrong Accept header (a proxy, a different server) is a refusal.
+const HANDSHAKE_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+fn handshake_with_path_and_auth(addr: &str, path: &str, auth: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {HANDSHAKE_KEY}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         {auth}\
+         \r\n"
+    )
+}
+
+/// The WebSocket upgrade request bytes for the header carrier. The token
+/// travels in the `Authorization: Bearer` handshake header, never in the
+/// request path.
 /// A token containing CR/LF is refused before any network I/O: spliced raw
 /// into a hand-written handshake it would be header injection, and the
 /// refusal names no token material.
@@ -254,24 +293,69 @@ pub fn handshake_request(addr: &str, token: Option<&str>) -> Result<String, Stri
         }
         None => String::new(),
     };
-    // A fixed, well-formed key: the response is checked against it, so a
-    // wrong Accept header (a proxy, a different server) is a refusal.
-    let key = "dGhlIHNhbXBsZSBub25jZQ==";
-    Ok(format!(
-        "GET /ws HTTP/1.1\r\n\
-         Host: {addr}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         {auth}\
-         \r\n"
-    ))
+    Ok(handshake_with_path_and_auth(addr, "/ws", &auth))
+}
+
+/// Minimal percent-encoding for a query value: unreserved bytes
+/// (`A-Z a-z 0-9 - . _ ~`) pass through — tokens are 64-hex by contract, so
+/// a normal token is unchanged — everything else becomes `%XX`. The agent's
+/// query parser decodes it back, so no byte can smuggle a second query
+/// parameter or fragment into the hand-written request line.
+fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The legacy WebSocket upgrade request bytes, for an agent that predates
+/// the header carrier: the token travels as `?token=` in the request path
+/// and there is no `Authorization` header. A token containing CR/LF or a
+/// space is refused before any network I/O, exactly as the header carrier
+/// refuses a newline, and the refusal names no token material.
+pub fn legacy_handshake_request(addr: &str, token: Option<&str>) -> Result<String, String> {
+    let path = match token.filter(|t| !t.is_empty()) {
+        Some(t) => {
+            if t.contains('\r') || t.contains('\n') || t.contains(' ') {
+                return Err(
+                    "token contains whitespace; refusing to send it in a legacy query handshake"
+                        .into(),
+                );
+            }
+            format!("/ws?token={}", percent_encode_query_value(t))
+        }
+        None => "/ws".to_string(),
+    };
+    Ok(handshake_with_path_and_auth(addr, &path, ""))
 }
 
 /// One probe. Blocking; the caller runs it on a thread that does not serve
 /// anything (the binary only reaches this from `--probe`).
+///
+/// The header carrier is tried first. On a denial only, one legacy retry
+/// sends the token as `?token=` for an agent that predates the header
+/// carrier, and a legacy success wins; when both are refused the outcome
+/// stays [`ProbeOutcome::Denied`] (exit code 3). The retry is skipped when
+/// no token is set, because the two requests would be identical.
 pub fn run(cfg: &ProbeConfig) -> ProbeOutcome {
+    let first = run_attempt(cfg, false);
+    if !matches!(first, ProbeOutcome::Denied) {
+        return first;
+    }
+    match cfg.token.as_deref() {
+        Some(t) if !t.is_empty() => run_attempt(cfg, true),
+        _ => first,
+    }
+}
+
+/// One probe attempt on one carrier. Blocking, like [`run`].
+fn run_attempt(cfg: &ProbeConfig, legacy_carrier: bool) -> ProbeOutcome {
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let mut stream = match TcpStream::connect(&addr) {
         Ok(s) => s,
@@ -282,8 +366,12 @@ pub fn run(cfg: &ProbeConfig) -> ProbeOutcome {
 
     // A fixed, well-formed key: the response is checked against it, so a
     // wrong Accept header (a proxy, a different server) is a refusal.
-    let key = "dGhlIHNhbXBsZSBub25jZQ==";
-    let req = match handshake_request(&addr, cfg.token.as_deref()) {
+    let key = HANDSHAKE_KEY;
+    let req = match if legacy_carrier {
+        legacy_handshake_request(&addr, cfg.token.as_deref())
+    } else {
+        handshake_request(&addr, cfg.token.as_deref())
+    } {
         Ok(r) => r,
         Err(e) => return ProbeOutcome::Failed(e),
     };
@@ -426,6 +514,7 @@ pub fn run(cfg: &ProbeConfig) -> ProbeOutcome {
                     ProbeOutcome::Ok {
                         frames,
                         body: String::new(),
+                        legacy_carrier,
                     }
                 };
             }
@@ -451,7 +540,11 @@ pub fn run(cfg: &ProbeConfig) -> ProbeOutcome {
                     || text.contains("\"pid\"");
                 if shaped {
                     frames += 1;
-                    return ProbeOutcome::Ok { frames, body: text };
+                    return ProbeOutcome::Ok {
+                        frames,
+                        body: text,
+                        legacy_carrier,
+                    };
                 }
                 return ProbeOutcome::Failed(
                     "a frame arrived but it was not a reply this agent produces".to_string(),
@@ -551,6 +644,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_handshake_request_carries_the_token_in_the_query_not_a_header() {
+        let req = legacy_handshake_request("127.0.0.1:45976", Some("supersecret")).unwrap();
+        assert!(
+            req.starts_with("GET /ws?token=supersecret HTTP/1.1\r\n"),
+            "{req:?}"
+        );
+        assert!(!req.contains("Authorization"), "{req:?}");
+        assert!(req.ends_with("\r\n\r\n"), "{req:?}");
+
+        // A normal 64-hex token passes through the encoder unchanged; query
+        // delimiters in an unusual token are percent-encoded, never spliced.
+        let hex64 = "0123456789abcdef".repeat(4);
+        let req = legacy_handshake_request("127.0.0.1:45976", Some(&hex64)).unwrap();
+        assert!(
+            req.starts_with(&format!("GET /ws?token={hex64} HTTP/1.1\r\n")),
+            "{req:?}"
+        );
+        let req = legacy_handshake_request("127.0.0.1:45976", Some("a&b=c#d")).unwrap();
+        assert!(
+            req.starts_with("GET /ws?token=a%26b%3Dc%23d HTTP/1.1\r\n"),
+            "{req:?}"
+        );
+
+        for token in [None, Some("")] {
+            let req = legacy_handshake_request("127.0.0.1:45976", token).unwrap();
+            assert!(req.starts_with("GET /ws HTTP/1.1\r\n"), "{req:?}");
+            assert!(!req.contains("Authorization"), "{req:?}");
+            assert!(!req.contains("?token="), "{req:?}");
+        }
+
+        // CR/LF/space in a token would corrupt the hand-written request
+        // line: refused before any I/O, with no token material echoed.
+        for bad in [
+            "bad\r\nInjected: x",
+            "bad token",
+            "bad\rtoken",
+            "bad\ntoken",
+        ] {
+            let err = legacy_handshake_request("127.0.0.1:45976", Some(bad))
+                .expect_err("whitespace token must be refused on the legacy path");
+            assert!(!err.contains("bad"), "{err}");
+            assert!(!err.contains("Injected"), "{err}");
+        }
+    }
+
+    #[test]
     fn addresses_split() {
         assert_eq!(
             split_host_port("127.0.0.1:45976").unwrap(),
@@ -565,11 +704,120 @@ mod tests {
         assert!(split_host_port("host:notaport").is_err());
     }
 
+    /// A fake agent for `run`: each attempt gets a 101 handshake, then either
+    /// a Policy close frame (refusal, as the real agent sends) or — on the
+    /// last attempt when `legacy_ok` — one metrics-shaped text frame. Returns
+    /// the port and the thread yielding every handshake head it saw.
+    fn fake_agent(attempts: usize, legacy_ok: bool) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut heads: Vec<String> = Vec::new();
+            for i in 0..attempts {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                heads.push(String::from_utf8_lossy(&buf).into_owned());
+                let head = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {}\r\n\
+                     \r\n",
+                    accept_key(HANDSHAKE_KEY)
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                if i + 1 == attempts && legacy_ok {
+                    let payload = br#"{"sampled_at_ms":1}"#;
+                    stream.write_all(&[0x81, payload.len() as u8]).unwrap();
+                    stream.write_all(payload).unwrap();
+                } else {
+                    // Close frame, code 1008 (Policy), no reason.
+                    stream.write_all(&[0x88, 0x02, 0x03, 0xf0]).unwrap();
+                }
+            }
+            heads
+        });
+        (port, server)
+    }
+
+    fn fake_cfg(port: u16, token: Option<&str>) -> ProbeConfig {
+        ProbeConfig {
+            host: "127.0.0.1".into(),
+            port,
+            token: token.map(str::to_string),
+            timeout: Duration::from_secs(2),
+            request: None,
+            dump: false,
+        }
+    }
+
+    #[test]
+    fn run_falls_back_to_the_legacy_carrier_after_a_header_denial() {
+        let (port, server) = fake_agent(2, true);
+        let outcome = run(&fake_cfg(port, Some("legacytoken")));
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Ok {
+                frames: 1,
+                body: r#"{"sampled_at_ms":1}"#.into(),
+                legacy_carrier: true,
+            }
+        );
+        assert_eq!(outcome.line(), "probe: ok frames=1 legacy-carrier");
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[0].contains("Authorization: Bearer"), "{heads:?}");
+        assert!(!heads[0].contains("?token="), "{heads:?}");
+        assert!(
+            heads[1].starts_with("GET /ws?token=legacytoken "),
+            "{heads:?}"
+        );
+        assert!(!heads[1].contains("Authorization"), "{heads:?}");
+    }
+
+    #[test]
+    fn run_stays_denied_when_both_carriers_are_refused() {
+        let (port, server) = fake_agent(2, false);
+        let outcome = run(&fake_cfg(port, Some("wrongtoken")));
+        assert_eq!(outcome, ProbeOutcome::Denied);
+        assert_eq!(outcome.exit_code(), 3);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn run_does_not_retry_without_a_token() {
+        let (port, server) = fake_agent(1, false);
+        let outcome = run(&fake_cfg(port, None));
+        assert_eq!(outcome, ProbeOutcome::Denied);
+        let heads = server.join().unwrap();
+        assert_eq!(
+            heads.len(),
+            1,
+            "identical requests are not retried: {heads:?}"
+        );
+        assert!(heads[0].starts_with("GET /ws HTTP/1.1\r\n"), "{heads:?}");
+    }
+
     #[test]
     fn probe_outcome_lines_and_codes() {
         let ok = |frames: usize| ProbeOutcome::Ok {
             frames,
             body: String::new(),
+            legacy_carrier: false,
         };
         assert_eq!(ok(1).line(), "probe: ok frames=1");
         assert_eq!(ProbeOutcome::Denied.line(), "probe: denied");
@@ -577,12 +825,24 @@ mod tests {
         assert_eq!(ProbeOutcome::Denied.exit_code(), 3);
         assert_eq!(ProbeOutcome::Failed("x".into()).exit_code(), 1);
 
+        // A legacy-carrier success keeps the `probe: ok` prefix the installer
+        // parsers key on and appends the carrier marker only.
+        let legacy = ProbeOutcome::Ok {
+            frames: 1,
+            body: String::new(),
+            legacy_carrier: true,
+        };
+        assert_eq!(legacy.line(), "probe: ok frames=1 legacy-carrier");
+        assert_eq!(legacy.exit_code(), 0);
+        assert_eq!(legacy.dumped(), "probe: ok frames=1 legacy-carrier");
+
         // --dump-* prints the reply body when there is one and the status line
         // otherwise, so a caller never gets an empty document instead of an
         // error.
         let with_body = ProbeOutcome::Ok {
             frames: 1,
             body: r#"{"sampled_at_ms":1,"mem_total":8}"#.into(),
+            legacy_carrier: false,
         };
         assert_eq!(with_body.dumped(), r#"{"sampled_at_ms":1,"mem_total":8}"#);
         assert_eq!(ok(1).dumped(), "probe: ok frames=1");

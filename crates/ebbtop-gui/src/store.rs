@@ -102,6 +102,14 @@ pub struct Source {
     /// existing manual-token source is fetched exactly as it was.
     #[serde(default)]
     pub scope: Scope,
+    /// Last readable agent version this source reported, if any. Not a
+    /// secret (like `scope`, it is needed before connecting): after a
+    /// client update/restart a host that is DOWN from version skew reports
+    /// nothing live, and this remembered build is what still lets the
+    /// behind-agent notice fire for it. Missing in older configs, so it
+    /// loads as `None`; only readable versions are ever stored here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent_version: Option<String>,
 }
 
 impl Default for Source {
@@ -110,6 +118,7 @@ impl Default for Source {
             name: String::new(),
             url: String::new(),
             scope: Scope::Full,
+            last_agent_version: None,
         }
     }
 }
@@ -324,6 +333,7 @@ pub fn parse_config(s: &str) -> Config {
             name: name_from_url(u),
             url: u.to_string(),
             scope: Scope::Full,
+            last_agent_version: None,
         }];
     }
     cfg.clamp_active();
@@ -892,12 +902,44 @@ mod tests {
                 name: "paired".into(),
                 url: "ws://h:1/ws".into(),
                 scope: Scope::ReadOnly,
+                last_agent_version: None,
             }],
             ..Config::default()
         };
         let json = serde_json::to_string(&c).expect("serialize");
         assert!(json.contains("\"read_only\""), "{json}");
         assert_eq!(parse_config(&json).sources[0].scope, Scope::ReadOnly);
+    }
+
+    #[test]
+    fn last_agent_version_defaults_to_none_and_round_trips() {
+        // A config written before the remembered agent version existed has
+        // no `last_agent_version` key. It must load as `None`, not fail, so
+        // upgrading never loses the source.
+        let c = parse_config(r#"{"sources":[{"name":"old","url":"ws://h:1/ws"}],"active":0}"#);
+        assert_eq!(c.sources[0].last_agent_version, None);
+        assert_eq!(Source::default().last_agent_version, None);
+        // `None` is skipped on write, keeping old files byte-stable.
+        let json = serde_json::to_string(&c).expect("serialize");
+        assert!(!json.contains("last_agent_version"), "{json}");
+        // A remembered (readable) version persists beside the source and
+        // survives a reload.
+        let c = Config {
+            sources: vec![Source {
+                name: "remembered".into(),
+                url: "ws://h:1/ws".into(),
+                scope: Scope::Full,
+                last_agent_version: Some("0.4.4".into()),
+            }],
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).expect("serialize");
+        assert!(json.contains("\"last_agent_version\":\"0.4.4\""), "{json}");
+        assert_eq!(
+            parse_config(&json).sources[0].last_agent_version,
+            Some("0.4.4".to_string())
+        );
+        assert_eq!(parse_config(&json), c);
     }
 
     #[test]
@@ -1223,7 +1265,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         append_log_to(
             &p,
-            "probe auth-refused: get_metrics: agent closed (wrong token?)",
+            "probe auth-refused: get_metrics: agent closed the connection before replying",
         );
         let one = std::fs::read_to_string(&p).expect("log line");
         assert!(one.contains("probe auth-refused"), "line missing: {one}");
