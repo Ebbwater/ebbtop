@@ -199,7 +199,7 @@ the letter says nothing about who is writing.
 
 ## Recorded for every card, both arms
 
-Per arm — product and usual tool — record the same five things, so the comparison
+Per arm — product and usual tool — record the same six things, so the comparison
 names itself:
 
 - **Time** to the answer, in seconds, inside the ceiling.
@@ -209,3 +209,12 @@ names itself:
   order.
 - **SSH fallback**: yes / no, and if yes, that they left the viewer for a terminal.
 - **The actual pid observed** in the run, and by which arm.
+- **Availability**: whether this arm could have shown the evidence at all — `yes`
+  with the line that carries it, `no` with the line that bounds the claim, or
+  `partly`. This is the moderator's answer about the arm; whether the participant
+  read it is the separate `Judgement` field. On card B the product arm is `no` by
+  construction and a hub arm may be `yes`.
+
+Each arm is a **separate fixture run** with identical options, on a host restored
+to the same state, and takes its pid from its own console block. A worker bounded
+by one ceiling cannot carry two arms; see guide §6.

@@ -28,6 +28,13 @@ flow gained the tested-values Save gate in 0.4.2; the steps in §3 are
 unchanged. Say which build a session ran on; do not claim a build newer
 than the pin.
 
+Those three constants were re-read at `v0.5.3` (`0794230`) and are unchanged
+there, so re-pinning the round to a later release does not by itself move a
+card's claim bounds. Re-pinning is still a round-start decision and the pin
+is written on every sheet; this line is only the statement that the bounds
+were checked, not a new pin. Anything else a later release changes is
+unverified until someone reads it.
+
 ## 2. Run the rehearsal fixture
 
 Run one card at a time from the repository root on the disposable Linux host.
@@ -140,11 +147,13 @@ reachable from the viewer the participant sits at.
   it for what a session is expected to look like and for the read-only notice
   text; do not invent a scene of your own, and do not present its numbers as a
   session result. On `v0.4.1` and on `28a87fc` that directory is **not present**:
-  the scene lives on `i53/investigation-scene` (`9ae5b6e`, re-pinned as
+  the scene lived on `i53/investigation-scene` (`9ae5b6e`, re-pinned as
   `35b47c8`) and `i53/publication-scene` (`aaff1ca`), neither of which is in a
-  release tag. Copy it out of that branch, or hold the on-screen expectations
-  until a release carries it. Its own `README.md` says which of its claims a test
-  renders and which need a GPU.
+  release tag. It is present from `v0.4.4` — added by `4524136`, and the pinned
+  release carries it byte for byte — so a round on the current pin needs no
+  branch copy; a round pinned below `v0.4.4` still has to copy it out, or hold
+  the on-screen expectations. Its own `README.md` says which of its claims a
+  test renders and which need a GPU.
 
 Two ways to stand the host up:
 
@@ -159,11 +168,82 @@ Two ways to stand the host up:
    nonempty token, so a Mac rehearsal needs a real one. A tokenless agent can
    never answer on a network.
 
+### The disposable-host kit, per participant class
+
+Issue 55 asks for disposable hosts; this section is how each session host is
+built and discarded, for every class. **Disposable** means the host holds
+nothing of the participant's and can be thrown away without loss: built for the
+session, restored or destroyed after it. Somebody's daily machine is not
+disposable and is never used, however convenient.
+
+| Kit field | Value |
+|---|---|
+| Host provided by | moderator / participant (a VM or container the participant creates for the study) |
+| Host platform | `linux-x86_64` / `macos-arm64` |
+| Snapshot taken before the clock | yes / no — when |
+| SSH account for the usual-tool arm | yes / no — the account name is not recorded |
+| Discarded by | restore snapshot / destroy / participant wipes |
+| Agent state dir removed | yes / no — `~/services/ebbtop-agent` (Linux), `~/Library/Application Support/ebbtop-agent` (macOS) |
+
+**Linux x86_64 host** — the default kit for every class: one throwaway VM or
+container, glibc ≥ 2.31, systemd user session, 4 cores, ~8 GiB, snapshotted
+before the clock.
+
+**macOS-arm64 host** — not interchangeable with the Linux kit, and three things
+about it change what the participant sees:
+
+- The packaged `agent.env` sets `EBBTOP_AGENT_DISCOVERY=0`, so a Mac host does
+  **not** appear in the client's LAN scan and **Find agents on this network**
+  will not find it. The pairing path is necessarily `manual`. That is a property
+  of the host platform, not a participant error: record it as the pairing path,
+  never as a wrong download.
+- A nonempty token is required and the bind must be loopback or private, so the
+  tokenless loopback rehearsal above does not apply to a Mac host.
+- The installer refuses a Mac reached only over SSH with no console login.
+
+  Where no throwaway Mac exists, seat the Mac-viewer participant against the
+  Linux host and record `Agent host: linux-x86_64`. The viewer platform and the
+  host platform are separate fields and are never forced to match.
+
+**Windows viewer** — the Linux kit. The seat is the viewer's platform, not the
+host's.
+
+**macOS viewer** — the Linux kit unless a throwaway Mac exists; then either
+host, recorded.
+
+**Terminal-first participant** — seated at a supported desktop viewer (§5), so
+the host kit is the one for that viewer. Their usual-tool arm is a terminal over
+SSH, so this class needs the SSH account below.
+
+**Monitoring-hub participant** — the hub must be watching the **same** disposable
+host, which means the hub's own collector goes onto that host for the session
+and comes off with it. Record the hub's sampling interval and how far back its
+history reaches: card B asks what an arm can show from before the attach, and a
+hub that keeps hours of history answers it where the product cannot. If the
+participant will not point their own hub at a study host, the arm runs on a hub
+instance the study provides — **an owner decision, not yet made**. Until it is
+made, write `hub arm: not run`; never substitute a different tool and call it
+the hub arm.
+
+**The SSH account, for the usual-tool arm only.** A study-only account on the
+disposable host, created before the clock, with the participant's terminal tool
+available, removed with the host. It exists so the usual-tool arm can run (§6).
+It is never used to read the fixture's `MODERATOR ONLY` block or its run dir,
+and the product arm is never run from it.
+
+**Discard.** Restore the snapshot or destroy the host; the run dir
+(`$TMPDIR/ebbtop-u1-*`), the agent state dir, the SSH account and the `/pair`
+reply go with it. The sheet records which of the three happened. A
+participant-provided host is wiped by the participant and the sheet says so. A
+host that cannot be restored or destroyed is not used.
+
 **Detect the scope; do not assume it.** Arm the read-only scope by a real
 enrollment: run `ebbtop-agent --pair` on the host, exchange the code with
-`POST /pair`, and read the `scope` field of the reply. It is `read_only`. Keep
-that reply with the sheet. Two consequences the moderator records rather than
-treats as a mistake:
+`POST /pair`, and read the `scope` field of the reply. It is `read_only`. Write
+that `scope` value on the sheet and **destroy the reply**: it carries a live
+read-only `token`, the host's `host` name and a per-boot `nonce`, and none of
+those belongs in a study artifact. Two consequences the moderator records rather
+than treats as a mistake:
 
 - A read-only paired token cannot read per-process detail or journal, and cannot
   kill: the pane says detail is unavailable for a read-only paired token and the
@@ -198,11 +278,28 @@ for this host in the viewer, no desktop shortcut, and the viewer never launched 
 that desktop before. A resumed install is a different measurement and is not pooled
 with first installs.
 
-Start the clock when the page opens. **One row per attempt**; an attempt ends at
-`LIVE`, at a give-up, or when you stop them. Record per attempt: outcome, failure
-point, wrong downloads, help prompts, pairing path, seconds.
+Start the clock at **landing**: the instant the participant's browser first
+paints the product page they were sent to
+(https://www.ebbwater.net/ebbtop/). Issue 55 measures from landing to `LIVE`,
+so the clock starts before the download, not at it. Record **which page they
+landed on** — a participant who starts on the Releases page, a mirror or a
+bookmark is a different measurement, and says so on the sheet.
 
-**Time-to-LIVE is separate and recorded once**: seconds from page-open to the
+Record the **installer they chose**, as the page names it, and whether it was the
+one for their desktop. A wrong download is counted as wrong only against the
+page they actually landed on.
+
+**One row per attempt**; an attempt ends at `LIVE`, at a give-up, or when you
+stop them. Record per attempt: outcome, failure point, wrong downloads, help
+prompts, pairing path, seconds.
+
+A **help prompt** is the participant asking for help. If you intervene without
+being asked, write `M:` in the same cell and mark the attempt's time
+**contaminated**: an attempt that reached `LIVE` with moderator help is
+`live_with_help`, and its seconds are never averaged with unhelped first
+installs.
+
+**Time-to-LIVE is separate and recorded once**: seconds from landing to the
 first `LIVE`, plus the attempt that reached it. Failed and abandoned attempts
 contribute no time-to-LIVE; count them on their own line.
 
@@ -229,6 +326,19 @@ observed), SSH fallback, and the actual pid observed. The product rows are not
 attributed the usual tool's numbers and vice versa; the comparison names itself
 in the write-up or it is not reported.
 
+**Each arm gets its own fixture run.** A card's worker is bounded (§2): card A
+holds for its ceiling and card C is still writing at 240 s, so one run cannot
+carry two arms. Run the card again for the second arm with the **identical
+options**, on the host restored to the same state, and take that arm's pid from
+its own console block. If the second arm cannot get a matched run, write
+`not run — no matched incident` for that arm; never score an arm against the
+other arm's worker.
+
+**Record the usual tool's own cadence.** Its sampling interval and how far back
+its history reaches go on the sheet. Card B asks what an arm can show from
+before the attach, and a hub that keeps hours of history answers where the
+product cannot; without those two numbers the comparison on B cannot be read.
+
 ## 7. Cards, order, hints
 
 See `cards.md` for the three cards. Use one host shape for all three so a
@@ -250,6 +360,11 @@ card, recorded with its time. Score the pre-hint answer as well as the final
 class. Stop at the first answer or at the ceiling; a session past the ceiling is
 a stop, not an answer.
 
+If a hint slips out before the first answer, write `early` on the sheet's hint
+line and record it. The pre-hint answer is then not a pre-hint answer, and the
+card is a protocol break rather than a clean run. A break is written down, never
+quietly scored as if it had not happened.
+
 Evidence: before assigning a class, answer on the sheet — *did I see them read a
 line that supports this?* `read` (they pointed at, quoted or scrolled to a listed
 row), `recalled` (memory, another window, a guess), `cannot_tell`. Evidence never
@@ -258,6 +373,14 @@ records that it rested on nothing. Copy the value character for character; a
 paraphrase is a recollection and scores `recalled`. The six classes and what each
 one means are in `cards.md` under **The classes, once** — they are the same six on
 every card and they are the six tally columns on the sheet.
+
+**Availability is a second question, asked per arm and answered by the moderator,
+not the participant:** could this arm have shown the evidence at all? `yes` with
+the line that carries it, `no` with the line that bounds the claim, or `partly`.
+Issue 55 asks for *whether the evidence was actually available*, which is not the
+same thing as whether the participant read it. On card B the product arm is `no`
+by construction and a hub arm may be `yes`; those are different findings and the
+sheet keeps them apart. Availability never changes the class either.
 
 ## 8. W2 — the page-selection task
 
@@ -288,6 +411,11 @@ that reaches the pane by the wrong route is still a reach; write the route.
 - A second recruitment pool, named in the header. Two codes from one channel are
   not independent.
 - Same pin, same cards, same prompts, order varied again.
+- **Which tasks ran.** The sheet's W2 fields carry the page-selection task; the
+  card blocks in the sheet's §2 are filled only if the round also ran the cards
+  on W2. A W2 that ran the page-selection task alone advances no card, because
+  §9 needs a second independent participant *per card*: write
+  `cards: not run (W2)` and keep that sheet out of every card's decision row.
 
 ## 9. Decision rule — exactly issue 55
 
@@ -306,6 +434,15 @@ incident that was a *different* problem does not corroborate. If a card does not
 advance, write which half is missing: the second independent participant, or a
 recent same-problem incident.
 
+**Name the obstacle.** "The same obstacle" is checkable only if each sheet names
+it: write the obstacle in a few words — the participant's own terms plus your
+one-line restatement — and carry that wording into the decision table. Two sheets
+count as the same obstacle when the card and the wording agree; if you are not
+sure, keep both lines and let the tally decide. A missing product capability is
+an obstacle like any other and is written as one (`product cannot show X`), never
+as a participant error. An obstacle met during the install task is an obstacle
+too, and gets its own row rather than being folded into a card.
+
 ## 10. After the session — destroy, then aggregate
 
 1. The consent holder destroys the code-to-person mapping (or its key file) and
@@ -317,6 +454,9 @@ recent same-problem incident.
    counts on their own line.
 4. Restore the host snapshot and destroy sheet and mapping on the agreed date,
    finished or not.
+5. What is delivered: the coded sheets after the mapping is destroyed, and the
+   hand tally on the last page. Nothing else leaves the session — no screenshot,
+   no `/pair` reply, no token, no hostname, no run-dir path, no SSH account name.
 
 ## 11. Rehearsal: what was executed, and what was not
 
@@ -333,10 +473,10 @@ bytes   65792   (LF; no CR in the blob)
 
 That hash is of the **stored** bytes, not of a checkout. Verify and materialize
 them with the recipe in §2, and record the sha256 on the sheet. `.gitattributes`
-pins `text eol=lf` for this file and these three documents, so a
-`core.autocrlf=true` checkout no longer presents different bytes — but the check
-in §2 is still the one that counts, because it reads `git cat-file`, not the
-worktree.
+pins `text eol=lf` for this file and for `docs/research/u1/*.md` — all five
+documents in this folder — so a `core.autocrlf=true` checkout no longer presents
+different bytes — but the check in §2 is still the one that counts, because it
+reads `git cat-file`, not the worktree.
 
 Everything below this table is a run of **other** bytes and is labelled as such.
 
