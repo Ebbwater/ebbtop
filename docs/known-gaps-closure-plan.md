@@ -556,3 +556,12 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   (`e25330b`+`0f954c8` via merge; a11y 25 + l10n 31 green on main) — A-11
   AccessKit language plugin done, A-10 was already resolved in-tree;
   `docs/backlog-next-specs.md` scopes #92/#132/#126/#93/#94/#54/parents.
+- 2026-12-13: **Round 3 complete.** P1 closed pending PR-merge click:
+  SA2 follow-up `a64ca1e` cfg-gates the EbbTop install/upgrade runner out
+  of `store` builds (MSIX guard literals gone from store binary, verified
+  via local strings proxy + both feature sets' check/clippy/test green);
+  PR #16 verified MERGEABLE/CLEAN with all 6 checks SUCCESS incl. MSIX
+  (run 49196846784) and WACK. Ebbtop CI on the P0/P3/P5 push (`25531a3`):
+  ci ✓ macos-gui ✓ macos-agent ✓. Remaining owner buttons: merge PR #16,
+  step-7 run (SSH blocked), tag v0.5.3 + sign + publish (runbook ready),
+  site branch merge + key backup/passphrase, push of this tracker commit.
