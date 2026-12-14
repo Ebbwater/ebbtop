@@ -687,3 +687,17 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   ebbtop-137gui-round6 against the merged contract. #126a Windows subagent
   (`ses_d8cbb9ab0`) still running; merge #137 GUI first, then #126a
   (main.rs hotspots in the agent slice are localized per subagent report).
+- 2026-12-14: **#126a merged (`aaa7a91`, pushed).** Free-model subagent
+  finished the Windows-agent platform slice: `Platform { Linux, MacOs,
+  Windows }` enum (Windows = fail-closed Enforce, `%LOCALAPPDATA%` state
+  dir), GPU feature OFF on Windows (collectors Linux-only; deps under
+  target cfg), honest nulls for unavailable metrics, kill stays
+  `ERR_PLATFORM`, `docs/platform-windows.md`, and a
+  `windows-agent-cross-check` CI job. Its branch (based on 55c97a5) was
+  folded with main's #137 merge first (`3da0daa`, no conflicts), then
+  verified: Windows cross-check green with default + `--no-default-features`,
+  lib 220, fmt+clippy clean; post-merge main gate: agent 294 (skip
+  broadcast), core 149. **#126 stays open** for 126b (packaged installer
+  + service decision) / 126c (bootstraps) / 126d (packaging/CI/docs) and
+  live Win11 verification — all owner-host-dependent. #137 GUI read-path
+  subagent (`ses_d8cb32e2`) still running.
