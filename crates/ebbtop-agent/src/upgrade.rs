@@ -1132,6 +1132,9 @@ fn member<'a>(members: &'a [Member], name: &str) -> Result<&'a [u8], Refusal> {
 /// (the unit execs `install-agent.sh`), the rest 0644. Every failure,
 /// including the permission change, is a refusal.
 fn write_member(staging: &Path, m: &Member) -> Result<(), Refusal> {
+    // The mode only exists on unix; Windows has no chmod equivalent here and
+    // the packaged upgrade path is Linux-only in this release.
+    #[cfg(unix)]
     let mode = match m.name.as_str() {
         "ebbtop-agent" | "install-agent.sh" => 0o755,
         _ => 0o644,
@@ -1204,6 +1207,8 @@ fn header_checksum_ok(block: &[u8; 512]) -> bool {
 /// closed: a directory that is a file, that is group- or other-writable, or
 /// whose mode does not come out 0700 is a refusal.
 fn ensure_private_dir(dir: &Path) -> Result<(), Refusal> {
+    // `mut` is only exercised by the unix mode call below.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -1217,6 +1222,8 @@ fn ensure_private_dir(dir: &Path) -> Result<(), Refusal> {
 
 /// Create `staging` itself, exclusively: it must not already exist.
 fn create_private_dir(dir: &Path) -> Result<(), Refusal> {
+    // `mut` is only exercised by the unix mode call below.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

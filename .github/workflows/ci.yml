@@ -46,6 +46,27 @@ jobs:
       - name: Release build (agent, host compile check)
         run: cargo build --release --locked -p ebbtop-agent
 
+  # The Windows agent (#126a) is cross-compiled from Linux: a compile check
+  # needs no Windows runner, only the GNU target. The `gpu` feature is an
+  # inert no-op on Windows (its crates are declared for Linux only), so the
+  # default and --no-default-features checks must both be green. This job is
+  # not live Windows evidence — metrics and installer behaviour are verified
+  # on a real host, owner-side (docs/platform-windows.md).
+  windows-agent-cross-check:
+    runs-on: [self-hosted, Linux, ebbtop-ci]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add the Windows GNU target
+        run: rustup target add x86_64-pc-windows-gnu
+
+      - name: Check (default features)
+        run: cargo check --locked -p ebbtop-agent --target x86_64-pc-windows-gnu
+
+      - name: Check (no default features)
+        run: cargo check --locked -p ebbtop-agent --no-default-features --target x86_64-pc-windows-gnu
+
   # The Store publisher's suite runs on Windows here, at pull-request time.
   #
   # Why this job exists: the publish wrapper is Windows-only code (`cmd.exe /c`

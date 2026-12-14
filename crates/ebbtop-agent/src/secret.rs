@@ -7,6 +7,7 @@
 //! on the shipped Linux agent; it hashes process-local entropy with
 //! `RandomState`, which std seeds from the OS.
 
+#[cfg(unix)]
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 

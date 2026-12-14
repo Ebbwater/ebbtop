@@ -28,8 +28,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 futures-util = "0.3.31"
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
-gfxinfo = { version = "0.1.2", optional = true, default-features = false, features = ["nvidia", "gpu_info"] }
-nvml-wrapper = { version = "0.10", optional = true }
 once_cell = "1.19"
 anyhow = "1"
 hostname = "0.3"
@@ -52,6 +50,14 @@ time = { version = "0.3", default-features = false, features = ["formatting", "m
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+# GPU collection is Linux-only in this release: the probes read sysfs and
+# versioned `libnvidia-ml.so` paths, and neither macOS nor Windows has a
+# verified collector (#126a). Declaring the crates only for Linux means the
+# `gpu` feature is an inert no-op on every other target instead of linking an
+# NVML/gfxinfo path nobody has run there. The feature name stays in `[features]`
+# so a build line may keep naming it unconditionally.
+gfxinfo = { version = "0.1.2", optional = true, default-features = false, features = ["nvidia", "gpu_info"] }
+nvml-wrapper = { version = "0.10", optional = true }
 
 [features]
 default = ["gpu", "podman-db"]

@@ -75,7 +75,9 @@ For agent-readable steps see [agents.md](agents.md).
 **Not supported:** there is no Linux build of the EbbTop desktop app, no Intel
 Mac build, no native Windows on ARM64 build, no Linux agent for ARM hosts, and
 no 32-bit Windows build. On a Linux machine you install the agent only, and you
-open the desktop app on Windows or macOS to watch it.
+open the desktop app on Windows or macOS to watch it. A Windows **agent** is in
+development: it cross-compiles and implements the fail-closed gate, but has no
+installer or release asset yet — see [docs/platform-windows.md](docs/platform-windows.md).
 
 ## Start Here
 

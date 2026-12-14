@@ -6,12 +6,18 @@
 //!
 //! * **Startup policy** ([`startup_policy`]) — the Mac agent must fail closed:
 //!   a nonempty token and a loopback-or-private bind, with broadcast
-//!   discovery off unless the operator turns it on. Linux keeps its existing
-//!   behaviour (any bind with a token), with one fail-closed exception: a
-//!   tokenless agent refuses non-loopback binds, and serves read-only only.
+//!   discovery off unless the operator turns it on. The Windows agent takes
+//!   the same enforced path (a Windows laptop joins untrusted Wi-Fi exactly
+//!   like a Mac does). Linux keeps its existing behaviour (any bind with a
+//!   token), with one fail-closed exception: a tokenless agent refuses
+//!   non-loopback binds, and serves read-only only.
 //! * **Portable readings** ([`cpu_model_from_brand`], [`keep_macos_volume`]) —
 //!   the values the Mac agent can report honestly, and the ones it must
 //!   report as unavailable rather than guess.
+//!
+//! Which platform a rule is about is a [`Platform`] value, never a bare
+//! `cfg!(target_os = …)` at the call site: that is what lets a Linux test run
+//! prove the macOS *and* the Windows rules without either host.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -56,10 +62,50 @@ pub fn bind_is_local(bind: IpAddr) -> bool {
     }
 }
 
+/// The host platform a rule is about.
+///
+/// Rules take one of these instead of an `is_macos`/`is_darwin` bool so a
+/// Linux test run can prove all three platforms' behaviour — that is the
+/// whole point of keeping these functions pure. A build's own platform is
+/// [`Platform::current`]; nothing else in the crate may branch on
+/// `cfg!(target_os = …)` to decide policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// Linux (and any other unix the agent has never been shipped for: the
+    /// historical permissive gate applies to all of them).
+    Linux,
+    /// macOS, Apple Silicon.
+    MacOs,
+    /// Windows, x86_64.
+    Windows,
+}
+
+impl Platform {
+    /// The platform this binary was compiled for.
+    pub const fn current() -> Platform {
+        if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else if cfg!(target_os = "windows") {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        }
+    }
+
+    /// Whether the gate for this platform can be relaxed at all.
+    ///
+    /// macOS and Windows are laptop platforms: an agent that answers without
+    /// a credential on a coffee-shop Wi-Fi is the failure the enforced gate
+    /// exists to prevent, so no environment variable may turn it off there.
+    pub const fn fails_closed(self) -> bool {
+        matches!(self, Platform::MacOs | Platform::Windows)
+    }
+}
+
 /// Liveness of the authentication gate, as the agent will actually run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatePolicy {
-    /// Apply the fail-closed rules (the Mac agent).
+    /// Apply the fail-closed rules (the Mac and Windows agents).
     Enforce,
     /// The Linux agent: the historical behaviour with a token configured,
     /// plus the tokenless fail-closed rule (loopback binds only).
@@ -68,7 +114,7 @@ pub enum GatePolicy {
 
 /// Startup checks. `Err` is a refusal: the agent must not serve.
 ///
-/// In [`GatePolicy::Enforce`]:
+/// In [`GatePolicy::Enforce`] (macOS and Windows):
 /// * the token must be present and nonempty — an unauthenticated listener is
 ///   unacceptable on a laptop that joins untrusted networks;
 /// * the bind address must be loopback or private ([`bind_is_local`]).
@@ -105,7 +151,7 @@ pub fn startup_policy(
     if !token_ok {
         return Err(PolicyError(
             "refusing to start without a token: set a nonempty EBBTOP_TOKEN in the agent's \
-             agent.env (the Mac agent never serves unauthenticated)"
+             agent.env (the Mac and Windows agents never serve unauthenticated)"
                 .into(),
         ));
     }
@@ -113,7 +159,7 @@ pub fn startup_policy(
         return Err(PolicyError(format!(
             "refusing bind address {bind}: it is not loopback or a private/tailnet address, so the \
              agent would answer on an untrusted network. Bind 127.0.0.1, a 10/8, 172.16/12 or \
-             192.168/16 address, or the Mac's Tailscale 100.64/10 address."
+             192.168/16 address, or the host's Tailscale 100.64/10 address."
         )));
     }
     Ok(())
@@ -122,23 +168,24 @@ pub fn startup_policy(
 /// Discovery default for a [`GatePolicy`]: the pilot ships the Mac agent with
 /// broadcast discovery off, because an unauthenticated UDP responder that
 /// announces "an ebbtop agent is here" is the exact surface the fail-closed
-/// policy exists to avoid. An explicit `EBBTOP_AGENT_DISCOVERY` value always
-/// wins, on both platforms.
+/// policy exists to avoid. Windows takes the same default for the same
+/// reason. An explicit `EBBTOP_AGENT_DISCOVERY` value always wins, on every
+/// platform.
 pub fn discovery_default(policy: GatePolicy) -> bool {
     matches!(policy, GatePolicy::Permissive)
 }
 
-/// Which policy a build applies, given its target and the
+/// Which policy a build applies, given its platform and the
 /// `EBBTOP_AGENT_REQUIRE_AUTH` value.
 ///
-/// A Darwin build is *always* [`GatePolicy::Enforce`]; the variable cannot
-/// relax it, whatever it says. Only a non-Darwin build may opt in with a
-/// truthy value, which is how the Linux harness exercises the enforced gate.
-/// This is a pure function so the Darwin rule is testable on Linux — the
-/// whole point is that a Linux run must be able to prove the Mac rule, and a
-/// Linux fixture must never be able to stand in for it.
-pub fn resolve_gate(is_darwin: bool, require_auth: Option<&str>) -> GatePolicy {
-    if is_darwin {
+/// A macOS **or Windows** build is *always* [`GatePolicy::Enforce`]; the
+/// variable cannot relax it, whatever it says. Only a Linux build may opt in
+/// with a truthy value, which is how the Linux harness exercises the enforced
+/// gate. This is a pure function so the macOS and Windows rules are testable
+/// on Linux — the whole point is that a Linux run must be able to prove both
+/// rules, and a Linux fixture must never be able to stand in for either.
+pub fn resolve_gate(platform: Platform, require_auth: Option<&str>) -> GatePolicy {
+    if platform.fails_closed() {
         return GatePolicy::Enforce;
     }
     match require_auth
@@ -173,17 +220,25 @@ pub fn cpu_model_from_brand(brand: &str) -> Option<String> {
 /// die-temperature reading into a documented-null field. Reporting nothing is
 /// the honest answer, and it keeps the published docs true.
 ///
-/// A pure function so the Darwin rule is testable on Linux, exactly like
-/// [`resolve_gate`]: a Linux run must be able to prove the Mac rule without a
-/// Mac, and `cfg!(target_os = "macos")` is the only input that matters.
-pub fn cpu_temp_reported(is_macos: bool) -> bool {
-    !is_macos
+/// Windows is unavailable for the same kind of reason plus one more: sysinfo's
+/// Windows component list is a single WMI `MSAcpi_ThermalZoneTemperature`
+/// sensor labelled `Computer`, which is not a CPU sensor and whose units have
+/// never been checked against a live Windows host (issue #126a). Until that
+/// verification exists, the agent reports `null` rather than a number nobody
+/// has looked at.
+///
+/// A pure function so both rules are testable on Linux, exactly like
+/// [`resolve_gate`]: a Linux run must be able to prove the macOS and Windows
+/// rules without either host, and the platform value is the only input that
+/// matters.
+pub fn cpu_temp_reported(platform: Platform) -> bool {
+    !matches!(platform, Platform::MacOs | Platform::Windows)
 }
 
 /// Default directory for the agent's writable state (the pending pairing code
 /// and the issued client tokens) when `EBBTOP_STATE_DIR` is unset.
 ///
-/// The two platforms keep their state in different places because their
+/// The platforms keep their state in different places because their
 /// installers already do, and the agent must agree with the installer that
 /// created the directory and that `--uninstall --purge` deletes:
 ///
@@ -193,19 +248,40 @@ pub fn cpu_temp_reported(is_macos: bool) -> bool {
 ///   plain shell, per the docs) and the LaunchAgent would both write issued
 ///   read-only tokens outside the purge target, so uninstalling with purge
 ///   would leave live credentials behind.
+/// * Windows: `%LOCALAPPDATA%\ebbtop-agent` — the directory the packaged
+///   Windows installer (issue #126b) is specified to create and to delete on
+///   `--purge`. The variable is passed in rather than assumed from `$HOME`,
+///   because a redirected profile (`LOCALAPPDATA` on another drive or a
+///   roaming profile) must not put pairing state outside the purge target;
+///   only when it is unset does this fall back to the documented default
+///   location of that variable, `<user profile>\AppData\Local`.
 /// * Linux: `$HOME/services/ebbtop-agent` — the historical path
 ///   `deploy/install-agent.sh` already uses.
 ///
-/// A pure function so the Darwin rule is testable on Linux, exactly like
-/// [`resolve_gate`] and [`cpu_temp_reported`]: a Linux run must be able to
-/// prove the Mac rule without a Mac.
-pub fn default_state_dir(is_macos: bool, home: &Path) -> PathBuf {
-    if is_macos {
-        home.join("Library")
+/// A pure function so the macOS and Windows rules are testable on Linux,
+/// exactly like [`resolve_gate`] and [`cpu_temp_reported`]: a Linux run must
+/// be able to prove both rules without either host.
+pub fn default_state_dir(
+    platform: Platform,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> PathBuf {
+    match platform {
+        Platform::MacOs => home
+            .join("Library")
             .join("Application Support")
-            .join("ebbtop-agent")
-    } else {
-        home.join("services").join("ebbtop-agent")
+            .join("ebbtop-agent"),
+        Platform::Windows => {
+            // `%LOCALAPPDATA%` when the session sets it (the packaged
+            // installer's purge target), else the documented default
+            // location of that variable under the user profile.
+            let base = match local_app_data {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => home.join("AppData").join("Local"),
+            };
+            base.join("ebbtop-agent")
+        }
+        Platform::Linux => home.join("services").join("ebbtop-agent"),
     }
 }
 
@@ -371,29 +447,31 @@ mod tests {
         assert!(discovery_default(GatePolicy::Permissive));
     }
 
-    /// The Darwin gate cannot be relaxed, and the variable cannot be used to
-    /// smuggle a permissive Mac runtime back in — no value of
-    /// `EBBTOP_AGENT_REQUIRE_AUTH`, including the falsy ones, changes it. Only a
-    /// non-Darwin build reads the variable at all.
+    /// The macOS and Windows gates cannot be relaxed, and the variable cannot
+    /// be used to smuggle a permissive runtime back in — no value of
+    /// `EBBTOP_AGENT_REQUIRE_AUTH`, including the falsy ones, changes either.
+    /// Only a Linux build reads the variable at all.
     #[test]
-    fn the_darwin_gate_cannot_be_turned_off() {
-        for v in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
-            Some(" FALSE "),
-            Some("garbage"),
-            Some("1"),
-            Some("true"),
-        ] {
-            assert_eq!(
-                resolve_gate(true, v),
-                GatePolicy::Enforce,
-                "Darwin must fail closed for REQUIRE_AUTH={v:?}"
-            );
+    fn the_fail_closed_gates_cannot_be_turned_off() {
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for v in [
+                None,
+                Some(""),
+                Some("0"),
+                Some("false"),
+                Some("no"),
+                Some("off"),
+                Some(" FALSE "),
+                Some("garbage"),
+                Some("1"),
+                Some("true"),
+            ] {
+                assert_eq!(
+                    resolve_gate(platform, v),
+                    GatePolicy::Enforce,
+                    "{platform:?} must fail closed for REQUIRE_AUTH={v:?}"
+                );
+            }
         }
     }
 
@@ -411,11 +489,52 @@ mod tests {
             Some("off"),
             Some("nonsense"),
         ] {
-            assert_eq!(resolve_gate(false, v), GatePolicy::Permissive, "{v:?}");
+            assert_eq!(
+                resolve_gate(Platform::Linux, v),
+                GatePolicy::Permissive,
+                "{v:?}"
+            );
         }
         for v in ["1", "true", "TRUE", " yes ", "on", "On"] {
-            assert_eq!(resolve_gate(false, Some(v)), GatePolicy::Enforce, "{v}");
+            assert_eq!(
+                resolve_gate(Platform::Linux, Some(v)),
+                GatePolicy::Enforce,
+                "{v}"
+            );
         }
+    }
+
+    /// The gate table, in one place: which platform gets which policy by
+    /// default. The Windows row is the #126a requirement — a Windows laptop on
+    /// untrusted Wi-Fi must be as fail-closed as the Mac, not as permissive as
+    /// the Linux server agent.
+    #[test]
+    fn gate_and_discovery_defaults_per_platform() {
+        for (platform, want_policy, want_discovery) in [
+            (Platform::Linux, GatePolicy::Permissive, true),
+            (Platform::MacOs, GatePolicy::Enforce, false),
+            (Platform::Windows, GatePolicy::Enforce, false),
+        ] {
+            let policy = resolve_gate(platform, None);
+            assert_eq!(policy, want_policy, "{platform:?}");
+            assert_eq!(discovery_default(policy), want_discovery, "{platform:?}");
+            assert_eq!(platform.fails_closed(), policy == GatePolicy::Enforce);
+        }
+    }
+
+    /// The build's own platform is the one the rules are evaluated against;
+    /// this pins `Platform::current` to the compile-time target so a rule can
+    /// never be evaluated for the wrong platform.
+    #[test]
+    fn current_platform_matches_the_build_target() {
+        let expected = if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else if cfg!(target_os = "windows") {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        };
+        assert_eq!(Platform::current(), expected);
     }
 
     #[test]
@@ -435,13 +554,25 @@ mod tests {
     #[test]
     fn macos_reports_no_cpu_temperature() {
         assert!(
-            !cpu_temp_reported(true),
+            !cpu_temp_reported(Platform::MacOs),
             "macOS must not report a CPU temperature"
         );
         // Linux keeps collecting: this fix must not remove a working metric.
         assert!(
-            cpu_temp_reported(false),
+            cpu_temp_reported(Platform::Linux),
             "Linux must keep reporting CPU temperature"
+        );
+    }
+
+    /// #126a: Windows reports no CPU temperature either. sysinfo's Windows
+    /// component list is one WMI `MSAcpi_ThermalZoneTemperature` sensor
+    /// labelled `Computer` — not a CPU sensor, and never checked against a
+    /// live Windows host — so the documented answer is `null`.
+    #[test]
+    fn windows_reports_no_cpu_temperature() {
+        assert!(
+            !cpu_temp_reported(Platform::Windows),
+            "Windows must not report a CPU temperature until a live host verifies one"
         );
     }
 
@@ -458,15 +589,56 @@ mod tests {
     fn macos_state_dir_is_the_purgeable_installer_directory() {
         let home = Path::new("/Users/example");
         assert_eq!(
-            default_state_dir(true, home),
+            default_state_dir(Platform::MacOs, home, None),
             Path::new("/Users/example/Library/Application Support/ebbtop-agent"),
             "macOS state must live where the macOS installer installs and purges"
         );
         // Linux keeps its historical path; this fix must not move it.
         assert_eq!(
-            default_state_dir(false, home),
+            default_state_dir(Platform::Linux, home, None),
             Path::new("/Users/example/services/ebbtop-agent"),
             "Linux state must stay at ~/services/ebbtop-agent"
+        );
+    }
+
+    /// #126a: Windows state lives in `%LOCALAPPDATA%\ebbtop-agent`, the
+    /// directory the packaged installer (#126b) is specified to create and to
+    /// purge. A redirected `LOCALAPPDATA` wins over the profile default, and
+    /// an empty value is treated as unset rather than as the filesystem root.
+    ///
+    /// The paths are built with `Path::join`, so this runs on a Linux host
+    /// and asserts the *components*; on Windows the same components render
+    /// with `\` separators.
+    #[test]
+    fn windows_state_dir_is_localappdata() {
+        let profile = Path::new("/profile");
+        let local = Path::new("/redirected/local");
+        assert_eq!(
+            default_state_dir(Platform::Windows, profile, Some(local)),
+            local.join("ebbtop-agent"),
+            "a redirected LOCALAPPDATA must win: pairing state may never land outside the purge target"
+        );
+        // Unset (or empty): the documented default location of LOCALAPPDATA.
+        assert_eq!(
+            default_state_dir(Platform::Windows, profile, None),
+            profile.join("AppData").join("Local").join("ebbtop-agent")
+        );
+        assert_eq!(
+            default_state_dir(Platform::Windows, profile, Some(Path::new(""))),
+            profile.join("AppData").join("Local").join("ebbtop-agent"),
+            "an empty LOCALAPPDATA must not become the filesystem root"
+        );
+        // The Linux and macOS rows never look at the Windows variable.
+        assert_eq!(
+            default_state_dir(Platform::Linux, profile, Some(local)),
+            profile.join("services").join("ebbtop-agent")
+        );
+        assert_eq!(
+            default_state_dir(Platform::MacOs, profile, Some(local)),
+            profile
+                .join("Library")
+                .join("Application Support")
+                .join("ebbtop-agent")
         );
     }
 
