@@ -519,3 +519,13 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   **ci ✓, macos-gui ✓, macos-agent ✓**. Cockpit push triggered no CI
   (`ci.yml` push is main-only + pull_request; verified locally via
   `cargo check -p cockpit-ui` instead) — CI evidence comes with its PR.
+- 2026-12-13: **Round 3 launched (goal: close P0–P5 with 5 subagents).**
+  SA1/P0 release-verify version-aware fix (worktree ebbtop-p0-round3);
+  SA2/P1 cockpit PR #16 merge origin/main + push branch (in-place);
+  SA3/P2+P4 step-7 SSH attempt to kyler-desktop (100.87.242.100 online) +
+  #60 comment + W2 site search (no local site repo); SA4/P3 v0.5.3 notes +
+  rehearsal + signing smoke (no tag/push/sig-commit — owner button remains);
+  SA5/P5 implement #91 A-10/A-11 + backlog specs doc. Coordinator merges
+  P0 (push + dispatch release-verify), P3 prep, P5; P1/P4 external actions
+  by SA2/SA3. Newly found P0 evidence: daily release-verify run 49167166424
+  failed — WS6 `define` emits SHA256SUMS.sig for v0.5.2 (15 vs published 14).
