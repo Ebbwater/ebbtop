@@ -49,7 +49,7 @@ if (-not (Test-Path $LogPath)) {
         if ($p95Bad -gt 0) {
             Write-Host "VERDICT: REVIEW (some interval_p95 >= 2000 ms; brief pass bar is < 2000)"
         } elseif ($disc.Count -gt 0 -and $gapsInc -eq 0) {
-            Write-Host "VERDICT: REVIEW (disconnects without gap increases — check the log by hand)"
+            Write-Host "VERDICT: REVIEW (disconnects without gap increases -- check the log by hand)"
         } elseif ($disc.Count -eq 0 -and $gapsInc -gt 0) {
             Write-Host "VERDICT: REVIEW (gaps increased with no disconnected line to explain them)"
         } else {
@@ -57,7 +57,7 @@ if (-not (Test-Path $LogPath)) {
         }
         Write-Host "Linux/macOS twin (same check, for a log copied off the desktop): deploy/parse-ebbtop-log.sh <logfile>"
     } else {
-        Write-Host "no summary lines yet — let the client run a minute, then re-run."
+        Write-Host "no summary lines yet -- let the client run a minute, then re-run."
     }
 }
 
