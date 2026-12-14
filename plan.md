@@ -36,8 +36,9 @@ Moved from README to keep the front page short.
 | EbbTop macOS bundle + Keychain | `deploy/mac/package.sh` builds `dist/EbbTop.app` (new-mark Dock icon, launches with no terminal); quit-and-relaunch reconnects with no token prompt (Keychain save under service `ebbtop` confirmed by the one-time access prompt) | operator report, 2026-11-09 |
 | EbbTop brand fold-in | pack vendored under `crates/ebbtop-gui/assets/brand/`; window icon bytes replaced (new rgba byte-identical to the pack's 64 px PNG decode; Pillow `tobytes` is straight alpha, matching `egui::IconData`); `build.rs` links the pack's 8-frame `ebbtop.ico` instead of generating a 64-only one; new `deploy/mac/package.sh` assembles `dist/EbbTop.app` (iconutil `.icns` from the hinted PNG ladder, ad-hoc sign fail-soft). Suite still green: core 36 + GUI 59, 2 ignored; Windows check clean (soft-fail warning path exercised) | `cargo test --workspace`, `cargo check --target x86_64-pc-windows-gnu`, 2026-11-09 |
 | Owned ebbtop-agent cutover | `agent/socktop_agent` deleted; `crates/ebbtop-agent` live via `deploy/install-agent.sh`: unit `active`, listening on its tailnet/LAN address only. Agent tests 15 + 7 integration pass; loopback probe (existing client, unchanged) clean; token gate verified (right token data, wrong token no samples); 30 s tailnet acceptance 30/30 samples, metrics p50 1000 / p95 1002 ms, GPU line present (`GTX 1650 ... temp=48C`), top ground truth matches. Old `socktop_agent` binary kept at `$SVC/bin/` for `--rollback` only | `cargo test -p ebbtop-agent`, `deploy/install-agent.sh`, `deploy/acceptance-agent.sh 30`, 2026-11-09 |
+| EbbTop acceptance step 7 (overnight log) | `VERDICT: REVIEW` (script) — span 2026-12-11T09:28:53-0800 .. 2026-12-13T19:24:05-0800, 5898 summaries; `interval_p95_ms: max=4883 last=1034 lines_ge_2000=7`; all 7 lines in one 2026-12-11 18:18–18:24 PT incident (reconnects 10→22, gaps 16→39, worst sample 10.4 s) with full recovery and no further ≥2000 ms line in the following ~49 h; l-server journal shows no agent restart in that window (tailscale magicsock endpoint flapping/DERP instead) — a transport blip, not an agent/client defect. Recorded as REVIEW, not PASS | `powershell -ExecutionPolicy Bypass -File deploy\acceptance-desktop.ps1`, 2026-12-14 (run on kyler-desktop) |
 
-Done on the Windows desktop: steps 1–6 pass (reboot launch, stacked layout, LIVE in 1 s, p95 1138 ms, btop match, no-SSH LIVE, reboot reconnect with no token prompt). Step 7 (overnight log) is still pending.
+Done on the Windows desktop: steps 1–6 pass (reboot launch, stacked layout, LIVE in 1 s, p95 1138 ms, btop match, no-SSH LIVE, reboot reconnect with no token prompt, 2026-11-09); step 7 (overnight log) recorded 2026-12-14 as REVIEW with one explained transport incident and clean recovery (see Evidence).
 
 ## Acceptance (brief steps 1 to 7)
 
@@ -51,8 +52,10 @@ Done on the Windows desktop: steps 1–6 pass (reboot launch, stacked layout, LI
 
 ## Remaining acceptance
 
-Only step 3 is evidenced so far (LIVE after launch, see Evidence). Steps 1, 2,
-4, 5, 6, 7 are not yet recorded. Run
+Steps 1–6 passed 2026-11-09 (see table and Evidence); step 7 was checked
+2026-12-14 against the long-running desktop log and recorded as REVIEW
+for one explained evening transport incident with recovery (see
+Evidence). Run
 `powershell -ExecutionPolicy Bypass -File deploy\acceptance-desktop.ps1` on the
 desktop: it prints the step 7 log summary, the step 4 btop snippet, and this
 checklist. Tailnet-only: it reads the local log, never prints the token, and
@@ -66,7 +69,7 @@ opens nothing.
 | 4. btop accuracy | Pass (2026-11-09) | `btop` on the agent host side by side with EbbTop, or `deploy/acceptance-agent.sh 30`; `top` numbers are per-core, divide by the host's thread count. Record total CPU/mem deltas (pass within 5 points) and top name/PID match with EbbTop sorted by CPU% |
 | 5. No SSH windows open, still LIVE | Pass (2026-11-09) | Close every SSH window first, then note LIVE |
 | 6. Reboot, one-click reconnect, no token prompt | Pass (2026-11-09) | Reboot, one click; reconnected with no token prompt, or not |
-| 7. Overnight log check | Not recorded | Next morning run the helper above (or `deploy/parse-ebbtop-log.sh <log>` on a copied log). Paste the VERDICT plus `gaps`/`reconnects`/`interval_p95` maxima. A `disconnected` line during sleep with recovery is expected |
+| 7. Overnight log check | Recorded REVIEW (2026-12-14): span 2026-12-11T09:28:53-0800..2026-12-13T19:24:05-0800, interval_p95 max 4883 (7/5898 lines ≥2000 ms, all 2026-12-11 18:18–18:24 PT in one recovered transport incident), then clean ~49 h | Next morning run the helper above (or `deploy/parse-ebbtop-log.sh <log>` on a copied log). Paste the VERDICT plus `gaps`/`reconnects`/`interval_p95` maxima. A `disconnected` line during sleep with recovery is expected |
 
 NVML pin note (resolved 2026-11-09): the host rebooted onto 595.99.02,
 the pin was deleted from `agent.env`, and the agent reports the GPU through

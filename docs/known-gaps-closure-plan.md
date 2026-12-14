@@ -586,3 +586,15 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   actions. Remaining backlog issues stay open with specs in
   `docs/backlog-next-specs.md` (#92 needs Windows/Narrator access, #126
   needs live Windows host, #132 is the next implementable slice).
+- 2026-12-14: **Step 7 recorded (REVIEW, not PASS).** Owner ran the helper
+  on kyler-desktop (user `offic` — explains prior SSH denials): span
+  2026-12-11T09:28:53-0800..2026-12-13T19:24:05-0800, 5898 summaries,
+  `interval_p95` max 4883 with 7/5898 lines ≥2000 ms — all clustered
+  2026-12-11 18:18–18:24 PT (reconnects 10→22, gaps 16→39, worst sample
+  10.4 s), then clean recovery and no further ≥2000 ms line in ~49 h.
+  l-server journal corroborates: no agent restart 02:10–02:30 UTC, but
+  tailscaled magicsock endpoint flapping/DERP at 02:11–02:16 — transport
+  blip, not an EbbTop defect. `plan.md` Evidence row + summary + stale
+  paragraph + row 7 updated accordingly. Also fixed en route:
+  `acceptance-desktop.ps1` PS5.1 parse failure (UTF-8 em-dashes, no BOM)
+  → ASCII-only (`9a2a536`).
