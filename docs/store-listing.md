@@ -670,9 +670,9 @@ The project's public site states the same handling at
 ## Accessibility statement (Partner Center "Accessibility" / product features)
 
 Claims only what `docs/accessibility-audit.md` proves. The audit's own draft is
-the source; this is that text with the two findings added since (A-11, no
-language hint; and the note that the picker labels are localized) and it
-deliberately does not claim full screen-reader support.
+the source; this is that text with the two findings added since (A-11, the
+UI-language tags on every tree node; and the note that the picker labels are
+localized) and it deliberately does not claim full screen-reader support.
 
 ```
 EbbTop is built to work with the keyboard and with Windows assistive technology.
@@ -719,18 +719,19 @@ launches.
 
 Known limitations, stated rather than glossed over: at 150-200% zoom
 some values start below the visible area until the pane is tabbed to or
-scrolled. Screen-reader language hints are partial: the app's own nodes
-(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
-do not set it yet, so some Chinese text may be read with the wrong
-voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+scrolled. Screen-reader language hints: every node in the accessibility
+tree — the app's own rows and gauges and the built-in buttons and fields
+alike — carries the active UI language, so assistive technology is told
+which language the interface is in. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
 buttons, drop-downs, text fields, pane titles, table headers and table
 rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
-Do not use "fully accessible", "WCAG 2.2 AA compliant" or "screen-reader
-friendly": the remaining known limitation (only partial language hints to
-screen readers) makes a blanket claim false.
+Do not use "fully accessible", "WCAG 2.2 AA compliant", or "screen-reader
+friendly": the audit is headless tree evidence, and the native
+screen-reader pass (Windows Narrator, issue #92) is still pending, so a
+blanket compliance claim would go beyond what is proven.
 
 ## Notes for certification
 

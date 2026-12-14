@@ -379,18 +379,25 @@ cannot discard the window's unsaved edits. Measured and pinned by
 `a11y_key_command_comma_opens_settings` (unfocused, filter-focused, already-open
 and bare-comma cases in one walk).
 
-### Partially resolved — app-created nodes carry the UI language (A-11)
+### Resolved at the tree level — every node carries the UI language (A-11)
 
 The client ships three UI languages. egui 0.37's AccessKit adapter never
 sets a node's `language` property (no `set_language` call exists anywhere
-in the adapter source), so egui's own widgets still carry no BCP-47 hint.
-Every node this app creates itself now sets it from the active locale
-(`Locale::active`, recorded at the top of `App::draw`): table rows, the
-splitter, painted meter/bar labels, pane titles, table headers and the
-Alert live region. A screen reader switches voice for those subtrees;
-built-in widget text (buttons, fields, menus) remains untagged until
-egui grows the property, and no full 3.1.1/3.1.2 claim is made. Pinned by
-`a11y_custom_nodes_carry_the_ui_language`.
+in the adapter source), so egui's own widgets reached the platform with
+no BCP-47 hint. Every node this app creates itself already set it from
+the active locale (`Locale::active`, recorded at the top of `App::draw`):
+table rows, the splitter, painted meter/bar labels, pane titles, table
+headers and the Alert live region. `AccessKitLanguagePlugin` (l10n.rs,
+registered in `App::draw`) closes the rest: it is an egui `Plugin` whose
+`output_hook` runs after egui builds a complete tree each frame, and it
+sets the active tag on every node in the update — the root, egui's
+built-in widgets (buttons, fields, menus) and the app's own nodes (same
+value). Pinned by `a11y_every_node_carries_the_ui_language` for `en`,
+`zh-Hans-CN` and `zh-Hant-TW` (root, every node, and a built-in Button
+node), with `a11y_custom_nodes_carry_the_ui_language` retained. The tree
+now carries the language-of-page/parts tags; whether a native screen
+reader switches voice on them is the Windows Narrator pass (issue #92),
+which this headless evidence does not claim.
 
 ### Passing inventory
 
@@ -438,7 +445,7 @@ app, and no claim is made about them:
 | 2.5.1–2.5.4 (pointer gestures), 3.3.x autocomplete | no multi-point or path-based gestures and no form autocomplete. **2.5.7 is in scope and satisfied**: the one pointer drag is the splitter, with `Top height` in Settings → Display as the no-drag alternative (A-8). **2.5.8 is in scope and satisfied for pointer targets**: controls, pane titles, table headers and rows measure at least 24px, see A-12. (2.1.4 is **in scope**: see A-10) |
 | 2.2.x (timing), 2.3.x (seizures), 3.2.x on load, 3.2.5, 3.3.4 | no time limits, no flashing, no re-authentication |
 | 2.4.1, 2.4.5, 3.2.3, 3.2.4 | single-window app: no blocks to bypass, no site navigation, consistent identification is trivial. (4.1.3 is **in scope**: see A-9) |
-| 3.1.x (language of page and parts) | **partially satisfied.** The client ships three UI languages (English, `zh-Hans-CN`, `zh-Hant-TW`) chosen in Settings → Display. Nodes this app creates itself (rows, meters, headers, titles, alerts) carry the active BCP-47 tag (A-11); egui's own widgets do not set the property yet in egui 0.37, so some Chinese text may still be read with the wrong voice. No full 3.1.1/3.1.2 claim is made. |
+| 3.1.x (language of page and parts) | **satisfied at the tree level** (native voice check is #92). The client ships three UI languages (English, `zh-Hans-CN`, `zh-Hant-TW`) chosen in Settings → Display. Every node in the AccessKit tree — root, the app's own rows/meters/headers/titles/alerts, and egui's built-in widgets, which egui 0.37 does not tag itself — carries the active BCP-47 tag via the app's nodes and the `AccessKitLanguagePlugin` post-pass (A-11). |
 | 1.4.3 (contrast) for disabled controls | exempt by the criterion; measured for the record |
 | 2.4.7 (focus visible), 2.4.3 (focus order), 1.4.11 | **in scope** — these are the ones A-3/A-4/A-7 report on |
 
@@ -558,19 +565,19 @@ launches.
 
 Known limitations, stated rather than glossed over: at 150-200% zoom
 some values start below the visible area until the pane is tabbed to or
-scrolled. Screen-reader language hints are partial: the app's own nodes
-(rows, gauges, alerts) carry the UI language, but egui's built-in widgets
-do not set it yet, so some Chinese text may be read with the wrong
-voice. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
+scrolled. Screen-reader language hints: every node in the accessibility
+tree — the app's own rows and gauges and the built-in buttons and fields
+alike — carries the active UI language, so assistive technology is told
+which language the interface is in. Pointer targets meet the 24-pixel minimum WCAG 2.2 asks for:
 buttons, drop-downs, text fields, pane titles, table headers and table
 rows (27px pitch) all measure at least 24px high. Each limitation above is a recorded gap
 with a retained test in the audit behind this statement.
 ```
 
 Do not use "fully accessible", "WCAG 2.2 AA compliant", or "screen-reader
-friendly" until the remaining known limitation is fixed: with only partial
-language hints to screen readers, a blanket compliance claim would be
-false.
+friendly": the audit is headless tree evidence, and the native
+screen-reader pass (Windows Narrator, issue #92) is still pending, so a
+blanket compliance claim would go beyond what is proven.
 
 ## Follow-up slices this audit asks for
 
@@ -601,9 +608,11 @@ false.
    the `/` shortcut to "no text field focused" or make it configurable (A-10):
    **done by scoping** on the dashboard (explicit last-frame guard; the
    Settings toggle alternative was rejected, see #91).
-8. **Language property** (A-11, in issue #74): **partially done.** App-created
-   nodes (rows, meters, headers, titles, alerts) carry the active BCP-47
-   tag; egui's own widgets cannot until egui sets the property upstream.
+8. **Language property** (A-11, in issue #74): **done at the tree level**
+   (issue #91). App-created nodes carry the active BCP-47 tag, and
+   `AccessKitLanguagePlugin`'s output-hook post-pass tags every remaining
+   node (root and egui built-ins). Native Narrator voice verification is
+   issue #92.
 9. **Pointer target size** (A-12, issue #73): **done.** One constant
    (`INTERACTIVE_MIN_H`, 24px) floors the widget height and `row_h`;
    controls, titles, headers and rows measure at least 24px (pitch 27px

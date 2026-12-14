@@ -1814,6 +1814,51 @@ fn a11y_custom_nodes_carry_the_ui_language() {
     );
 }
 
+/// Finding A-11 (resolved at the tree level, issue #91): egui 0.37's
+/// AccessKit adapter never sets `language`, so an output-hook post-pass
+/// (`AccessKitLanguagePlugin` in l10n.rs) tags every node in the update —
+/// the root, egui's own built-in widgets (buttons, fields, menus) and the
+/// nodes this app creates itself — with the active BCP-47 tag, for each of
+/// the three shipped locales. Spoken-voice verification on a native
+/// screen reader is issue #92, not this tree dump.
+#[test]
+fn a11y_every_node_carries_the_ui_language() {
+    for loc in Locale::ALL {
+        let mut w = Walk::new();
+        let mut app = dashboard();
+        app.cfg.language = loc.id().to_string();
+        let f = w.settle(&mut app, (960.0, 1000.0));
+        assert!(!f.nodes.is_empty(), "{loc}: the tree must not be empty");
+        let root_id = egui::accesskit_root_id().accesskit_id();
+        let root = f
+            .nodes
+            .iter()
+            .find(|n| n.id == root_id)
+            .unwrap_or_else(|| panic!("{loc}: the tree root must be present"));
+        assert_eq!(
+            root.language.as_deref(),
+            Some(loc.id()),
+            "{loc}: the root node must carry the UI language: {root:?}"
+        );
+        let untagged: Vec<String> = f
+            .nodes
+            .iter()
+            .filter(|n| n.language.as_deref() != Some(loc.id()))
+            .map(|n| format!("{:?} name={:?} language={:?}", n.role, n.name(), n.language))
+            .collect();
+        assert!(
+            untagged.is_empty(),
+            "{loc}: every node must carry the UI language, untagged: {untagged:?}"
+        );
+        assert!(
+            f.nodes
+                .iter()
+                .any(|n| n.role == egui::Role::Button && n.language.as_deref() == Some(loc.id())),
+            "{loc}: built-in Button nodes must carry the UI language"
+        );
+    }
+}
+
 /// Finding A-10 (resolved for the dashboard): the `/` shortcut focuses
 /// the filter only when no text field holds focus. While typing in the
 /// filter itself, `/` stays a character. A platform delivers a typed
