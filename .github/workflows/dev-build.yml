@@ -1,0 +1,408 @@
+name: dev-build
+
+# Rolling Dev builds for the opt-in Dev update channel (#132, GitHub build
+# only). Manual dispatch plus one nightly schedule — deliberately NOT per
+# push: the self-hosted test queue already waits ~1h at peak and the
+# Windows/macOS builds are the long jobs, and same-day dogfooding does not
+# need a build per commit.
+#
+# What a run publishes: the fixed `dev` prerelease's client asset set, built
+# from main with the release recipes (deploy/cross-build-windows.sh on a
+# hosted runner exactly as windows-build.yml, deploy/mac/package.sh on a
+# hosted Mac exactly as macos-gui.yml). No agent tarballs, no MSIX/Signing:
+# Dev is the desktop client only, and its assets carry the same unsigned
+# posture as release assets (docs/SIGNING.md). The updater on the Dev
+# channel discovers the build from ebbtop-dev-version.txt under the `dev`
+# tag, downloads via releases/download/dev/<asset>, and verifies against
+# the dev release's SHA256SUMS exactly as stable downloads do.
+#
+# Version stamp: <next-stable>-dev.<counter>, where the counter is this
+# workflow's run_number. Rationale: run_number strictly increases by one
+# for every run of THIS workflow (manual dispatches included; gaps are
+# fine, monotonicity is the only property the ordering needs), so no extra
+# state or repository write is needed to mint the next stamp. Reset
+# caveat, stated plainly: run_number is per-workflow-definition. If this
+# workflow is ever deleted and recreated (or its identity otherwise
+# resets), the counter starts again at 1 and early stamps will compare
+# OLDER than the last pre-reset stamp; clients' downgrade protection then
+# refuses them until the counter passes the old stamp. Recovery is to
+# bump the base (a new next-stable) or wait it out — the refusal is the
+# designed behaviour, not a stall bug.
+#
+# <next-stable> derivation: the Cargo workspace version is the newest
+# stable that has shipped OR the unreleased next one, and the stamp job
+# tells them apart by whether tag v<version> already exists. Tagged
+# (0.5.3 today) -> next is the patch bump (0.5.4-dev.N); untagged -> the
+# Cargo version itself is the unreleased base (0.5.4-dev.N). Either way
+# the stamp sorts after its base and before the next stable under the
+# dotted-numeric compare (pinned in ebbtop-core's update tests).
+#
+# The stamp is applied in each build job's CI checkout only (Cargo.toml
+# first version line + the three workspace entries in Cargo.lock, so the
+# recipes' --locked builds accept it). Nothing is committed back: the
+# tree on main always says the stable version.
+#
+# Publish atomicity, the chosen trade: there is no multi-asset atomic
+# swap on GitHub releases, so the publish job uploads payloads, BUILD and
+# SHA256SUMS first (gh release upload --clobber) and ebbtop-dev-version.txt
+# LAST, in a separate upload. Clients discover a new Dev version only from
+# that file, so until it flips they keep seeing the previous stamp; a
+# client mid-download from an earlier check can at worst fetch a mixed
+# set, whose SHA256SUMS verification fails safely (nothing is installed
+# from unverified bytes) and retries on the next check. The first publish
+# creates the `dev` prerelease; later publishes replace its assets in
+# place (the tag stays where first created — BUILD and the version asset
+# carry the real commit, not the tag).
+#
+# Gate: the publish job needs stamp + test + both builds. A build or the
+# workspace test suite failing leaves the previous Dev set untouched —
+# staging happens in the publish job from artifacts, and no upload runs
+# unless every need succeeded.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Nightly 03:23 UTC (odd minute on purpose; avoids the top-of-hour
+    # crowd). Schedules run from the default branch (main).
+    - cron: "23 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ebbtop-dev-build
+  cancel-in-progress: false
+
+env:
+  # Pinned toolchain, copied from windows-build.yml — keep the two in sync
+  # (same release, archive and digest as deploy/cross-build-windows.sh).
+  LLVM_MINGW_RELEASE: "20261020"
+  LLVM_MINGW_ARCHIVE: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz
+  LLVM_MINGW_SHA256: 55064b60b991a1e1e8090b8c2f84e82b22cfe5903d12c159d65064cf5e8ae335
+
+jobs:
+  stamp:
+    name: Stamp the Dev version for this run
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      dev_version: ${{ steps.stamp.outputs.dev_version }}
+      next_stable: ${{ steps.stamp.outputs.next_stable }}
+      commit: ${{ steps.stamp.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Derive <next-stable>-dev.<run_number>
+        id: stamp
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Dev means rolling main. Schedules already run on main; a manual
+          # dispatch from any other ref is refused instead of quietly
+          # publishing a side branch into the fixed dev prerelease.
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || {
+            echo "::error::dev builds run from main only (this run is $GITHUB_REF)"; exit 1; }
+          commit="$(git rev-parse HEAD)"
+          base="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::workspace version '$base' is not a plain X.Y.Z stable"; exit 1; }
+          # Tagged Cargo version -> it already shipped, so the next stable
+          # is its patch bump. Untagged -> it IS the unreleased next base.
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$base" >/dev/null 2>&1; then
+            IFS=. read -r major minor patch <<< "$base"
+            next="$major.$minor.$((patch + 1))"
+          else
+            next="$base"
+          fi
+          dev_version="$next-dev.$GITHUB_RUN_NUMBER"
+          echo "dev_version=$dev_version" >> "$GITHUB_OUTPUT"
+          echo "next_stable=$next" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "dev stamp: $dev_version at $commit (base $base)"
+
+  test:
+    name: Workspace tests (the publish gate)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain report
+        run: |
+          rustc --version
+          cargo --version
+
+      # The existing workspace gate, on a hosted runner so the nightly
+      # never queues behind the self-hosted ebbtop-ci slot. Deliberately
+      # NOT stamped: tests validate the committed tree exactly as ci.yml
+      # runs it; the Dev stamp is packaging metadata applied only in the
+      # two build jobs below.
+      - name: Test (core, agent, gui)
+        run: cargo test --locked --workspace
+
+  windows:
+    name: Windows dev build (hosted runner)
+    needs: stamp
+    # GitHub-hosted, same provenance rule as windows-build.yml (a Dev asset
+    # must be built the same way a release asset is).
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Stamp the Dev version (this checkout only)
+        shell: bash
+        env:
+          DEV_VERSION: ${{ needs.stamp.outputs.dev_version }}
+          EXPECTED_COMMIT: ${{ needs.stamp.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          python3 - "$DEV_VERSION" <<'PY'
+          import re, sys, pathlib
+          version = sys.argv[1]
+          toml = pathlib.Path("Cargo.toml")
+          text, n = re.subn(r'^version = "[^"]*"', f'version = "{version}"', toml.read_text(), count=1, flags=re.M)
+          assert n == 1, "workspace version line not found in Cargo.toml"
+          toml.write_text(text)
+          lock = pathlib.Path("Cargo.lock")
+          text, n = re.subn(r'(name = "ebbtop-(?:core|gui|agent)"\nversion = )"[^"]*"', r'\1"' + version + '"', lock.read_text())
+          assert n == 3, f"expected 3 workspace lock entries, stamped {n}"
+          lock.write_text(text)
+          PY
+          grep -m1 '^version' Cargo.toml
+          cargo metadata --locked --no-deps --format-version 1 >/dev/null
+
+      - name: Install the pinned llvm-mingw toolchain
+        run: |
+          set -euo pipefail
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_RELEASE}/${LLVM_MINGW_ARCHIVE}"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm-mingw.tar.xz" "$url"
+          echo "${LLVM_MINGW_SHA256}  $RUNNER_TEMP/llvm-mingw.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP/llvm-mingw" --strip-components=1
+          "$RUNNER_TEMP/llvm-mingw/bin/llvm-windres" --version
+          "$RUNNER_TEMP/llvm-mingw/bin/x86_64-w64-mingw32-clang" --version
+
+      - name: Bundle packager regression (includes negative controls)
+        run: bash deploy/windows/test-bundle.sh
+
+      # Note: the stamped tree is dirty, so the BUILD cross-build writes
+      # into dist/ is marked -dirty and is NOT published; the publish job
+      # writes the canonical dev BUILD (full commit SHA) itself.
+      - name: Build, verify VERSIONINFO and package
+        env:
+          EBBTOP_LLVM_MINGW_BIN: ${{ runner.temp }}/llvm-mingw/bin
+        run: bash deploy/cross-build-windows.sh
+
+      - name: Upload the Windows dev assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebbtop-dev-windows
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/ebbtop.exe
+            dist/ebbtop-probe.exe
+            dist/install.ps1
+            dist/setup.ps1
+            dist/LICENSE-OFL.txt
+            dist/THIRD-PARTY-NOTICES
+            dist/EbbTop-Windows-x64.zip
+
+  macos:
+    name: macOS dev build (hosted runner)
+    needs: stamp
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Host identity
+        run: |
+          uname -a
+          sw_vers
+          echo "arch: $(uname -m)"
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::this job must run on native arm64, not $(uname -m)"
+            exit 1
+          fi
+
+      - name: Stamp the Dev version (this checkout only)
+        shell: bash
+        env:
+          DEV_VERSION: ${{ needs.stamp.outputs.dev_version }}
+          EXPECTED_COMMIT: ${{ needs.stamp.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          python3 - "$DEV_VERSION" <<'PY'
+          import re, sys, pathlib
+          version = sys.argv[1]
+          toml = pathlib.Path("Cargo.toml")
+          text, n = re.subn(r'^version = "[^"]*"', f'version = "{version}"', toml.read_text(), count=1, flags=re.M)
+          assert n == 1, "workspace version line not found in Cargo.toml"
+          toml.write_text(text)
+          lock = pathlib.Path("Cargo.lock")
+          text, n = re.subn(r'(name = "ebbtop-(?:core|gui|agent)"\nversion = )"[^"]*"', r'\1"' + version + '"', lock.read_text())
+          assert n == 3, f"expected 3 workspace lock entries, stamped {n}"
+          lock.write_text(text)
+          PY
+          grep -m1 '^version' Cargo.toml
+          cargo metadata --locked --no-deps --format-version 1 >/dev/null
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Package the bundle and the release zip
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/build/ebbtop --remap-path-prefix=$(rustc --print sysroot)=/rust"
+          bash deploy/mac/package.sh
+
+      - name: Upload the macOS dev asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebbtop-dev-macos
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/EbbTop.app.zip
+            dist/EbbTop.app.zip.sha256
+
+  publish:
+    name: Replace the fixed dev prerelease assets
+    needs: [stamp, test, windows, macos]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      # The only job that writes a release, scoped to this job.
+      contents: write
+    steps:
+      - name: Fetch the built assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ebbtop-dev-windows
+          path: dl-windows
+
+      - name: Fetch the macOS asset
+        uses: actions/download-artifact@v4
+        with:
+          name: ebbtop-dev-macos
+          path: dl-macos
+
+      # Stage the exact published set, write the canonical BUILD and the
+      # SHA256SUMS over the payload bytes, and prove the sums against the
+      # staged files before anything is uploaded. BUILD follows the
+      # release convention (deploy/cross-build-windows.sh writes
+      # "version <v>" / "commit <sha>"; deploy/release/required_assets.py
+      # reads the same two keys) with the FULL commit SHA, because support
+      # reports cite it. ebbtop-dev-version.txt is metadata like BUILD:
+      # published, but not a SHA256SUMS line.
+      - name: Stage the dev asset set and prove its checksums
+        shell: bash
+        env:
+          DEV_VERSION: ${{ needs.stamp.outputs.dev_version }}
+          COMMIT: ${{ needs.stamp.outputs.commit }}
+        run: |
+          set -euo pipefail
+          stage="dist-dev"
+          mkdir -p "$stage"
+          pick() { find "$1" -name "$2" -type f | head -n 1; }
+          for f in ebbtop.exe ebbtop-probe.exe install.ps1 setup.ps1 \
+                   LICENSE-OFL.txt THIRD-PARTY-NOTICES EbbTop-Windows-x64.zip; do
+            src="$(pick dl-windows "$f")"
+            [[ -n "$src" ]] || { echo "::error::windows artifact is missing $f"; exit 1; }
+            cp "$src" "$stage/$f"
+          done
+          src="$(pick dl-macos EbbTop.app.zip)"
+          [[ -n "$src" ]] || { echo "::error::macos artifact is missing EbbTop.app.zip"; exit 1; }
+          cp "$src" "$stage/EbbTop.app.zip"
+          printf 'version %s\ncommit %s\n' "$DEV_VERSION" "$COMMIT" > "$stage/BUILD"
+          printf '%s\n' "$DEV_VERSION" > "$stage/ebbtop-dev-version.txt"
+          payload=(ebbtop.exe ebbtop-probe.exe EbbTop-Windows-x64.zip \
+                   install.ps1 setup.ps1 LICENSE-OFL.txt THIRD-PARTY-NOTICES \
+                   EbbTop.app.zip)
+          (cd "$stage" && sha256sum "${payload[@]}" > SHA256SUMS \
+            && sha256sum --strict -c SHA256SUMS)
+          cat "$stage/BUILD" "$stage/SHA256SUMS"
+
+      # Create-or-update the fixed dev prerelease. Payloads, BUILD and
+      # SHA256SUMS upload first (replacing in place on later runs); the
+      # version asset uploads LAST in its own command — see the header for
+      # why that ordering is the atomicity story.
+      - name: Publish to the fixed dev prerelease (version asset last)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEV_VERSION: ${{ needs.stamp.outputs.dev_version }}
+          COMMIT: ${{ needs.stamp.outputs.commit }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          stage="dist-dev"
+          if gh release view dev --repo "$repo" >/dev/null 2>&1; then
+            echo "dev prerelease exists; replacing its assets"
+          else
+            gh release create dev --repo "$repo" \
+              --prerelease --target "$COMMIT" \
+              --title "Dev — rolling main (unstable)" \
+              --notes "Rolling main builds for the opt-in Dev update channel (#132). Unstable: may break, and may be replaced at any time. Unsigned like release assets; verify downloads against SHA256SUMS. The version asset (ebbtop-dev-version.txt) is replaced last on every publish."
+          fi
+          gh release upload dev --repo "$repo" --clobber \
+            "$stage/ebbtop.exe" \
+            "$stage/ebbtop-probe.exe" \
+            "$stage/EbbTop-Windows-x64.zip" \
+            "$stage/install.ps1" \
+            "$stage/setup.ps1" \
+            "$stage/LICENSE-OFL.txt" \
+            "$stage/THIRD-PARTY-NOTICES" \
+            "$stage/EbbTop.app.zip" \
+            "$stage/BUILD" \
+            "$stage/SHA256SUMS"
+          # LAST: clients only discover the new stamp from this file.
+          gh release upload dev --repo "$repo" --clobber \
+            "$stage/ebbtop-dev-version.txt"
+          echo "published $DEV_VERSION at $COMMIT"
+
+      - name: Read back the version asset and checksums from their public URLs
+        shell: bash
+        env:
+          DEV_VERSION: ${{ needs.stamp.outputs.dev_version }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/dev"
+          got=""
+          for _ in 1 2 3 4 5; do
+            got="$(curl -fsSL "$base/ebbtop-dev-version.txt" 2>/dev/null || true)"
+            [[ "$(printf '%s' "$got" | tr -d '[:space:]')" == "$DEV_VERSION" ]] && break
+            sleep 10
+          done
+          [[ "$(printf '%s' "$got" | tr -d '[:space:]')" == "$DEV_VERSION" ]] || {
+            echo "::error::public ebbtop-dev-version.txt reads '$got', expected $DEV_VERSION"; exit 1; }
+          curl -fsSL -o /tmp/dev-SHA256SUMS "$base/SHA256SUMS"
+          cmp /tmp/dev-SHA256SUMS dist-dev/SHA256SUMS
+          echo "readback OK: $DEV_VERSION"
+
+      - name: Summarize
+        shell: bash
+        env:
+          DEV_VERSION: ${{ needs.stamp.outputs.dev_version }}
+          COMMIT: ${{ needs.stamp.outputs.commit }}
+        run: |
+          {
+            echo "### Dev build published"
+            echo ""
+            echo "- version: \`$DEV_VERSION\`"
+            echo "- commit: \`$COMMIT\`"
+            echo "- assets replaced in place under the fixed \`dev\` prerelease; version asset uploaded last"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -213,6 +213,48 @@ mod tests {
         assert_eq!(compare_versions("0.3.0-beta", "0.3.0"), Ordering::Equal);
     }
 
+    /// Dev-channel stamps (`#132`): `<next-stable>-dev.<counter>` parses to
+    /// the base components plus the counter because each `.`-separated part
+    /// contributes its leading digit run (`"1-dev"` -> `1`). The counter is
+    /// therefore a real trailing component: it orders `dev.N < dev.N+1`, and
+    /// any `dev.N` with `N > 0` compares newer than the stable base it was
+    /// built toward (`0.5.1-dev.42 > 0.5.1`), while still comparing older
+    /// than the next stable. The beta pin above is unaffected: a suffix with
+    /// no dotted counter adds no component.
+    #[test]
+    fn dev_stamp_parses_counter_and_orders_after_its_base() {
+        assert_eq!(parse_version("0.5.1-dev.42"), vec![0, 5, 1, 42]);
+        assert_eq!(parse_version("v0.5.1-dev.42"), vec![0, 5, 1, 42]);
+        // Counter ordering, both directions and equality.
+        assert_eq!(
+            compare_versions("0.5.1-dev.41", "0.5.1-dev.42"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("0.5.1-dev.42", "0.5.1-dev.41"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("0.5.1-dev.42", "0.5.1-dev.42"),
+            Ordering::Equal
+        );
+        // A dev build is newer than the stable base it targets, so a stable
+        // client is offered it and the plain compare never offers the base
+        // stable back to the dev build (the `#132` migration offer is a
+        // gui-level rule on bases, not this compare).
+        assert_eq!(compare_versions("0.5.1-dev.42", "0.5.1"), Ordering::Greater);
+        assert!(is_update_available("0.5.1", "0.5.1-dev.42"));
+        assert!(!is_update_available("0.5.1-dev.42", "0.5.1"));
+        // ...but older than the next stable release.
+        assert_eq!(compare_versions("0.5.1-dev.42", "0.5.2"), Ordering::Less);
+        assert!(is_update_available("0.5.1-dev.42", "0.5.2"));
+        // Counter 0 adds nothing over the base; the dev workflow counter is
+        // a workflow run number, which starts at 1, so this is unreachable
+        // in practice and pinned only to state the compare honestly.
+        assert_eq!(parse_version("0.5.1-dev.0"), vec![0, 5, 1, 0]);
+        assert_eq!(compare_versions("0.5.1-dev.0", "0.5.1"), Ordering::Equal);
+    }
+
     #[test]
     fn sha256sums_text_and_binary_forms_parse() {
         let text = "abc123  ebbtop.exe\ndef456 *EbbTop.app.zip\n\n";
