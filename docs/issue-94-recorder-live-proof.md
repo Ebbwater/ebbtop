@@ -19,6 +19,9 @@ tests already existed in tree; this doc is the live evidence.
   run used scratch output files; the one server smoke test used loopback
   `127.0.0.1:45999`, `EBBTOP_STATE_DIR` under the scratch dir, and
   discovery disabled, and was stopped afterwards (port verified free).
+- **PID-reuse addendum** (branch `impl/pidreuse-live-proof`, base
+  `417c9a5`): 2026-12-14, 06:11–06:12 UTC, same machine, release
+  binary rebuilt from `417c9a5`. PID reuse is now forced live — see §7.
 
 ## 1. Inventory: what the recorder is
 
@@ -258,11 +261,12 @@ for a coordinator decision rather than pinned by a test.
 
 ## 6. Limitations & what was NOT proven live
 
-- **PID reuse:** not forced live (pid_max 4 194 304; sequential
-  allocation makes same-pid reuse impractical to arrange here). Logic
-  is unit-proven (`pid_reuse_identities_stay_separate`) and D2 shows
-  distinct identities for distinct incarnations, but a same-pid/
-  new-start live capture remains undone.
+- **PID reuse:** **forced live since this addendum** — same pid, new
+  start time, two separate identities in the output file (§7). The
+  reason it was previously left unit-proven only (pid_max 4 194 304 and
+  sequential allocation) is sidestepped by a private PID namespace plus
+  `/proc/sys/kernel/ns_last_pid`; `pid_reuse_identities_stay_separate`
+  stays as the regression pin.
 - **Retention caps / eviction:** extrapolated only (§4); reaching
   16 MiB live would take hours. Unit tests cover both caps, eviction
   order and rewrite throttling.
@@ -297,6 +301,141 @@ blindness, tie-breaking, self-recording, and the #56 privacy
 (token access/deletion) questions. A GUI slice should be filed on ship
 per #94 — that filing is the coordinator's, not done here.
 
+## 7. PID reuse — forced live (same pid, new start time)
+
+Closes the last §6 gap: a **real** same-pid reuse captured by the
+recorder, not a unit test.
+
+**Method that worked.** A private PID namespace with the recorder
+running *inside* it (so it sees exactly those pids), plus
+`/proc/sys/kernel/ns_last_pid` written to `N-1` so the next fork lands
+on pid `N`. Unprivileged namespaces are refused on this host
+(`unshare --user --map-root-user` → `write failed /proc/self/uid_map:
+Operation not permitted`; bare `unshare --pid` → `unshare failed:
+Operation not permitted`), but passwordless `sudo` is available, so the
+run used `sudo unshare --pid --fork --mount-proc`. Neither fallback
+(pid_max wrap, a `clone(CLONE_NEWPID)` helper) was needed.
+`ns_last_pid` is per-PID-namespace: the host's value read 1999311
+before and 2012507 after the run (ordinary host growth, not reset to
+3999), so nothing outside the namespace was disturbed.
+
+Scratch dir `/tmp/opencode/ebb94-pidreuse/` (not committed): `burner.c`
+(one busy-loop source compiled under two names so `comm` differs —
+`ebb94reuseA`, 1 thread; `ebb94reuseB`, 4 threads), `run-in-ns.sh`,
+`analyze.py`, and the output file `reuse.jsonl`.
+
+```sh
+gcc -O2 -o ebb94reuseA burner.c -lpthread
+gcc -O2 -o ebb94reuseB burner.c -lpthread
+sudo unshare --pid --fork --mount-proc bash -c \
+  'REC=<repo>/target/release/ebbtop-agent N=4000 SECS=24 bash run-in-ns.sh'
+sudo python3 analyze.py reuse.jsonl A.stat B.stat
+```
+
+`run-in-ns.sh` starts the recorder (24 s window), forces pid 4000 for
+the 1-thread burner, kills it and **reaps** it (an unreaped zombie
+would keep the pid allocated and no reuse could happen), forces pid
+4000 again for the 4-thread burner, then lets the recorder finish.
+Field 22 of `/proc/<pid>/stat` is read right after each fork. Both
+placements landed on the first attempt.
+
+Run log (verbatim, UTC):
+
+```
+== PID-reuse live proof, private PID namespace ==
+namespace init pid=1  forced pid N=4000  recorder=/home/kyler/workspace/ebbtop-pidreuse-round5/target/release/ebbtop-agent  out=/tmp/opencode/ebb94-pidreuse/reuse.jsonl  secs=24
+[06:11:15.759] recorder started, ns_pid=3
+[06:11:17.766] -- incarnation A --
+  placed /tmp/opencode/ebb94-pidreuse/ebb94reuseA on pid 4000 (ns_last_pid forced to 3999, attempt 1)
+[06:11:17.788] LIVE incarnation A: pid=4000 start_ticks=10901089 comm=ebb94reuseA threads=1
+[06:11:22.795] incarnation A killed+reaped; /proc/4000 present? no
+[06:11:23.802] -- incarnation B --
+  placed /tmp/opencode/ebb94-pidreuse/ebb94reuseB on pid 4000 (ns_last_pid forced to 3999, attempt 1)
+[06:11:23.830] LIVE incarnation B: pid=4000 start_ticks=10901693 comm=ebb94reuseB threads=4
+[06:11:28.838] incarnation B killed+reaped; /proc/4000 present? no
+[06:11:28.842] waiting for recorder to finish its window
+[06:11:39.767] recorder exited rc=0
+A_PID=4000 A_START=10901089 A_COMM=ebb94reuseA
+B_PID=4000 B_START=10901693 B_COMM=ebb94reuseB
+```
+
+Recorder summary line:
+
+```
+{"ticks":24,"records":8,"bytes":1507,"pass_us_avg":153,"pass_us_max":223,"flush_us_avg":13,"flush_us_max":45,"rewrites":1,"peak_pid":4000,"peak_start_ticks":10901693,"peak_delta_ticks":400,"peak_elapsed_ms":1000}
+```
+
+`reuse.jsonl` in full (8 records, mode `0600`, 1507 B) — one pid, two
+start times, two comms:
+
+```
+{"ts_ms":1797228679759,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901089,"comm":"ebb94reuseA","workload":"opencode.service","cpu_ticks":199,"rss_kb":1684}
+{"ts_ms":1797228680759,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901089,"comm":"ebb94reuseA","workload":"opencode.service","cpu_ticks":299,"rss_kb":1684}
+{"ts_ms":1797228681760,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901089,"comm":"ebb94reuseA","workload":"opencode.service","cpu_ticks":399,"rss_kb":1684}
+{"ts_ms":1797228682760,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901089,"comm":"ebb94reuseA","workload":"opencode.service","cpu_ticks":499,"rss_kb":1684}
+{"ts_ms":1797228685761,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901693,"comm":"ebb94reuseB","workload":"opencode.service","cpu_ticks":782,"rss_kb":1908}
+{"ts_ms":1797228686761,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901693,"comm":"ebb94reuseB","workload":"opencode.service","cpu_ticks":1182,"rss_kb":1908}
+{"ts_ms":1797228687761,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901693,"comm":"ebb94reuseB","workload":"opencode.service","cpu_ticks":1582,"rss_kb":1908}
+{"ts_ms":1797228688762,"boot_id":"53259ef7-5d34-4421-951a-0337396d83f4","pid":4000,"start_ticks":10901693,"comm":"ebb94reuseB","workload":"opencode.service","cpu_ticks":1982,"rss_kb":1908}
+```
+
+Offline analysis of that file alone (`analyze.py`, no recorder code
+used to read it back):
+
+```
+file=reuse.jsonl mode=0o600 bytes=1507 records=8
+record_fields=['boot_id', 'comm', 'cpu_ticks', 'pid', 'rss_kb', 'start_ticks', 'ts_ms', 'workload']
+pids_with_more_than_one_start_ticks=[4000]
+
+=== recycled pid 4000: 8 records, 2 distinct start_ticks ===
+  identity pid=4000 start_ticks=10901089 n=4 comm=['ebb94reuseA'] workload=['opencode.service'] cpu_first=199 cpu_last=499 cpu_monotonic=True ts_first=1797228679759 ts_last=1797228682760 peak_delta_ticks=100 peak_elapsed_ms=1000 rss_kb_first=1684 rss_kb_last=1684
+  identity pid=4000 start_ticks=10901693 n=4 comm=['ebb94reuseB'] workload=['opencode.service'] cpu_first=782 cpu_last=1982 cpu_monotonic=True ts_first=1797228685761 ts_last=1797228688762 peak_delta_ticks=400 peak_elapsed_ms=1000 rss_kb_first=1908 rss_kb_last=1908
+-- pid-only grouping (what a pid-keyed recorder would produce) --
+  pid_only pid=4000 n=8 comms=['ebb94reuseA', 'ebb94reuseB'] cpu_monotonic=True cpu_series=[199, 299, 399, 499, 782, 1182, 1582, 1982] peak_delta_ticks=400 peak_elapsed_ms=1000
+-- cross-incarnation pair that exists ONLY in a pid-keyed view --
+  last record of start_ticks=10901089 (comm=ebb94reuseA, ts_ms=1797228682760, cpu_ticks=499)
+  first record of start_ticks=10901693 (comm=ebb94reuseB, ts_ms=1797228685761, cpu_ticks=782)
+  fabricated delta=283 ticks over elapsed=3001 ms (94.3 % of one core) — measured across two different processes
+-- live cross-check (/proc/<pid>/stat field 22 right after fork) --
+  live A: pid=4000 start_ticks=10901089 comm=ebb94reuseA
+  live B: pid=4000 start_ticks=10901693 comm=ebb94reuseB
+  same_pid=True different_start_ticks=True
+  file start_ticks for pid 4000: [10901089, 10901693]
+  live starts present in file: A=True B=True
+```
+
+**What this shows.** One pid (4000), two start times (10901089 /
+10901693), two identities in the file — each with a single comm, its
+own monotonic `cpu_ticks` series and its own peak (100 ticks/1000 ms ≈
+1 core for the 1-thread incarnation, 400 ticks/1000 ms ≈ 4 cores for the
+4-thread one). The live `/proc/4000/stat` start times captured right
+after each fork are exactly the two `start_ticks` values in the file, so
+the identities are the real kernel incarnations, not a recording
+artefact. The recorder's own summary named `peak_start_ticks=10901693`
+— it blamed the *second* incarnation, which is the one that actually
+burned 4 cores; a pid-only key would have had to answer "pid 4000" and
+nothing more. The recycled pid inherited no blame: no record of A
+carries B's comm or B's CPU rate, and no record of B carries A's.
+
+**What a pid-keyed reader would have got wrong** (computed from the same
+file; the recorder itself never keys on pid alone): 8 records merged
+into one "identity" with two comms, plus a fabricated sample pair —
+A's last sample (cpu 499 @ 1797228682760) against B's first
+(cpu 782 @ 1797228685761) — a 283-tick delta over 3001 ms (94.3 % of a
+core) that no single process was ever measured across.
+
+**Caveats, stated as far as measured.** The reuse was *forced*
+(namespace + `ns_last_pid`), not naturally occurring; the kernel path
+exercised is nonetheless the real one (pid freed on reap, reallocated
+to a new process with a new start time). Each incarnation holds 4
+records — it lived 5 s and first sight only primes. The two start times
+differ by 604 ticks (~6 s); a reuse within the same clock tick (10 ms)
+would share `start_ticks` and merge, and that case was not exercised
+here or in the unit test. The recorder ran as root inside the namespace
+and the file is root-owned `0600`; `pass_us_avg` 153 µs reflects a
+~4-pid `/proc` walk and is not comparable with the §4 host figures.
+One run, one pid.
+
 ---
 
 ## DRAFT FOR COORDINATOR — comment text for issue #56 (not posted)
@@ -319,9 +458,9 @@ per #94 — that filing is the coordinator's, not done here.
 > - **Repeats:** process-restart incarnations stayed separate
 >   identities; a 0.3 s job is unsampled by design (prime-on-first-
 >   sight — sub-second spikes are blind spots); SIGTERM mid-record
->   left a valid partial JSONL with the burner on top. PID reuse and
->   the retention caps are unit-proven (9 recorder tests green), not
->   forced live — 16 MiB is ~3–4 h away at measured rates, so the 1 h
+>   left a valid partial JSONL with the burner on top. The retention
+>   caps are unit-proven (9 recorder tests green), not forced live —
+>   16 MiB is ~3–4 h away at measured rates, so the 1 h
 >   span cap binds first unless ≥~25 processes are ≥0.5 % CPU
 >   sustained (contrary to the prototype header's assumption).
 > - **Cost (1 Hz):** sampler+flush 4.3–4.9 ms/tick ≈ 0.43–0.49 % of one
@@ -339,5 +478,13 @@ per #94 — that filing is the coordinator's, not done here.
 > **Recommendation: ship to a GUI read-path slice; revise the items
 > above before any user-facing release.** Full method, commands and
 > numbers: `docs/issue-94-recorder-live-proof.md`.
+>
+> **PID-reuse live addendum:** real same-PID reuse forced live in a private
+> PID namespace (`sudo unshare --pid --fork --mount-proc` +
+> `/proc/sys/kernel/ns_last_pid`), recorder inside it: pid 4000 held a
+> 1-thread burner, was reaped, then a 4-thread burner with another comm.
+> The file keeps two identities — `start_ticks=10901089 comm=ebb94reuseA`
+> (peak 100 ticks/s) and `start_ticks=10901693 comm=ebb94reuseB` (peak 400
+> ticks/s) — matching the live `/proc/4000/stat` start times. Details: §7.
 
 <!-- coordinator: post the block above (without this marker) on #56 if accepted -->
