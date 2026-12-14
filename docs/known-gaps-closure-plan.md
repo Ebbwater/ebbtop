@@ -608,3 +608,16 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   Still owner-pending from round 3: W2 site branch merge, key
   backup/passphrase, SIGNING.md stale store-trigger paragraphs (flagged
   by SA4 runbook §6; fix at next docs pass).
+- 2026-12-14: **#132 Dev channel implemented, published, and closed.** The
+  round-4 subagent died on a server error after 2 commits; coordinator
+  verified its partial work (gate green: core update 14, gui update 50,
+  l10n 31, store-feature check, fmt, clippy), finished the remaining
+  workflow commit (`19ad166`) and README/Beta-reservation docs (`8860c70`),
+  merged (`1aba192`), re-ran the full gate (core 149 / gui 382 / agent 271,
+  fmt+clippy clean), pushed, and dispatched the first `dev-build`
+  (run 49223835202: stamp ✓, workspace tests ✓, Windows ✓, macOS ✓,
+  publish ✓). Public `dev` prerelease verified: version asset
+  `0.5.4-dev.1`, 11 assets, sums cover all. Issue #132 closed with evidence
+  (issuecomment-7689378856). Nightly schedule is now live (03:23 UTC).
+  Remaining operator check: a real client opted into Dev being offered the
+  build (the opt-in itself).
