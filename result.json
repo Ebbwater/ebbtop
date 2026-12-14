@@ -1,0 +1,10 @@
+{
+  "commit": "07942306bf5ebd6f642c66761fc68924220e072e",
+  "msix_sha256": "1ada16f4dd9a365a76956fca6e2034a824d570ba63e465bee27b0195eca5d215",
+  "outcome": "ACCEPTED",
+  "product": "9PJJXH1SBQ23",
+  "recorded_at": "",
+  "schema": "ebbtop.store.result/1",
+  "status": "Published",
+  "tag": "v0.5.3"
+}
