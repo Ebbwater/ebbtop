@@ -1005,6 +1005,122 @@ strings! {
         "SIL 开放字体许可证 1.1（全文）",
         "SIL 開放字型授權 1.1（全文）"
     ),
+
+    // ---- Spike observations (#137) ---------------------------------------
+    // The status-bar entry and its on-demand panel. Every number, process
+    // name and workload key is painted verbatim; these are the fixed words.
+    BtnSpikes => ("Spikes", "尖峰", "尖峰"),
+    SpikeHover => (
+        "recorded CPU observations for this host (operator token only)",
+        "此主机记录的 CPU 观测（仅限操作员令牌）",
+        "此主機記錄的 CPU 觀測（僅限操作員權杖）"
+    ),
+    SpikeTitle => ("Spike observations", "尖峰观测", "尖峰觀測"),
+    SpikeQuerying => ("querying the host…", "正在查询主机…", "正在查詢主機…"),
+    SpikeRefresh => ("Refresh", "刷新", "重新整理"),
+    SpikeClose => ("Close", "关闭", "關閉"),
+    SpikeReadOnly => (
+        "observations need the operator token for this host",
+        "观测需要此主机的操作员令牌",
+        "觀測需要此主機的操作員權杖"
+    ),
+    SpikeUnsupported => (
+        "this agent does not support spike observations",
+        "此代理不支持尖峰观测",
+        "此代理程式不支援尖峰觀測"
+    ),
+    SpikeUnsupportedHint => (
+        "update the agent to read its observations",
+        "更新代理以读取其观测",
+        "更新代理程式以讀取其觀測"
+    ),
+    SpikeFailed => ("observations query failed: {}", "观测查询失败：{}", "觀測查詢失敗：{}"),
+    SpikeRecording => ("recording {}", "记录 {}", "記錄 {}"),
+    SpikeRecordingOn => ("on", "开启", "開啟"),
+    SpikeRecordingOff => ("off", "关闭", "關閉"),
+    SpikeBounds => (
+        "retained up to {} span and {} bytes",
+        "最多保留 {} 时长和 {} 字节",
+        "最多保留 {} 時長和 {} 位元組"
+    ),
+    SpikeCoverage => (
+        "coverage {} → {} ({} samples)",
+        "覆盖 {} → {}（{} 个样本）",
+        "涵蓋 {} → {}（{} 個樣本）"
+    ),
+    SpikeNoCoverage => ("no samples retained", "没有保留样本", "沒有保留樣本"),
+    SpikeGaps => ("{} coverage gaps", "{} 个覆盖缺口", "{} 個涵蓋缺口"),
+    SpikeGapLine => ("gap {} → {}", "缺口 {} → {}", "缺口 {} → {}"),
+    SpikeGapMore => ("+{} more gaps", "另有 {} 个缺口", "另有 {} 個缺口"),
+    SpikeTruncated => (
+        "raw tail truncated: showing {} of {} records; peaks use the whole file",
+        "原始记录尾部已截断：显示 {} / {} 条；峰值按整个文件计算",
+        "原始記錄尾部已截斷：顯示 {} / {} 條；峰值依整個檔案計算"
+    ),
+    SpikeUnreadable => (
+        "{} unreadable record line(s) skipped",
+        "已跳过 {} 行无法读取的记录",
+        "已略過 {} 行無法讀取的記錄"
+    ),
+    SpikeIdentities => ("identities ({})", "身份（{}）", "身分（{}）"),
+    SpikeNoCulprit => ("cannot establish a culprit", "无法确定元凶", "無法確定元凶"),
+    SpikeOffNoData => (
+        "recording is off and no history is retained",
+        "记录已关闭，没有保留历史",
+        "記錄已關閉，沒有保留歷史"
+    ),
+    SpikeNoDataOn => (
+        "nothing was recorded while recording is on",
+        "记录开启时没有记录到任何内容",
+        "記錄開啟時沒有記錄到任何內容"
+    ),
+    SpikeEqualPeaks => (
+        "the strongest peak is tied at {} ticks; this data cannot name one culprit",
+        "最强峰值以 {} 个 tick 并列；此数据无法确定唯一元凶",
+        "最強峰值以 {} 個 tick 並列；此資料無法確定唯一元凶"
+    ),
+    SpikeCulprit => (
+        "strongest recorded peak: {} (pid {}, start {})",
+        "记录到的最强峰值：{}（进程 {}，启动 {}）",
+        "記錄到的最強峰值：{}（處理程序 {}，啟動 {}）"
+    ),
+    SpikeSelectHint => ("select a row for details", "选择一行查看详情", "選擇一列檢視詳細資料"),
+    SpikeDetails => ("selected identity", "选中的身份", "選取的身分"),
+    SpikePidStart => ("pid {} · start {}", "进程 {} · 启动 {}", "處理程序 {} · 啟動 {}"),
+    SpikeSpan => ("span {} → {}", "时间跨度 {} → {}", "時間跨度 {} → {}"),
+    SpikeSamples => ("{} samples", "{} 个样本", "{} 個樣本"),
+    SpikePeak => (
+        "{}% of one core over {} ms",
+        "单核 {}%（历时 {} 毫秒）",
+        "單核 {}%（歷時 {} 毫秒）"
+    ),
+    SpikePeakNone => (
+        "fewer than 2 samples — no rate",
+        "少于 2 个样本 — 无法计算速率",
+        "少於 2 個樣本 — 無法計算速率"
+    ),
+    SpikeBlindSpot => (
+        "sampling is 1 Hz, so a sub-second spike can be missing",
+        "采样频率为 1 Hz，亚秒级尖峰可能缺失",
+        "取樣頻率為 1 Hz，次秒級尖峰可能缺失"
+    ),
+    SpikeComm => ("comm {}", "命令名 {}", "命令名稱 {}"),
+    SpikeRss => ("RSS {} → {}", "常驻内存 {} → {}", "常駐記憶體 {} → {}"),
+    SpikeRawRecords => (
+        "raw records for this identity ({})",
+        "此身份的原始记录（{}）",
+        "此身分的原始記錄（{}）"
+    ),
+    SpikeNoRawRecords => (
+        "no raw records for this identity in this reply (tail truncated or it ended earlier)",
+        "此回复中没有该身份的原始记录（尾部已截断或它更早结束）",
+        "此回覆中沒有該身分的原始記錄（尾部已截斷或它更早結束）"
+    ),
+    SpikeRecordLine => (
+        "{} · {} ticks · {} KiB",
+        "时间 {} · {} tick · {} KiB",
+        "時間 {} · {} tick · {} KiB"
+    ),
 }
 
 /// The localized text for `key` in `locale`. All three locales are complete at

@@ -725,8 +725,9 @@ fn a11y_painted_metrics_are_in_the_tree() {
 
 /// Invariant (passes): the keyboard alone selects a process, reaches the Kill
 /// action and confirms it. This is the walkthrough behind the Store
-/// statement's keyboard claim: ArrowDown selects, Tab reaches Kill in 13
+/// statement's keyboard claim: ArrowDown selects, Tab reaches Kill in 14
 /// presses, Space opens the dialog, Space on "Send TERM" runs the kill path.
+/// (#137 added the top-bar Spikes control before Settings, one stop earlier.)
 #[test]
 fn a11y_keyboard_selects_a_row_and_reaches_kill() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
@@ -752,8 +753,9 @@ fn a11y_keyboard_selects_a_row_and_reaches_kill() {
         .focus_matching(&mut app, SCREEN, 20, |n| n.name() == Some("Kill"))
         .expect("Kill must be reachable with Tab");
     assert_eq!(
-        stop, 13,
-        "documented tab order changed: Kill used to be stop 14 (index 13)"
+        stop, 14,
+        "documented tab order changed: Kill is stop 15 (index 14) since the \
+         top-bar Spikes control (#137) added one earlier stop"
     );
 
     // Space activates the focused button and opens the confirm dialog.
@@ -1230,7 +1232,9 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
         census,
         // Issue 17 adds one visible text run at 100%: the configured host's
         // agent-version chip in the status bar. Higher zooms still clip it.
-        vec![(1.0, (169, 3)), (1.5, (78, 12)), (2.0, (62, 18))],
+        // #137 adds one more: the top-bar Spikes control (hidden below
+        // 720 px, so only the 100% census moves).
+        vec![(1.0, (170, 3)), (1.5, (78, 12)), (2.0, (62, 18))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }

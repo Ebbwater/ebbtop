@@ -38,7 +38,7 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 
 use crate::wire::{
     self, ContainerLabels, DetailReply, DiskInfo, Frame, KillJob, KillResult, Metrics,
-    ProcessMetricsResponse, Processes,
+    ProcessMetricsResponse, Processes, SpikeObservations,
 };
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,15 @@ pub struct ClientConfig {
     /// no reply in time. Shared across reconnects (like `session_read_only`),
     /// so the client never asks that agent again for its lifetime.
     pub labels_unsupported: Arc<AtomicBool>,
+    /// Set by the GUI when the spike-observations panel needs a fresh answer.
+    /// The session swaps it back to false and sends exactly one request per
+    /// set, so an open panel never turns into a 1 Hz poll of a 16 MiB file.
+    /// A reconnect does not resend: the flag is already clear.
+    pub observations_requested: Arc<AtomicBool>,
+    /// Set once this client has asked an agent for spike observations and got
+    /// no reply in time. Shared across reconnects like `labels_unsupported`,
+    /// so a silent or pre-0.5.4 agent is asked once, not once per click.
+    pub observations_unsupported: Arc<AtomicBool>,
     /// Poll period. 1000 ms is the design target.
     pub tick: Duration,
     /// Request disks every N ticks.
@@ -151,6 +160,8 @@ impl ClientConfig {
             scope: Scope::Full,
             session_read_only: Arc::new(AtomicBool::new(false)),
             labels_unsupported: Arc::new(AtomicBool::new(false)),
+            observations_requested: Arc::new(AtomicBool::new(false)),
+            observations_unsupported: Arc::new(AtomicBool::new(false)),
             tick: Duration::from_millis(1000),
             disks_every: 5,
             reply_timeout: Duration::from_millis(3000),
@@ -180,6 +191,13 @@ impl ClientConfig {
     /// time only, so the caller emits one event per session.
     pub fn mark_read_only(&self) -> bool {
         !self.session_read_only.swap(true, Ordering::Relaxed)
+    }
+
+    /// Ask the next tick for one spike-observations reply. One-shot: the
+    /// session clears the flag before it sends, so a dropped or refused reply
+    /// never becomes a retry loop.
+    pub fn request_spike_observations(&self) {
+        self.observations_requested.store(true, Ordering::Relaxed);
     }
 }
 
@@ -220,10 +238,28 @@ pub enum Event {
         r: KillResult,
         recv_ms: u64,
     },
+    /// One answer to an on-demand `get_spike_observations` request. Data,
+    /// a read-only refusal, an unsupported agent, and a failed request are
+    /// kept apart so the panel never renders absence as "no spikes".
+    SpikeObservations {
+        outcome: ObservationsOutcome,
+        recv_ms: u64,
+    },
     /// This session's credential turned out to be read-only (the agent
     /// refused a request, or the stored scope said so). Emitted once per
     /// session; the detail pane explains it and the kill action is disabled.
     ReadOnlySession,
+}
+
+/// The outcome of one spike-observations request. `Failed` carries an already
+/// redacted reason: the token is never in it and the URL is never attached.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObservationsOutcome {
+    Data(Box<SpikeObservations>),
+    Refused(String),
+    /// The agent predates the call, or it never answered and was marked so.
+    Unsupported,
+    Failed(String),
 }
 
 pub fn now_ms() -> u64 {
@@ -756,6 +792,9 @@ async fn session<F: FnMut(Event)>(
         if agent_lacks_container_labels(m.agent_version.as_deref()) {
             labels_supported = false;
         }
+        // Keep the version for the on-demand observations gate below, where
+        // `m` has already moved into the event.
+        let agent_version = m.agent_version.clone();
         emit(Event::Metrics {
             m,
             recv_ms: now_ms(),
@@ -848,6 +887,86 @@ async fn session<F: FnMut(Event)>(
                 }
             }
         }
+        // On-demand spike observations (#137): one request per GUI click,
+        // never a poll. The three locally decidable cases (read-only, a
+        // known-silent agent, a pre-0.5.4 agent) answer without putting the
+        // text on the wire, so a read-only token never asks at all and an old
+        // agent is never desynchronised by a call it does not know.
+        if cfg.observations_requested.swap(false, Ordering::Relaxed) {
+            let local = if cfg.read_only() {
+                Some(ObservationsOutcome::Refused(
+                    ERR_READ_ONLY_SCOPE.to_string(),
+                ))
+            } else if cfg.observations_unsupported.load(Ordering::Relaxed)
+                || agent_lacks_spike_observations(agent_version.as_deref())
+            {
+                Some(ObservationsOutcome::Unsupported)
+            } else {
+                None
+            };
+            if let Some(outcome) = local {
+                emit(Event::SpikeObservations {
+                    outcome,
+                    recv_ms: now_ms(),
+                });
+            } else {
+                let reply = request_or_silence(
+                    &mut ws,
+                    wire::encode_spike_observations_request(),
+                    "get_spike_observations",
+                    cfg.reply_timeout,
+                    wire::decode_spike_observations,
+                )
+                .await;
+                match reply {
+                    Ok(Some(wire::SpikeReply::Data(d))) => emit(Event::SpikeObservations {
+                        outcome: ObservationsOutcome::Data(d),
+                        recv_ms: now_ms(),
+                    }),
+                    Ok(Some(wire::SpikeReply::Refused(err))) => {
+                        let first = cfg.mark_read_only();
+                        emit(Event::SpikeObservations {
+                            outcome: ObservationsOutcome::Refused(err),
+                            recv_ms: now_ms(),
+                        });
+                        if first {
+                            emit(Event::ReadOnlySession);
+                        }
+                    }
+                    Ok(Some(wire::SpikeReply::Unavailable(err))) => {
+                        emit(Event::SpikeObservations {
+                            outcome: ObservationsOutcome::Failed(err),
+                            recv_ms: now_ms(),
+                        })
+                    }
+                    // Silent agent: like labels, a late reply would be read as
+                    // the next request's answer. Remember it for this client's
+                    // lifetime and rebuild frame alignment once.
+                    Ok(None) => {
+                        cfg.observations_unsupported.store(true, Ordering::Relaxed);
+                        emit(Event::SpikeObservations {
+                            outcome: ObservationsOutcome::Unsupported,
+                            recv_ms: now_ms(),
+                        });
+                        anyhow::bail!(
+                            "get_spike_observations: no reply within {} ms; \
+                             not asking this agent again",
+                            cfg.reply_timeout.as_millis()
+                        );
+                    }
+                    // A bad frame also costs frame alignment. Report a redacted
+                    // reason to the panel, then drop the connection.
+                    Err(e) => {
+                        let reason = redact(error_text(&e), cfg.token.as_deref());
+                        emit(Event::SpikeObservations {
+                            outcome: ObservationsOutcome::Failed(reason),
+                            recv_ms: now_ms(),
+                        });
+                        return Err(e);
+                    }
+                }
+            }
+        }
         n = n.wrapping_add(1);
     }
 }
@@ -913,6 +1032,17 @@ pub fn agent_lacks_container_labels(agent_version: Option<&str>) -> bool {
 /// column that a current agent populates.
 pub fn agent_lacks_io_rates(agent_version: Option<&str>) -> bool {
     agent_predates(agent_version, (0, 5, 0))
+}
+
+/// True when the agent reports a version older than 0.5.4, the first release
+/// that answers `get_spike_observations`.
+///
+/// The 0.5.3 release predates the query; an agent that does not know the text
+/// stays silent, which would otherwise desynchronise the next reply. An absent
+/// or unreadable version is *unknown*, not old (see [`agent_predates`]): the
+/// session asks once and [`request_or_silence`] stops it on silence.
+pub fn agent_lacks_spike_observations(agent_version: Option<&str>) -> bool {
+    agent_predates(agent_version, (0, 5, 4))
 }
 
 /// Like [`request`], but a missing reply within the deadline is `Ok(None)`
@@ -1155,8 +1285,39 @@ mod tests {
         detail: Vec<String>,
         kill: Vec<String>,
         labels: u32,
+        observations: u32,
         connections: u32,
     }
+
+    /// How the fake agent treats the spike-observations call.
+    #[derive(Clone, Copy, PartialEq)]
+    enum ObsAnswer {
+        Data,
+        Silent,
+        Refuse,
+    }
+
+    const SPIKE_REPLY: &str = r#"{
+      "schema":"ebbtop.spike_observations/1",
+      "agent_version":"0.5.4",
+      "recording":"on",
+      "boot_id":"boot-1",
+      "bounds":{"max_span_ms":3600000,"max_bytes":16777216},
+      "coverage":{"first_ts_ms":1000,"last_ts_ms":3000,"ticks":3,"gaps":[[1000,3000]]},
+      "identities":[
+        {"boot_id":"boot-1","pid":4000,"start_ticks":11,"comm":"burner",
+         "workload":"host","first_ts_ms":1000,"last_ts_ms":3000,"samples":3,
+         "peak_delta_ticks":600,"peak_elapsed_ms":1000,
+         "rss_kb_first":10,"rss_kb_last":12}
+      ],
+      "records":[
+        {"ts_ms":1000,"boot_id":"boot-1","pid":4000,"start_ticks":11,
+         "comm":"burner","workload":"host","cpu_ticks":100,"rss_kb":10}
+      ],
+      "records_total":3,
+      "records_truncated":false,
+      "records_unreadable":0
+    }"#;
 
     /// A fake agent on loopback. `refuse_detail` makes it answer every detail
     /// request with the read-only refusal (the shape the real agent sends).
@@ -1166,17 +1327,19 @@ mod tests {
         std::net::SocketAddr,
         std::sync::Arc<std::sync::Mutex<AgentSaw>>,
     ) {
-        fake_agent_with(refuse_detail, true, None, 0).await
+        fake_agent_with(refuse_detail, true, None, 0, ObsAnswer::Data).await
     }
 
     /// `answer_labels: false` is a pre-0.4.1 agent: it ignores
     /// `get_container_labels` and never replies. `agent_version` is what its
-    /// metrics frame reports (None = the field is absent).
+    /// metrics frame reports (None = the field is absent). `observations`
+    /// selects data, silence or a scope refusal for the #137 call.
     async fn fake_agent_with(
         refuse_detail: bool,
         answer_labels: bool,
         agent_version: Option<&'static str>,
         labels_delay_ms: u64,
+        observations: ObsAnswer,
     ) -> (
         std::net::SocketAddr,
         std::sync::Arc<std::sync::Mutex<AgentSaw>>,
@@ -1242,6 +1405,15 @@ mod tests {
                         }
                         answer_labels
                             .then(|| Message::text(r#"{"labels":{},"cached_at":1,"source":""}"#))
+                    } else if req == crate::wire::encode_spike_observations_request() {
+                        seen.lock().unwrap().observations += 1;
+                        match observations {
+                            ObsAnswer::Data => Some(Message::text(SPIKE_REPLY)),
+                            ObsAnswer::Refuse => Some(Message::text(
+                                r#"{"error":"read-only token scope","request":"observations"}"#,
+                            )),
+                            ObsAnswer::Silent => None,
+                        }
                     } else {
                         None
                     };
@@ -1272,6 +1444,12 @@ mod tests {
             Event::Connected => "connected".into(),
             Event::Disks { .. } => "disks".into(),
             Event::ContainerLabels { .. } => "labels".into(),
+            Event::SpikeObservations { outcome, .. } => match outcome {
+                ObservationsOutcome::Data(_) => "observations".into(),
+                ObservationsOutcome::Refused(_) => "observations:refused".into(),
+                ObservationsOutcome::Unsupported => "observations:unsupported".into(),
+                ObservationsOutcome::Failed(_) => "observations:failed".into(),
+            },
         });
     }
 
@@ -1325,7 +1503,7 @@ mod tests {
     /// the 0.4.1 client must not ask it, and must stay on one connection.
     #[tokio::test]
     async fn an_0_4_0_agent_is_never_asked_for_container_labels() {
-        let (addr, saw) = fake_agent_with(false, false, Some("0.4.0"), 0).await;
+        let (addr, saw) = fake_agent_with(false, false, Some("0.4.0"), 0, ObsAnswer::Data).await;
         let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
         cfg.tick = Duration::from_millis(10);
         cfg.reply_timeout = Duration::from_millis(300);
@@ -1346,7 +1524,7 @@ mod tests {
     /// without the field): asked once, one reconnect, then never asked again.
     #[tokio::test]
     async fn a_silent_agent_is_asked_for_labels_once_and_then_left_alone() {
-        let (addr, saw) = fake_agent_with(false, false, None, 0).await;
+        let (addr, saw) = fake_agent_with(false, false, None, 0, ObsAnswer::Data).await;
         let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
         cfg.tick = Duration::from_millis(10);
         cfg.reply_timeout = Duration::from_millis(300);
@@ -1370,7 +1548,7 @@ mod tests {
     #[tokio::test]
     async fn a_late_labels_reply_is_never_read_as_the_next_reply() {
         use tokio::sync::mpsc::unbounded_channel;
-        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 400).await;
+        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 400, ObsAnswer::Data).await;
         let mut cfg = ClientConfig::new(
             format!("ws://{addr}/ws"),
             Some("late-reply-test-token".into()),
@@ -1406,7 +1584,7 @@ mod tests {
     /// An 0.4.1 agent answers, so labels keep flowing every 30 ticks.
     #[tokio::test]
     async fn an_0_4_1_agent_is_asked_for_labels_on_the_cadence() {
-        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 0).await;
+        let (addr, saw) = fake_agent_with(false, true, Some("0.4.1"), 0, ObsAnswer::Data).await;
         let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
         cfg.tick = Duration::from_millis(10);
         cfg.reply_timeout = Duration::from_millis(300);
@@ -1417,6 +1595,253 @@ mod tests {
         let agent = saw.lock().unwrap();
         assert!(agent.labels >= 3, "ticks 0, 30, 60: saw {}", agent.labels);
         assert_eq!(agent.connections, 1);
+    }
+
+    // ---- Spike observations (#137) --------------------------------------
+
+    #[test]
+    fn spike_observations_need_an_0_5_4_agent() {
+        assert!(agent_lacks_spike_observations(Some("0.5.3")));
+        assert!(agent_lacks_spike_observations(Some("v0.5.3")));
+        assert!(agent_lacks_spike_observations(Some("0.5.3-rc1")));
+        assert!(agent_lacks_spike_observations(Some("0.4.4")));
+        assert!(!agent_lacks_spike_observations(Some("0.5.4")));
+        assert!(!agent_lacks_spike_observations(Some("0.6.0")));
+        assert!(!agent_lacks_spike_observations(Some("1.0.0+build.7")));
+        // Unknown is not old: ask once, then silence stops it.
+        for v in [None, Some(""), Some("dev"), Some("0.5"), Some("1.2.x")] {
+            assert!(!agent_lacks_spike_observations(v), "{v:?}");
+        }
+    }
+
+    /// A 0.5.3 agent predates the call: the request answers `Unsupported`
+    /// locally and the literal never reaches the wire.
+    #[tokio::test]
+    async fn a_0_5_3_agent_is_never_asked_for_observations() {
+        let (addr, saw) = fake_agent_with(false, true, Some("0.5.3"), 0, ObsAnswer::Data).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.request_spike_observations();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen { events: Vec::new() }));
+        let sink = seen.clone();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            let mut s = sink.lock().unwrap();
+            record(&mut s, &ev);
+        }));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 4).await;
+        task.abort();
+        assert_eq!(
+            saw.lock().unwrap().observations,
+            0,
+            "a pre-0.5.4 agent must not be asked"
+        );
+        let events = &seen.lock().unwrap().events;
+        assert!(
+            events.iter().any(|e| e == "observations:unsupported"),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e == "observations"),
+            "no data event for an old agent: {events:?}"
+        );
+    }
+
+    /// An unreadable version that ignores the call is asked exactly once;
+    /// the client reconnects once and never asks that agent again.
+    #[tokio::test]
+    async fn a_silent_agent_is_asked_for_observations_once() {
+        let (addr, saw) = fake_agent_with(false, true, None, 0, ObsAnswer::Silent).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(200);
+        cfg.backoff_min = Duration::from_millis(10);
+        cfg.request_spike_observations();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen { events: Vec::new() }));
+        let sink = seen.clone();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            let mut s = sink.lock().unwrap();
+            record(&mut s, &ev);
+        }));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 20).await;
+        task.abort();
+        let agent = saw.lock().unwrap();
+        assert_eq!(
+            agent.observations, 1,
+            "one unanswered try, then never again"
+        );
+        assert!(
+            agent.connections <= 2,
+            "at most one reconnect: saw {}",
+            agent.connections
+        );
+        let events = &seen.lock().unwrap().events;
+        assert!(
+            events.iter().any(|e| e == "observations:unsupported"),
+            "{events:?}"
+        );
+    }
+
+    /// A supporting agent answers with typed data, once per request.
+    #[tokio::test]
+    async fn a_0_5_4_agent_answers_observations_with_typed_data() {
+        let (addr, saw) = fake_agent_with(false, true, Some("0.5.4"), 0, ObsAnswer::Data).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.request_spike_observations();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = got.clone();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            if let Event::SpikeObservations { outcome, .. } = ev {
+                *sink.lock().unwrap() = Some(outcome);
+            }
+        }));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().observations >= 1).await;
+        wait_for(|| got.lock().unwrap().is_some()).await;
+        task.abort();
+        let outcome = got.lock().unwrap().take().unwrap();
+        let ObservationsOutcome::Data(d) = outcome else {
+            panic!("expected data, got {outcome:?}");
+        };
+        assert_eq!(d.identities[0].comm, "burner");
+        assert_eq!(d.identities[0].peak_delta_ticks, Some(600));
+        assert_eq!(d.coverage.gaps, vec![[1000, 3000]]);
+        // One click is one request, not a poll.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(saw.lock().unwrap().observations, 1);
+    }
+
+    /// A stored read-only scope answers locally: the observations literal is
+    /// never sent, and the panel gets the refusal state.
+    #[tokio::test]
+    async fn a_read_only_scope_never_sends_for_observations() {
+        let (addr, saw) = fake_agent(true).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.scope = Scope::ReadOnly;
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.request_spike_observations();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen { events: Vec::new() }));
+        let sink = seen.clone();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            let mut s = sink.lock().unwrap();
+            record(&mut s, &ev);
+        }));
+        let count = saw.clone();
+        wait_for(|| count.lock().unwrap().metrics >= 4).await;
+        task.abort();
+        assert_eq!(
+            saw.lock().unwrap().observations,
+            0,
+            "a read-only scope must never put observations on the wire"
+        );
+        let events = &seen.lock().unwrap().events;
+        assert!(
+            events.iter().any(|e| e == "observations:refused"),
+            "{events:?}"
+        );
+    }
+
+    /// An old config that believed it had the full protocol learns from one
+    /// refusal: the session is downgraded and the next click asks locally.
+    #[tokio::test]
+    async fn a_refused_observations_query_marks_the_session_read_only() {
+        let (addr, saw) = fake_agent_with(false, true, Some("0.5.4"), 0, ObsAnswer::Refuse).await;
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some("t".into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.request_spike_observations();
+        let ro = cfg.session_read_only.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen { events: Vec::new() }));
+        let sink = seen.clone();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            let mut s = sink.lock().unwrap();
+            record(&mut s, &ev);
+        }));
+        wait_for(|| ro.load(Ordering::Relaxed)).await;
+        task.abort();
+        assert_eq!(saw.lock().unwrap().observations, 1);
+        let events = &seen.lock().unwrap().events;
+        assert_eq!(
+            events.iter().filter(|e| *e == "readonly").count(),
+            1,
+            "one session downgrade: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e == "observations:refused"),
+            "{events:?}"
+        );
+    }
+
+    /// A failed decode reports a redacted reason, never the token or URL.
+    #[tokio::test]
+    async fn a_failed_observations_query_never_leaks_the_token() {
+        use prost::Message as _;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(msg)) = ws.next().await {
+                let Some(req) = msg.to_text().ok() else {
+                    continue;
+                };
+                let reply = if req == "get_metrics" {
+                    Message::text(
+                        r#"{"sampled_at_ms":1,"cpu_total":1.0,"cpu_per_core":[1.0],
+                           "mem_total":8,"mem_used":4,"swap_total":0,"swap_used":0,
+                           "hostname":"h","agent_version":"0.5.4"}"#,
+                    )
+                } else if req == "get_processes" {
+                    let p = Processes {
+                        process_count: 0,
+                        rows: Vec::new(),
+                        sampled_at_ms: 1,
+                    };
+                    let mut buf = Vec::new();
+                    p.encode(&mut buf).unwrap();
+                    Message::binary(buf)
+                } else if req == "get_disks" {
+                    Message::text("[]")
+                } else if req == "get_container_labels" {
+                    Message::text(r#"{"labels":{},"cached_at":1,"source":""}"#)
+                } else if req == crate::wire::encode_spike_observations_request() {
+                    Message::text(r#"{"schema":42}"#)
+                } else {
+                    continue;
+                };
+                let _ = futures_util::SinkExt::send(&mut ws, reply).await;
+            }
+        });
+        let token = "s3cr3t-token-value";
+        let mut cfg = ClientConfig::new(format!("ws://{addr}/ws"), Some(token.into()));
+        cfg.tick = Duration::from_millis(10);
+        cfg.reply_timeout = Duration::from_millis(300);
+        cfg.request_spike_observations();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = got.clone();
+        let task = tokio::spawn(run_with_kill(cfg, None, move |ev| {
+            if let Event::SpikeObservations { outcome, .. } = ev {
+                *sink.lock().unwrap() = Some(outcome);
+            }
+        }));
+        wait_for(|| got.lock().unwrap().is_some()).await;
+        task.abort();
+        let outcome = got.lock().unwrap().take().unwrap();
+        let ObservationsOutcome::Failed(reason) = outcome else {
+            panic!("expected failed, got {outcome:?}");
+        };
+        assert!(!reason.contains(token), "token leaked: {reason}");
+        assert!(!reason.contains("ws://"), "URL leaked: {reason}");
     }
 
     #[tokio::test]
