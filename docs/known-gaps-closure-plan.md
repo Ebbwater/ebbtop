@@ -662,3 +662,15 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   (issuecomment-7689642428). #55 remains open on owner approval of
   recruitment channels + sessions. Open: #137, #126, #92, #60, #56, #55,
   #54 — of which only #137 and #126 are engineering-actionable now.
+- 2026-12-14: **Round 6 dispatched (after a billing hiccup).** The first two
+  round-6 subagents died instantly on "OpenCode Go balance empty" (paid
+  provider) before doing any work; their worktrees/branches were created but
+  clean at base 55c97a5. Re-dispatched both on the free DeepSeek model
+  (`opencode/deepseek-v4.1-flash-free`, consistent with the owner's earlier
+  explicit DeepSeek request): `ses_d8cbb9ab2` for #137 agent-side
+  observations (in-server opt-in recording, operator-only ws query,
+  host-local deletion, 1h/16MiB bounds) in worktree ebbtop-137a-round6;
+  `ses_d8cbb9ab0` for #126a Windows agent (cross-compile check, platform
+  enum, gpu decision, honest nulls, CI job) in worktree ebbtop-126a-round6.
+  Paid-provider balance is a harness/billing issue, not a code blocker;
+  free-model subagents proceed.
