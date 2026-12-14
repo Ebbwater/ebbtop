@@ -674,3 +674,16 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   enum, gpu decision, honest nulls, CI job) in worktree ebbtop-126a-round6.
   Paid-provider balance is a harness/billing issue, not a code blocker;
   free-model subagents proceed.
+- 2026-12-14: **#137 agent side merged (`b0e03e4`, pushed).** The
+  re-dispatched free-model subagent found uncommitted work from the
+  billing-failed run and finished it: `observations.rs` (~1054 lines),
+  `get_spike_observations` ws query (operator-only; read-only tokens refused
+  with stable reason + one journal line per class), in-server opt-in
+  recorder (default off, zero cost when off), 1 h/16 MiB bounds with span
+  cap first-class, restart restore, `--spike-record-clear`, exact-8-field
+  privacy, docs/spike-observations.md. Verified locally: 290 passed with
+  the known broadcast test skipped, fmt+clippy clean. GUI read path
+  dispatched (`ses_d8cb32e2`, free DeepSeek) in worktree
+  ebbtop-137gui-round6 against the merged contract. #126a Windows subagent
+  (`ses_d8cbb9ab0`) still running; merge #137 GUI first, then #126a
+  (main.rs hotspots in the agent slice are localized per subagent report).
