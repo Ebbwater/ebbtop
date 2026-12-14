@@ -636,3 +636,17 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   Remaining after those: #92 (needs a human at Windows Narrator), #126
   (needs a live Windows host), #60 W2 (site-repo owner action), #56 (GUI
   read-path slice to be filed on ship), #55/#54 (owner/U1-gated).
+- 2026-12-14: **#94 closed; GUI read-path slice filed as #137.** Round-5
+  subagent forced live same-PID reuse (private PID namespace +
+  `ns_last_pid`): pid 4000 held a 1-thread burner, was reaped, then a
+  4-thread burner with another comm; the recorder file keeps two
+  identities (`start_ticks=10901089 ebb94reuseA` / `10901693 ebb94reuseB`)
+  matching live `/proc/4000/stat`, and a pid-keyed view would have
+  fabricated a 94%-of-a-core cross-incarnation delta. Proof doc merged
+  (`67a7e0b` via `b142866`), recorder tests 9 passed. Evidence posted on
+  #56 (issuecomment-7689535074) and #94 (issuecomment-7689538420); #94
+  closed with all four acceptance items met. Per #94's acceptance, the
+  GUI read-path slice is filed as **#137** (agent in-server opt-in +
+  version-gated query + retention/token/deletion policy; GUI gap/identity/
+  uncertainty states; privacy copy; tests). Open issues now: #126, #137,
+  #93, #92, #60, #56, #55, #54. U1 gap-audit subagent still in flight.
