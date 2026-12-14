@@ -18,6 +18,8 @@ These are public distribution identities, not secrets.
 Status: the Store catalog reported `EbbTop-0.5.2` on 2026-12-12
 (`Ebbwater.EbbTop_0.5.2.0_x64__46f4w9xy8kqdr`).
 The **0.5.2** submission this pack prepared is the version now served.
+The **0.5.3** What's-new blocks below are prepared for the next submission
+(not yet published).
 Read the live listing and recheck
 the served version before reusing a block:
 
@@ -140,7 +142,20 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 **0.5.2** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 205 个字符。
+适用于 **0.5.3** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 366 个字符。
+
+```
+自 0.5.2 以来的新功能：每块 GPU 单独列出，查找代理可以到达 tailnet 主机，配对拒绝会确切说明下一步。
+
+- 所有 GPU 独立成图。多 GPU 主机现在会为每块显卡（G0、G1……）分别显示负载、显存和历史；相同型号不再合并成同一条曲线。
+- 跨网段查找代理。除广播外，扫描还可以探测手输的地址或小网段，以及在线的 Tailscale 对等节点，因此无需先输入 ws:// 地址也能找到 tailnet 或跨子网的代理。
+- 配对拒绝更确切。五次猜错现在只锁定该地址（代码对你的其他设备仍有效）；限流的“slow down”也已与锁定区分，提示重试同一代码而非重新生成。
+- 显存悬停说明。鼠标悬停在显存条上会解释其已用数值包含驱动保留池（与 btop 一致），因此空闲时可能高于 nvidia-smi 的显示。
+```
+
+### zh-CN Previous releases
+
+0.5.2
 
 ```
 自 0.5.0 以来的新功能：与最新版本落后的主机会被标明确切版本，更新检查不再依赖 GitHub API。
@@ -148,8 +163,6 @@ EbbTop 由汐度（Ebbwater）开发。
 - 落后的主机会标明确切版本。每台主机都会与最新版本比较，提示会写明该版本号并给出可复制的升级命令。在 GitHub 版本中，Linux 主机选择加入后也可以直接从应用接收升级。
 - 更新检查。应用改通过 GitHub 网页重定向查找最新版本，不再走 API，因此 API 速率限制不会再阻断检查。
 ```
-
-### zh-CN Previous releases
 
 0.5.0
 
@@ -235,7 +248,20 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 **0.5.2** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 208 個字元。
+適用於 **0.5.3** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 384 個字元。
+
+```
+自 0.5.2 以來的新功能：每塊 GPU 獨立列出，尋找代理程式可以到達 tailnet 主機，配對拒絕會確切說明下一步。
+
+- 所有 GPU 獨立成圖。多 GPU 主機現在會為每塊顯示卡（G0、G1……）分別顯示負載、視訊記憶體和歷史；相同型號不再合併成同一條曲線。
+- 跨網段尋找代理程式。除廣播外，掃描還可以探測手輸的位址或小網段，以及線上的 Tailscale 對等節點，因此無需先輸入 ws:// 位址也能找到 tailnet 或跨子網的代理程式。
+- 配對拒絕更確切。五次猜錯現在只鎖定該位址（配對碼對你的其他裝置仍有效）；限流的「slow down」也已與鎖定區分，提示重試同一配對碼而非重新產生。
+- 視訊記憶體懸停說明。滑鼠停留在視訊記憶體條上會解釋其已用數值包含驅動保留池（與 btop 一致），因此閒置時可能高於 nvidia-smi 的顯示。
+```
+
+### zh-TW Previous releases
+
+0.5.2
 
 ```
 自 0.5.0 以來的新功能：與最新版本落後的主機會標明確切版本，更新檢查不再依賴 GitHub API。
@@ -243,8 +269,6 @@ EbbTop 由汐度（Ebbwater）開發。
 - 落後的主機會標明確切版本。每台主機都會與最新版本比較，通知會寫明該版本號並提供可複製的升級命令。在 GitHub 版本中，Linux 主機選擇加入後也可以直接從應用程式接收升級。
 - 更新檢查。應用程式改用 GitHub 網頁重新導向查找最新版本，不再走 API，因此 API 速率限制不會再阻斷檢查。
 ```
-
-### zh-TW Previous releases
 
 0.5.0
 
@@ -284,23 +308,25 @@ EbbTop 由汐度（Ebbwater）開發。
 - Store 版本透過 Microsoft Store 更新。
 ```
 
-### What's new for 0.5.2: where it comes from
+### What's new for 0.5.3: where it comes from
 
-The Store catalog serves 0.5.0. These app changes are in the 0.5.2
-release after the `v0.5.0` tag. 0.5.2 is a re-cut of 0.5.1 (same app
-code, plus the Store-feature test-build repair); the v0.5.1 tag failed
-its Windows build before anything was published, so no 0.5.1 copy ever
-reached the Store.
+The Store catalog serves 0.5.2. These app changes are in the 0.5.3
+release after the `v0.5.2` tag (the closing-the-known-gaps release).
+Agent, installer and release-tooling changes in 0.5.3 (NVML
+auto-discovery, signed release manifests) are not in this block: a
+Store user gets only the app, and the block lists app changes only.
 
-| Bullet | PR | Evidence |
-|---|---|---|
-| Behind hosts flagged with the exact version | #131 | `the_notice_compares_the_agent_with_the_release_target`, `the_pinned_command_carries_the_target_version` in `crates/ebbtop-gui/src/version.rs`; push plan `plan_refuses_before_the_endpoint_release_and_without_an_arch` in `crates/ebbtop-gui/src/agent_upgrade.rs` (GitHub build only, compiled out of Store builds) |
-| Update check | #77 | `RELEASES_LATEST_URL` read through the GitHub web redirect with redirects disabled in `crates/ebbtop-gui/src/update.rs` |
+| Bullet | Evidence |
+|---|---|
+| All GPUs, separately graphed | `gpu_panel_shows_two_identical_gpus_by_index` in `crates/ebbtop-gui/src/app.rs`; `gpu_history_separates_identical_models_by_index` in `crates/ebbtop-core/src/history.rs` |
+| Find agents beyond this network | `parse_probe_targets` tests in `crates/ebbtop-core/src/pairing.rs`; `scan_finds_a_fixture_responder_and_prefills_its_url` in `crates/ebbtop-gui/src/discovery.rs` |
+| Pairing refusals are precise | `five_wrong_guesses_lock_only_the_attacker_source` in `crates/ebbtop-agent/src/pairing.rs`; `an_attacker_source_cannot_spend_the_victim_sources_enrollment` in `crates/ebbtop-agent/tests/pairing_http.rs`; `PairFailure::RateLimited` in `crates/ebbtop-core/src/pairing.rs` |
+| VRAM tooltip | `vram_meter_hover_explains_the_definition_in_every_locale` in `crates/ebbtop-gui/src/app.rs` |
 
 ## What's new in this version
 
-Applies to the **0.5.2** submission. Partner Center's What's new field takes
-1500 characters. The block below is 544 characters.
+Applies to the **0.5.3** submission. Partner Center's What's new field takes
+1500 characters. The block below is 935 characters.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -310,10 +336,12 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.5.0: hosts behind the newest release are flagged with the exact version, and the update check no longer depends on the GitHub API.
+New since 0.5.2: every GPU is listed separately, discovery can reach tailnet hosts, and pairing refusals say exactly what to do next.
 
-- Behind hosts are flagged with the exact version. Each host is compared with the newest release, and the notice names that version with a copyable upgrade command. In the GitHub build, a Linux host that opts in can also be upgraded from the app itself.
-- Update check. The app finds the newest release through the GitHub web redirect instead of the API, so API rate limits no longer block the check.
+- All GPUs, separately graphed. A multi-GPU host now shows each card (G0, G1, …) with its own load, VRAM and history; identical models no longer merge into one graph.
+- Find agents beyond this network. Alongside broadcast, the scan can probe a typed address or small network and your online Tailscale peers, so a tailnet or routed agent can be found without typing its ws:// address first.
+- Pairing refusals are precise. Five wrong guesses now lock out only that address (the code stays valid for your other device), and a rate-limit slow-down is distinguished from a lockout so you retry the same code instead of re-minting.
+- VRAM tooltip. Hovering the VRAM meter explains that its used figure includes the driver-reserved pool (like btop), which is why it can read higher than nvidia-smi at idle.
 ```
 
 ## How these lengths were measured
@@ -341,11 +369,20 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 544, zh-CN 205, zh-TW 208 characters against the 1500 limit,
+Measured: en-US 935, zh-CN 366, zh-TW 384 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
 ## Previous releases (kept for the record)
+
+### 0.5.2
+
+```
+New since 0.5.0: hosts behind the newest release are flagged with the exact version, and the update check no longer depends on the GitHub API.
+
+- Behind hosts are flagged with the exact version. Each host is compared with the newest release, and the notice names that version with a copyable upgrade command. In the GitHub build, a Linux host that opts in can also be upgraded from the app itself.
+- Update check. The app finds the newest release through the GitHub web redirect instead of the API, so API rate limits no longer block the check.
+```
 
 ### 0.5.0
 
