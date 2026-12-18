@@ -20,7 +20,7 @@ in the suite so the claims cannot drift.
 | Dashboard with a selected process (detail pane) | pid 4242 with 30 s of detail history |
 | Onboarding wizard (fresh install) | no sources |
 | Onboarding wizard, pairing-code step | address `127.0.0.1:1`, code typed |
-| Settings: Sources / Display / Theme / Connection / Updates | one source |
+| Settings: Sources / Display / Modules / Theme / Connection / Updates | one source |
 | Kill confirm dialog | pid 4242, `hottest-proc` |
 | Update dialog | `v99.7.0` available |
 
@@ -29,7 +29,7 @@ plus `FullOutput::platform_output.accesskit_update`. No test drives a pointer
 unless it says so; the audit is about what a keyboard and a screen reader get.
 
 ```
-cargo test -p ebbtop-gui --locked a11y::      # 20 tests
+cargo test -p ebbtop-gui --locked a11y::      # 28 tests
 cargo test -p ebbtop-gui --locked wcag        #  6 tests
 ```
 
@@ -67,24 +67,32 @@ role and the existing `Top height` label.
 
 Measured after the fix: every Row node named with finite non-empty bounds,
 0 focusable anonymous row stops, and the 400-press census moved from 319
-unnamed stops (314 of them table rows, wrap at press 143) to 9 unnamed
+unnamed stops (314 of them table rows, wrap at press 143) to 8 unnamed
 stops, all of them the egui Window node itself at wrap points (wrap at
-press 43). Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
+press 50). The count is the number of cycles the 400 presses complete
+(400 / 50 = 8) because the walk visits the one anonymous node once per
+cycle: the property the pin protects is "no anonymous stop per cycle", and
+a new named stop changes the cycle length, so the number moves with it.
+The dashboard modules added six named stops (five module action menus and
+the Add control) and no anonymous one: the count fell from 9 to 8, it did
+not rise. Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
 the census assertions in `a11y_tab_order_starts_in_the_status_bar_and_wraps`.
 
-Documented tab order (dashboard, no selection), 13 named stops before the table:
+Documented tab order (dashboard, no selection): `Settings`, `Dense`, `5m`,
+`60s`, then the resource zone in list order — each module's pane title followed
+by that module's `Actions` menu (`v cpu`, `Actions`, `v gpu`, `Actions`, `v mem`,
+`Actions`, `v disk`, `Actions`, `v net`, `Actions` with the network-interface
+picker `ComboBox` showing the fixture NIC and the `log scale` check box) — then
+`Add module`, the splitter (named `Top height` since A-2; keyboard operation is
+A-8), `v workloads` (its hover text and AccessKit description explain the
+RSS-sum accounting), the workload rows, that pane's five sort headers (the two
+memory headers carry the same explanation), the filter field, the process
+table's sort headers and every visible process row.
 
-1. `Settings` 2. `Dense` 3. `5m` 4. `60s` 5. pane title `v cpu · <model>`
-6. `v gpu · <model>` 7. `v mem` 8. `v disk` 9. `v net` 10. network-interface
-picker `ComboBox` (shows the fixture NIC) 11. `log scale` check box 12. the
-splitter (named `Top height` since A-2; keyboard operation is A-8) 13. `v workloads` (its hover text and AccessKit
-description explain the RSS-sum accounting), then the
-workload rows, that pane's five sort headers (the two memory headers carry the
-same explanation), the filter field, the
-process table's sort headers and
-every visible process row. The disk picker (`ComboBox`, per-volume) only appears
-when the host reports more than one volume, so the one-disk fixture never renders
-it.
+The census test pins the numbers rather than this list: 50 stops per cycle, one
+anonymous node per cycle, and `Kill` at index 20 once a row is selected. The disk
+picker (`ComboBox`, per-volume) only appears when the host reports more than one
+volume, so the one-disk fixture never renders it.
 
 With a selection the detail pane appears before the table, so `v proc-detail` is
 stop 13 and `Kill` is stop 14 (`Tab` index 13).
@@ -152,14 +160,14 @@ cargo test -p ebbtop-gui --locked a11y_zoom_paints_no_overlapping_text_and_keeps
 ```
 
 ```
-zoom census (visible, clipped): [(1.0, (170, 3)), (1.5, (78, 12)), (2.0, (62, 18))]
+zoom census (visible, clipped): [(1.0, (175, 3)), (1.5, (80, 12)), (2.0, (63, 18))]
 ```
 
 | Zoom | Visible text runs | Fully clipped | Overlapping |
 |---|---|---|---|
-| 100 % | 170 | 3 | 0 |
-| 150 % | 78 | 12 | 0 |
-| 200 % | 62 | 18 | 0 |
+| 100 % | 175 | 3 | 0 |
+| 150 % | 80 | 12 | 0 |
+| 200 % | 63 | 18 | 0 |
 
 The census is pinned exactly in that test (`Frame::text_census`), so a layout
 change that moves these numbers must update the table.
@@ -524,8 +532,10 @@ screen-reader support or complete keyboard parity.
 EbbTop is built to work with the keyboard and with Windows assistive technology.
 
 Keyboard: the dashboard, the process table and the first-run wizard are operable
-without a pointer. Tab reaches the resource panes, the filter, the column headers
-of the workload and process tables and Settings; the process table is driven by
+without a pointer. Tab reaches the resource panes and each module's actions
+menu (Move up, Move down, Remove), the Add module control, the filter, the
+column headers of the workload and process tables and Settings; the process
+table is driven by
 the arrow keys (Up/Down move the selection through the visible, filtered and
 sorted rows), and with a row selected the Pin control holds that row at the top of
 the table (also bound to the P key, which stays inert while a text field has the
@@ -583,7 +593,9 @@ blanket compliance claim would go beyond what is proven.
 
 1. **Rows** (A-2, issue #72): **done.** Row nodes carry role, name, bounds
    and selection state; the splitter is a named Splitter; the tab census is
-   9 unnamed (Window) stops in 400 presses, 0 of them rows.
+   8 unnamed (Window) stops in 400 presses, 0 of them rows. The dashboard
+   modules added six named stops (five `Actions` menus and `Add module`) and
+   no anonymous one, so the census fell by one cycle rather than rising.
 2. **Painted gauges** (A-1, issue #71): **done.** Each meter/bar attaches a
    named Label node (`paint_accesskit_label`);
    `a11y_painted_metrics_are_in_the_tree` asserts every painted string is
@@ -617,4 +629,15 @@ blanket compliance claim would go beyond what is proven.
    (`INTERACTIVE_MIN_H`, 24px) floors the widget height and `row_h`;
    controls, titles, headers and rows measure at least 24px (pitch 27px
    with strip spacing). Readout labels are not pointer targets and stay
-   text-height, pinned by count.
+   text-height, pinned by count. The dashboard modules' `Actions` menu and
+   `Add module` control are ordinary buttons, so they inherit the floor.
+10. **Modules pane** (dashboard modules): **done.** Every module header's
+    `Actions` menu is a named, Tab-reachable stop operable with Space/Enter,
+    `Add module` closes the zone as one 24 px row, and the Settings → Modules
+    pane keeps its heading, layout choice and both primary actions on screen
+    at 480x420 and at 200 % zoom while the instance list scrolls inside the
+    pane's own cap. Pinned by
+    `a11y_modules_pane_fits_the_minimum_window_and_200_percent_zoom` (which
+    also requires every input in the pane to carry a real name) and by the
+    dashboard census above; the pane's target field is a text field with a
+    hint, the same shape as the Sources add row.

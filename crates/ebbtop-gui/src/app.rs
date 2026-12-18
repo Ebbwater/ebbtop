@@ -125,11 +125,35 @@ fn workload_fact(cgroup: &str, st: &State, loc: Locale) -> Option<(String, Strin
 }
 
 /// The GPU box is omitted entirely on hosts without a usable GPU.
+/// Does the host report at least one GPU? A GPU module draws no panel at all
+/// without one (today's behaviour), so the zone must not reserve its slot.
 fn has_gpu(st: &State) -> bool {
     st.metrics
         .as_ref()
         .and_then(|m| m.gpus.as_ref())
         .is_some_and(|g| !g.is_empty())
+}
+
+/// Localized name of a module kind. Reuses the panels' existing keys: a second
+/// set of "CPU" / "Memory" strings would only drift from the panel titles.
+fn module_name(loc: Locale, kind: store::ModuleKind) -> &'static str {
+    match kind {
+        store::ModuleKind::Cpu => l10n::text(loc, Key::PanelCpu),
+        store::ModuleKind::Gpu => l10n::text(loc, Key::PanelGpu),
+        store::ModuleKind::Memory => l10n::text(loc, Key::PanelMem),
+        store::ModuleKind::Network => l10n::text(loc, Key::PanelNet),
+        store::ModuleKind::Disk => l10n::text(loc, Key::PanelDisk),
+        // Not a drawn kind: the zone returns before using a name for it.
+        store::ModuleKind::Unknown => "",
+    }
+}
+
+/// Does a host-reported disk name satisfy a pinned target? Either side may carry
+/// the leading `/dev/` (the agent reports bare device names, a hand-written
+/// target may not), and a blank target matches nothing.
+fn disk_matches(name: &str, target: &str) -> bool {
+    let t = target.trim();
+    !t.is_empty() && name.trim_start_matches("/dev/") == t.trim_start_matches("/dev/")
 }
 
 /// Why the detail pane's Kill action is unavailable for one row, or `Ok(())`
@@ -258,12 +282,26 @@ const SETTINGS_WIDTH: f32 = 620.0;
 enum SettingsTab {
     Sources,
     Display,
+    Modules,
     Theme,
     Connection,
     /// Compiled out of Store builds: the MSIX is sealed and the Store owns
     /// updates, so there is no check state to show or button to press.
     #[cfg(not(feature = "store"))]
     Updates,
+}
+
+/// One pending edit of the dashboard module list, collected while the Modules
+/// pane draws and applied once afterwards so the list is never mutated while it
+/// is being iterated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModuleEdit {
+    Move(u64, i8),
+    Column(u64, u8),
+    Remove(u64),
+    Target(u64, Option<String>),
+    Add(store::ModuleKind),
+    Reset,
 }
 
 /// First-run wizard state. Present while the user has no sources and has
@@ -1919,11 +1957,7 @@ impl App {
                 let slots = self.cfg.window_s as usize;
                 let wide = ui.available_width() >= 1100.0;
                 let total_h = ui.available_height();
-                let any_top = self.cfg.show_cpu
-                    || self.cfg.show_gpu
-                    || self.cfg.show_mem
-                    || self.cfg.show_net
-                    || self.cfg.show_disk;
+                let any_top = self.cfg.has_modules();
                 if any_top {
                     let frac = self.cfg.top_frac.clamp(0.25, 0.75);
                     // Dynamic handoff: if the process table is collapsed,
@@ -1940,7 +1974,7 @@ impl App {
                         .id_salt("top")
                         .max_height(top_max)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| self.top_boxes(ui, &st, slots, wide));
+                        .show(ui, |ui| self.module_zone(ui, &st, slots, wide));
                     // Drag handle (phase 2): adjust the saved ratio.
                     // One 8px allocate + paint per frame — no per-frame alloc.
                     let (rect, resp) = ui.allocate_exact_size(
@@ -2027,6 +2061,12 @@ impl App {
                         self.splitter_dirty = false;
                         let _ = store::save_config(&self.cfg);
                     }
+                } else {
+                    // No modules at all: the zone is still drawn, because its
+                    // Add control is the only way back to a panel the operator
+                    // removed. One 24 pt row, so the process zone below still
+                    // shows its first rows at 480x420.
+                    self.add_module_row(ui);
                 }
                 // Detail pane sits between the top boxes and the process
                 // table; it is hidden unless a row is selected.
@@ -2228,78 +2268,182 @@ impl App {
         self.kill_confirm = None;
     }
 
-    fn top_boxes(&mut self, ui: &mut Ui, st: &State, slots: usize, wide: bool) {
-        if wide {
-            ui.columns(2, |c| {
-                let show_cpu = self.cfg.show_cpu;
-                let show_gpu = self.cfg.show_gpu && has_gpu(st);
-                if show_cpu {
-                    self.cpu_box(&mut c[0], st, slots, 170.0);
-                }
-                if show_gpu {
-                    if show_cpu {
-                        c[0].add_space(6.0);
-                    }
-                    self.gpu_box(&mut c[0], st, slots);
-                }
-                let mut first_right = true;
-                if self.cfg.show_mem {
-                    self.mem_box(&mut c[1], st, slots);
-                    first_right = false;
-                }
-                if self.cfg.show_net {
-                    if !first_right {
-                        c[1].add_space(6.0);
-                    }
-                    self.net_box(&mut c[1], st, slots);
-                    first_right = false;
-                }
-                if self.cfg.show_disk {
-                    if !first_right {
-                        c[1].add_space(6.0);
-                    }
-                    self.disk_box(&mut c[1], st, slots);
-                }
-            });
-        } else {
+    /// The resource zone: every module in the persisted list.
+    ///
+    /// `stacked` draws one column at every width. `paired` draws the two stored
+    /// columns at wide widths; below the wide threshold it keeps the packing the
+    /// previous build used — the graph-bearing panels (CPU, GPU) span the frame
+    /// and the remaining modules alternate between two lanes, which is exactly
+    /// how the default set was arranged (memory and disk left, network right).
+    /// That rule is derived, not copied: one column below 1100 px was measured
+    /// to push the default list's network peak and disk graphs under the zone's
+    /// height cap at 960x1000, i.e. it hid panels the previous build showed.
+    /// The Add control always comes last, which keeps a module-less dashboard
+    /// recoverable.
+    fn module_zone(&mut self, ui: &mut Ui, st: &State, slots: usize, wide: bool) {
+        let modules = self.cfg.module_list();
+        let paired = self.cfg.resolved_module_layout() == store::ModuleLayout::Paired;
+        // Wide frames keep the tall CPU graph; a narrow one keeps the
+        // half-screen height it always used.
+        let graph_h = if wide { 170.0 } else { 50.0 };
+        // A GPU module has no panel at all when the host reports no GPU, so the
+        // zone must not spend spacing on it (today's behaviour).
+        let draws = |m: &store::ModuleEntry| m.kind != store::ModuleKind::Gpu || has_gpu(st);
+        let graph_kind = |m: &store::ModuleEntry| {
+            matches!(m.kind, store::ModuleKind::Cpu | store::ModuleKind::Gpu)
+        };
+        // At most one header action can fire per frame (a menu closes on use),
+        // so the zone applies it once, after the draw, against the live list.
+        let mut action: Option<(u64, w::ModuleAction)> = None;
+        if !paired {
             let mut first = true;
-            if self.cfg.show_cpu {
-                // 50 not 70: frees room for the new swap/graph rows so
-                // disk io stays in view at half-screen (see render test).
-                self.cpu_box(ui, st, slots, 50.0);
-                first = false;
-            }
-            if self.cfg.show_gpu && has_gpu(st) {
+            for m in modules.iter().filter(|m| draws(m)) {
                 if !first {
                     ui.add_space(6.0);
                 }
-                self.gpu_box(ui, st, slots);
                 first = false;
+                if let Some(a) = self.module_box(ui, st, slots, graph_h, m) {
+                    action = Some((m.id, a));
+                }
             }
-            // Narrow second row: mem/disk left, net right (existing fit).
-            let left_any = self.cfg.show_mem || self.cfg.show_disk;
-            if left_any || self.cfg.show_net {
+        } else if wide {
+            ui.columns(2, |c| {
+                for (col, cui) in c.iter_mut().enumerate() {
+                    let mut first = true;
+                    for m in modules
+                        .iter()
+                        .filter(|m| m.column as usize == col && draws(m))
+                    {
+                        if !first {
+                            cui.add_space(6.0);
+                        }
+                        first = false;
+                        if let Some(a) = self.module_box(cui, st, slots, graph_h, m) {
+                            action = Some((m.id, a));
+                        }
+                    }
+                }
+            });
+        } else {
+            // Narrow paired: graph panels full width, then two lanes.
+            let mut first = true;
+            for m in modules.iter().filter(|m| graph_kind(m) && draws(m)) {
+                if !first {
+                    ui.add_space(6.0);
+                }
+                first = false;
+                if let Some(a) = self.module_box(ui, st, slots, graph_h, m) {
+                    action = Some((m.id, a));
+                }
+            }
+            let compact: Vec<&store::ModuleEntry> =
+                modules.iter().filter(|m| !graph_kind(m)).collect();
+            if !compact.is_empty() {
                 if !first {
                     ui.add_space(6.0);
                 }
                 ui.columns(2, |c| {
-                    let mut first_left = true;
-                    if self.cfg.show_mem {
-                        self.mem_box(&mut c[0], st, slots);
-                        first_left = false;
-                    }
-                    if self.cfg.show_disk {
-                        if !first_left {
-                            c[0].add_space(6.0);
+                    let mut filled = [false; 2];
+                    for (i, m) in compact.iter().enumerate() {
+                        let lane = i % 2;
+                        if filled[lane] {
+                            c[lane].add_space(6.0);
                         }
-                        self.disk_box(&mut c[0], st, slots);
-                    }
-                    if self.cfg.show_net {
-                        self.net_box(&mut c[1], st, slots);
+                        filled[lane] = true;
+                        if let Some(a) = self.module_box(&mut c[lane], st, slots, graph_h, m) {
+                            action = Some((m.id, a));
+                        }
                     }
                 });
             }
         }
+        if let Some((id, a)) = action {
+            self.apply_module_action(id, a, wide && paired);
+        }
+        ui.add_space(6.0);
+        self.add_module_row(ui);
+    }
+
+    /// Draw one module instance and report what its header's actions menu asked
+    /// for, if anything.
+    fn module_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        slots: usize,
+        graph_h: f32,
+        m: &store::ModuleEntry,
+    ) -> Option<w::ModuleAction> {
+        match m.kind {
+            store::ModuleKind::Cpu => self.cpu_box(ui, st, slots, graph_h, m),
+            store::ModuleKind::Gpu => self.gpu_box(ui, st, slots, m),
+            store::ModuleKind::Memory => self.mem_box(ui, st, slots, m),
+            store::ModuleKind::Network => self.net_box(ui, st, slots, m),
+            store::ModuleKind::Disk => self.disk_box(ui, st, slots, m),
+            store::ModuleKind::Unknown => None,
+        }
+    }
+
+    /// The three labels a module header's actions menu shows, in the active
+    /// locale. The widget takes them as data so it never localizes anything.
+    fn module_menu(&self) -> w::ModuleMenuLabels<'static> {
+        let loc = self.loc();
+        w::ModuleMenuLabels {
+            actions: l10n::text(loc, Key::ModuleActions),
+            up: l10n::text(loc, Key::ModuleMoveUp),
+            down: l10n::text(loc, Key::ModuleMoveDown),
+            remove: l10n::text(loc, Key::BtnRemove),
+        }
+    }
+
+    /// Apply one header action. `same_column` is true only when the frame drew
+    /// two side-by-side columns, where "up" means the previous instance in the
+    /// same column; in a single-column frame it means the previous instance in
+    /// the list.
+    fn apply_module_action(&mut self, id: u64, a: w::ModuleAction, same_column: bool) {
+        match a {
+            w::ModuleAction::MoveUp => self.cfg.move_module(id, -1, same_column),
+            w::ModuleAction::MoveDown => self.cfg.move_module(id, 1, same_column),
+            w::ModuleAction::Remove => self.cfg.remove_module(id),
+        }
+        self.save_cfg();
+    }
+
+    /// The zone's Add control: one 24 pt menu button, so it never grows the
+    /// zone into the process table and an empty dashboard still has its way
+    /// back to a panel.
+    fn add_module_row(&mut self, ui: &mut Ui) {
+        let loc = self.loc();
+        let mut add: Option<store::ModuleKind> = None;
+        ui.menu_button(l10n::text(loc, Key::ModuleAdd), |ui| {
+            for kind in store::ModuleKind::ALL {
+                let name = module_name(loc, kind);
+                if ui.button(name).clicked() {
+                    add = Some(kind);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(kind) = add {
+            self.cfg.add_module(kind);
+            self.save_cfg();
+        }
+    }
+
+    /// One config write per user action — never per frame.
+    fn save_cfg(&mut self) {
+        let _ = store::save_config(&self.cfg);
+    }
+
+    /// Per-instance collapse and target, the two states a module body owns.
+    fn set_module_collapsed(&mut self, id: u64, collapsed: bool) {
+        self.cfg.update_module(id, |m| m.collapsed = collapsed);
+        self.save_cfg();
+    }
+
+    fn set_module_target(&mut self, id: u64, target: Option<String>) {
+        self.cfg.update_module(id, |m| m.target = target);
+        self.save_cfg();
     }
 
     fn status_bar(&mut self, ui: &mut Ui, st: &mut State, now: u64) {
@@ -2640,17 +2784,27 @@ impl App {
         });
     }
 
-    fn cpu_box(&mut self, ui: &mut Ui, st: &State, slots: usize, graph_h: f32) {
+    fn cpu_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        slots: usize,
+        graph_h: f32,
+        m: &store::ModuleEntry,
+    ) -> Option<w::ModuleAction> {
         let loc = self.loc();
-        let mut open = !self.cfg.collapsed_cpu;
+        let mut open = !m.collapsed;
         // The header carries the machine's model so it stays readable while
         // the box is collapsed. None (legacy agent) => label alone.
         let model = st.metrics.as_ref().and_then(|m| m.cpu_model.as_deref());
-        w::panel_with_model(
+        let menu = self.module_menu();
+        let act = w::panel_module(
             ui,
             l10n::text(loc, Key::PanelTitleCpu),
             model,
             &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
             |ui| {
                 let Some(m) = &st.metrics else {
                     ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
@@ -2720,33 +2874,64 @@ impl App {
                 }
             },
         );
-        let collapsed = !open;
-        if collapsed != self.cfg.collapsed_cpu {
-            self.cfg.collapsed_cpu = collapsed;
-            let _ = store::save_config(&self.cfg);
+        if open == m.collapsed {
+            self.set_module_collapsed(m.id, !open);
         }
+        act
     }
 
-    fn gpu_box(&mut self, ui: &mut Ui, st: &State, slots: usize) {
+    fn gpu_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        slots: usize,
+        m: &store::ModuleEntry,
+    ) -> Option<w::ModuleAction> {
         let loc = self.loc();
-        let Some(gpus) = st
+        let Some(all) = st
             .metrics
             .as_ref()
             .and_then(|m| m.gpus.as_ref())
             .filter(|g| !g.is_empty())
         else {
-            return;
+            // A host that reports no GPU keeps today's behaviour: no panel.
+            return None;
         };
-        let mut open = !self.cfg.collapsed_gpu;
+        // A pinned index draws that GPU only; one the host does not report
+        // draws the note, never a fallback to the first device.
+        let pinned = m
+            .target
+            .as_deref()
+            .and_then(|t| t.trim().parse::<u32>().ok());
+        let gpus: Vec<_> = match pinned {
+            Some(idx) => all.iter().filter(|g| g.index == idx).collect(),
+            None => all.iter().collect(),
+        };
+        let missing = pinned.filter(|_| gpus.is_empty());
+        let mut open = !m.collapsed;
         // Header carries the first GPU's model (short form, same as the body
         // rows) so it stays readable while the box is collapsed.
         let model = gpus.first().map(|g| w::short_gpu_name(&g.name));
-        w::panel_with_model(
+        let menu = self.module_menu();
+        let act = w::panel_module(
             ui,
             l10n::text(loc, Key::PanelTitleGpu),
             model,
             &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
             |ui| {
+                if let Some(idx) = missing {
+                    ui.label(
+                        RichText::new(l10n::fmt(
+                            loc,
+                            Key::ModuleMissingTarget,
+                            &[&idx.to_string()],
+                        ))
+                        .color(w::dim()),
+                    );
+                    return;
+                }
                 for (i, g) in gpus.iter().enumerate() {
                     let short = w::short_gpu_name(&g.name);
                     ui.horizontal(|ui| {
@@ -2811,218 +2996,313 @@ impl App {
                 }
             },
         );
-        let collapsed = !open;
-        if collapsed != self.cfg.collapsed_gpu {
-            self.cfg.collapsed_gpu = collapsed;
-            let _ = store::save_config(&self.cfg);
+        if open == m.collapsed {
+            self.set_module_collapsed(m.id, !open);
         }
+        act
     }
 
-    fn mem_box(&mut self, ui: &mut Ui, st: &State, slots: usize) {
+    fn mem_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        slots: usize,
+        m: &store::ModuleEntry,
+    ) -> Option<w::ModuleAction> {
         let loc = self.loc();
-        let mut open = !self.cfg.collapsed_mem;
-        w::panel(ui, l10n::text(loc, Key::PanelTitleMem), &mut open, |ui| {
-            let Some(m) = &st.metrics else { return };
-            let f = |u: u64, t: u64| if t == 0 { 0.0 } else { u as f32 / t as f32 };
-            w::meter(
-                ui,
-                l10n::text(loc, Key::MeterUsed),
-                f(m.mem_used, m.mem_total),
-                &format!("{} / {}", view::bytes(m.mem_used), view::bytes(m.mem_total)),
-                Some(w::mem()),
-            );
-            w::meter(
-                ui,
-                l10n::text(loc, Key::MeterSwap),
-                f(m.swap_used, m.swap_total),
-                &format!(
-                    "{} / {}",
-                    view::bytes(m.swap_used),
-                    view::bytes(m.swap_total)
-                ),
-                Some(w::mem()),
-            );
-            let pts: Vec<Point> = st.mem_pct.iter().copied().collect();
-            let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
-            let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
-            w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::mem()), &bands);
-            // Swap history was already tracked in State, just not drawn.
-            // Only drawn when swap exists, to save vertical room.
-            if m.swap_total > 0 {
-                let spts: Vec<Point> = st.swap_pct.iter().copied().collect();
-                let svals: Vec<f64> = spts.iter().map(|p| p.1).collect();
-                let sbands = gap_bands(&point_times(&spts), &gaps_of(st), slots);
-                // Amber (DISK) reads as swap/disk-backed, distinct from RAM green.
-                w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::disk()), &sbands);
-            }
-        });
-        let collapsed = !open;
-        if collapsed != self.cfg.collapsed_mem {
-            self.cfg.collapsed_mem = collapsed;
-            let _ = store::save_config(&self.cfg);
+        let mut open = !m.collapsed;
+        let menu = self.module_menu();
+        let act = w::panel_module(
+            ui,
+            l10n::text(loc, Key::PanelTitleMem),
+            None,
+            &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
+            |ui| {
+                let Some(m) = &st.metrics else { return };
+                let f = |u: u64, t: u64| if t == 0 { 0.0 } else { u as f32 / t as f32 };
+                w::meter(
+                    ui,
+                    l10n::text(loc, Key::MeterUsed),
+                    f(m.mem_used, m.mem_total),
+                    &format!("{} / {}", view::bytes(m.mem_used), view::bytes(m.mem_total)),
+                    Some(w::mem()),
+                );
+                w::meter(
+                    ui,
+                    l10n::text(loc, Key::MeterSwap),
+                    f(m.swap_used, m.swap_total),
+                    &format!(
+                        "{} / {}",
+                        view::bytes(m.swap_used),
+                        view::bytes(m.swap_total)
+                    ),
+                    Some(w::mem()),
+                );
+                let pts: Vec<Point> = st.mem_pct.iter().copied().collect();
+                let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                let bands = gap_bands(&point_times(&pts), &gaps_of(st), slots);
+                w::graph_with_gaps(ui, &vals, slots, 100.0, 24.0, Some(w::mem()), &bands);
+                // Swap history was already tracked in State, just not drawn.
+                // Only drawn when swap exists, to save vertical room.
+                if m.swap_total > 0 {
+                    let spts: Vec<Point> = st.swap_pct.iter().copied().collect();
+                    let svals: Vec<f64> = spts.iter().map(|p| p.1).collect();
+                    let sbands = gap_bands(&point_times(&spts), &gaps_of(st), slots);
+                    // Amber (DISK) reads as swap/disk-backed, distinct from RAM green.
+                    w::graph_with_gaps(ui, &svals, slots, 100.0, 18.0, Some(w::disk()), &sbands);
+                }
+            },
+        );
+        if open == m.collapsed {
+            self.set_module_collapsed(m.id, !open);
         }
+        act
     }
 
-    fn net_box(&mut self, ui: &mut Ui, st: &State, slots: usize) {
+    fn net_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        slots: usize,
+        m: &store::ModuleEntry,
+    ) -> Option<w::ModuleAction> {
         let loc = self.loc();
-        let mut open = !self.cfg.collapsed_net;
-        w::panel(ui, l10n::text(loc, Key::PanelTitleNet), &mut open, |ui| {
-            let ifaces = st.interfaces();
-            if ifaces.is_empty() {
-                return;
-            }
-            let cur = self
-                .cfg
-                .iface
-                .clone()
-                .filter(|i| ifaces.contains(i))
-                .unwrap_or_else(|| ifaces[0].clone());
-            let mut pick = cur.clone();
-            egui::ComboBox::new("iface", l10n::text(loc, Key::LabelInterface))
+        let mut open = !m.collapsed;
+        let menu = self.module_menu();
+        // The picker's write lands after the draw: mutating the list mid-frame
+        // would be invisible to this frame's own `m` snapshot anyway, and one
+        // write per action is the rule.
+        let mut pick_new: Option<String> = None;
+        let act = w::panel_module(
+            ui,
+            l10n::text(loc, Key::PanelTitleNet),
+            None,
+            &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
+            |ui| {
+                let ifaces = st.interfaces();
+                if ifaces.is_empty() {
+                    return;
+                }
+                // A pinned interface is used only while the host reports it; a
+                // missing one draws the note and never falls back to another
+                // NIC, so two instances pinned to two interfaces can never
+                // silently become the same graph.
+                let present = m.target.clone().filter(|t| ifaces.contains(t));
+                let missing = m.target.clone().filter(|t| !ifaces.contains(t));
+                if let Some(t) = &missing {
+                    ui.label(
+                        RichText::new(l10n::fmt(loc, Key::ModuleMissingTarget, &[t]))
+                            .color(w::dim()),
+                    );
+                }
+                let cur = present.unwrap_or_else(|| ifaces[0].clone());
+                let mut pick = cur.clone();
+                egui::ComboBox::new(
+                    egui::Id::unique(("module-iface", m.id)),
+                    l10n::text(loc, Key::LabelInterface),
+                )
                 .selected_text(&pick)
                 .show_ui(ui, |ui| {
                     for i in &ifaces {
                         ui.selectable_value(&mut pick, i.clone(), i);
                     }
                 });
-            if pick != cur {
-                self.cfg.iface = Some(pick.clone());
-                let _ = store::save_config(&self.cfg);
-            }
-            if ui
-                .checkbox(&mut self.cfg.log_scale, l10n::text(loc, Key::LogScale))
-                .changed()
-            {
-                let _ = store::save_config(&self.cfg);
-            }
-            let Some(ring) = st.net.get(&pick) else {
-                ui.label(RichText::new(l10n::text(loc, Key::MeterMeasuring)).color(w::dim()));
-                return;
-            };
-            let take = slots.min(ring.len());
-            let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
-            let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
-            let bands = gap_bands(&times, &gaps_of(st), slots);
-            for (arrow, color, sel) in [("rx", w::rx(), true), ("tx", w::tx(), false)] {
-                let linear: Vec<f64> = recent
-                    .iter()
-                    .map(|r| if sel { r.rx_bps } else { r.tx_bps })
-                    .collect();
-                let peak_lin = linear.iter().copied().fold(0.0, f64::max).max(1024.0);
-                let now = linear.last().copied().unwrap_or(0.0);
-                // Log transform only when toggled; labels stay linear.
-                let (vals, peak) = if self.cfg.log_scale {
-                    let vals: Vec<f64> = linear.iter().map(|v| v.max(1.0).log10()).collect();
-                    let peak = vals.iter().copied().fold(0.0, f64::max).max(3.0);
-                    (vals, peak)
-                } else {
-                    (linear, peak_lin)
+                if pick != cur {
+                    pick_new = Some(pick.clone());
+                }
+                if ui
+                    .checkbox(&mut self.cfg.log_scale, l10n::text(loc, Key::LogScale))
+                    .changed()
+                {
+                    self.save_cfg();
+                }
+                if missing.is_some() {
+                    ui.label(RichText::new(l10n::text(loc, Key::MeterMeasuring)).color(w::dim()));
+                    return;
+                }
+                let Some(ring) = st.net.get(&pick) else {
+                    ui.label(RichText::new(l10n::text(loc, Key::MeterMeasuring)).color(w::dim()));
+                    return;
                 };
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{arrow} {:>11}", view::rate_bits(now)))
-                            .monospace()
-                            .color(color),
-                    );
-                    ui.label(
-                        RichText::new(l10n::fmt(loc, Key::Peak, &[&view::rate_bits(peak_lin)]))
-                            .monospace()
-                            .color(w::dim()),
-                    );
-                });
-                w::graph_with_gaps(ui, &vals, slots, peak, 30.0, Some(color), &bands);
-            }
-        });
-        let collapsed = !open;
-        if collapsed != self.cfg.collapsed_net {
-            self.cfg.collapsed_net = collapsed;
-            let _ = store::save_config(&self.cfg);
+                let take = slots.min(ring.len());
+                let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
+                let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
+                let bands = gap_bands(&times, &gaps_of(st), slots);
+                for (arrow, color, sel) in [("rx", w::rx(), true), ("tx", w::tx(), false)] {
+                    let linear: Vec<f64> = recent
+                        .iter()
+                        .map(|r| if sel { r.rx_bps } else { r.tx_bps })
+                        .collect();
+                    let peak_lin = linear.iter().copied().fold(0.0, f64::max).max(1024.0);
+                    let now = linear.last().copied().unwrap_or(0.0);
+                    // Log transform only when toggled; labels stay linear.
+                    let (vals, peak) = if self.cfg.log_scale {
+                        let vals: Vec<f64> = linear.iter().map(|v| v.max(1.0).log10()).collect();
+                        let peak = vals.iter().copied().fold(0.0, f64::max).max(3.0);
+                        (vals, peak)
+                    } else {
+                        (linear, peak_lin)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{arrow} {:>11}", view::rate_bits(now)))
+                                .monospace()
+                                .color(color),
+                        );
+                        ui.label(
+                            RichText::new(l10n::fmt(loc, Key::Peak, &[&view::rate_bits(peak_lin)]))
+                                .monospace()
+                                .color(w::dim()),
+                        );
+                    });
+                    w::graph_with_gaps(ui, &vals, slots, peak, 30.0, Some(color), &bands);
+                }
+            },
+        );
+        if let Some(t) = pick_new {
+            self.set_module_target(m.id, Some(t));
         }
+        if open == m.collapsed {
+            self.set_module_collapsed(m.id, !open);
+        }
+        act
     }
 
-    fn disk_box(&mut self, ui: &mut Ui, st: &State, slots: usize) {
+    fn disk_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        slots: usize,
+        m: &store::ModuleEntry,
+    ) -> Option<w::ModuleAction> {
         let loc = self.loc();
-        let mut open = !self.cfg.collapsed_disk;
-        w::panel(ui, l10n::text(loc, Key::PanelTitleDisk), &mut open, |ui| {
-            // Fullest first: the disks most likely to need attention stay
-            // visible. Capped at four meters; the busiest-disk graphs below
-            // carry the live rates, so per-disk text lines are gone.
-            let mut disks: Vec<_> = st.disks.iter().filter(|d| d.total > 0).collect();
-            disks.sort_by(|a, b| {
-                let fa = a.total.saturating_sub(a.available) as f64 / a.total as f64;
-                let fb = b.total.saturating_sub(b.available) as f64 / b.total as f64;
-                fb.partial_cmp(&fa)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.name.cmp(&b.name))
-            });
-            if disks.is_empty() {
-                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
-            }
-            for d in disks.iter().take(4) {
-                let used = d.total.saturating_sub(d.available);
-                let name: String = d.name.trim_start_matches("/dev/").chars().take(8).collect();
-                w::meter(
-                    ui,
-                    &name,
-                    used as f32 / d.total as f32,
-                    &format!("{} / {}", view::bytes(used), view::bytes(d.total)),
-                    Some(w::disk()),
-                );
-            }
-            if disks.len() > 4 {
-                ui.label(
-                    RichText::new(l10n::fmt(
-                        loc,
-                        Key::MoreCount,
-                        &[&(disks.len() - 4).to_string()],
-                    ))
-                    .monospace()
-                    .color(w::dim()),
-                );
-            }
-            // r/w history graphs for the picked disk (pin or busiest),
-            // same pattern + log toggle as net. Data rings already
-            // existed in State.
-            if let Some(picked) = pick_disk(&st.disk_io, self.cfg.disk.as_deref())
-                && let Some(ring) = st.disk_io.get(picked)
-            {
-                let name = picked;
-                let take = slots.min(ring.len());
-                if take > 1 {
-                    // Picker state, resolved once for both graph rows. The
-                    // ComboBox itself lives in the read row below: a picker
-                    // row of its own would push these graphs under the
-                    // scroll fold at 1000 px (see renders test).
-                    let mut names: Vec<String> = st.disk_io.keys().cloned().collect();
-                    names.sort();
-                    let current = self.cfg.disk.clone().filter(|d| st.disk_io.contains_key(d));
-                    let mut pick = current.clone();
-                    let selected = current
-                        .clone()
-                        .unwrap_or_else(|| l10n::text(loc, Key::DiskAuto).to_string());
-                    // No choice, no picker: mirrors the host picker rule.
-                    let show_pick = names.len() > 1;
-                    let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
-                    let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
-                    let bands = gap_bands(&times, &gaps_of(st), slots);
-                    for (arrow, color, sel) in [("r", w::rx(), true), ("w", w::tx(), false)] {
-                        let linear: Vec<f64> = recent
-                            .iter()
-                            .map(|r| if sel { r.rx_bps } else { r.tx_bps })
-                            .collect();
-                        let peak_lin = linear.iter().copied().fold(0.0, f64::max).max(1024.0);
-                        let now = linear.last().copied().unwrap_or(0.0);
-                        let (vals, peak) = if self.cfg.log_scale {
-                            let vals: Vec<f64> =
-                                linear.iter().map(|v| v.max(1.0).log10()).collect();
-                            let peak = vals.iter().copied().fold(0.0, f64::max).max(3.0);
-                            (vals, peak)
-                        } else {
-                            (linear, peak_lin)
-                        };
-                        ui.horizontal(|ui| {
-                            if show_pick && arrow == "r" {
-                                egui::ComboBox::new("disk", l10n::text(loc, Key::ComboDisk))
+        let mut open = !m.collapsed;
+        let menu = self.module_menu();
+        // The picker's write lands after the draw (one write per action).
+        let mut pick_new: Option<Option<String>> = None;
+        let act = w::panel_module(
+            ui,
+            l10n::text(loc, Key::PanelTitleDisk),
+            None,
+            &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
+            |ui| {
+                // A pinned instance shows that one disk — its meter and its
+                // graphs. An unpinned one keeps today's rule: fullest first,
+                // capped at four meters, graphs on the busiest disk.
+                let pinned = m.target.clone();
+                let mut disks: Vec<_> = st.disks.iter().filter(|d| d.total > 0).collect();
+                if let Some(t) = &pinned {
+                    disks.retain(|d| disk_matches(&d.name, t));
+                } else {
+                    // Fullest first: the disks most likely to need attention
+                    // stay visible. The graphs below carry the live rates, so
+                    // per-disk text lines are gone.
+                    disks.sort_by(|a, b| {
+                        let fa = a.total.saturating_sub(a.available) as f64 / a.total as f64;
+                        let fb = b.total.saturating_sub(b.available) as f64 / b.total as f64;
+                        fb.partial_cmp(&fa)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(a.name.cmp(&b.name))
+                    });
+                }
+                if let Some(t) = &pinned
+                    && disks.is_empty()
+                {
+                    // A target this host does not report reads as the note plus
+                    // this kind's normal empty state — never another disk's
+                    // numbers.
+                    ui.label(
+                        RichText::new(l10n::fmt(loc, Key::ModuleMissingTarget, &[t]))
+                            .color(w::dim()),
+                    );
+                } else if pinned.is_none() && disks.is_empty() {
+                    ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
+                }
+                let cap = if pinned.is_some() { 1 } else { 4 };
+                for d in disks.iter().take(cap) {
+                    let used = d.total.saturating_sub(d.available);
+                    let name: String = d.name.trim_start_matches("/dev/").chars().take(8).collect();
+                    w::meter(
+                        ui,
+                        &name,
+                        used as f32 / d.total as f32,
+                        &format!("{} / {}", view::bytes(used), view::bytes(d.total)),
+                        Some(w::disk()),
+                    );
+                }
+                if pinned.is_none() && disks.len() > 4 {
+                    ui.label(
+                        RichText::new(l10n::fmt(
+                            loc,
+                            Key::MoreCount,
+                            &[&(disks.len() - 4).to_string()],
+                        ))
+                        .monospace()
+                        .color(w::dim()),
+                    );
+                }
+                // r/w history graphs for this instance's disk (its pinned
+                // target, or the busiest one when it has none). A pinned target
+                // the host does not report draws no graphs and no fallback.
+                let picked: Option<&str> = match &pinned {
+                    Some(t) => st
+                        .disk_io
+                        .keys()
+                        .find(|k| disk_matches(k, t))
+                        .map(String::as_str),
+                    None => pick_disk(&st.disk_io, None),
+                };
+                if let Some(picked) = picked
+                    && let Some(ring) = st.disk_io.get(picked)
+                {
+                    let name = picked;
+                    let take = slots.min(ring.len());
+                    if take > 1 {
+                        // Picker state, resolved once for both graph rows. The
+                        // ComboBox itself lives in the read row below: a picker
+                        // row of its own would push these graphs under the
+                        // scroll fold at 1000 px (see renders test).
+                        let mut names: Vec<String> = st.disk_io.keys().cloned().collect();
+                        names.sort();
+                        let current = pinned
+                            .clone()
+                            .filter(|d| st.disk_io.keys().any(|k| disk_matches(k, d)));
+                        let mut pick = current.clone();
+                        let selected = current
+                            .clone()
+                            .unwrap_or_else(|| l10n::text(loc, Key::DiskAuto).to_string());
+                        // No choice, no picker: mirrors the host picker rule.
+                        let show_pick = names.len() > 1;
+                        let recent: Vec<_> = ring.iter().skip(ring.len() - take).copied().collect();
+                        let times: Vec<u64> = recent.iter().map(|r| r.t_ms).collect();
+                        let bands = gap_bands(&times, &gaps_of(st), slots);
+                        for (arrow, color, sel) in [("r", w::rx(), true), ("w", w::tx(), false)] {
+                            let linear: Vec<f64> = recent
+                                .iter()
+                                .map(|r| if sel { r.rx_bps } else { r.tx_bps })
+                                .collect();
+                            let peak_lin = linear.iter().copied().fold(0.0, f64::max).max(1024.0);
+                            let now = linear.last().copied().unwrap_or(0.0);
+                            let (vals, peak) = if self.cfg.log_scale {
+                                let vals: Vec<f64> =
+                                    linear.iter().map(|v| v.max(1.0).log10()).collect();
+                                let peak = vals.iter().copied().fold(0.0, f64::max).max(3.0);
+                                (vals, peak)
+                            } else {
+                                (linear, peak_lin)
+                            };
+                            ui.horizontal(|ui| {
+                                if show_pick && arrow == "r" {
+                                    egui::ComboBox::new(
+                                        egui::Id::unique(("module-disk", m.id)),
+                                        l10n::text(loc, Key::ComboDisk),
+                                    )
                                     .selected_text(&selected)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
@@ -3038,39 +3318,41 @@ impl App {
                                             );
                                         }
                                     });
-                                if pick != current {
-                                    self.cfg.disk = pick.clone();
-                                    let _ = store::save_config(&self.cfg);
+                                    if pick != current {
+                                        pick_new = Some(pick.clone());
+                                    }
                                 }
-                            }
-                            ui.label(
-                                RichText::new(format!(
-                                    "{name} {arrow} {:>10}",
-                                    view::bytes(now as u64)
-                                ))
-                                .monospace()
-                                .color(color),
-                            );
-                            ui.label(
-                                RichText::new(l10n::fmt(
-                                    loc,
-                                    Key::Peak,
-                                    &[&view::bytes(peak_lin as u64)],
-                                ))
-                                .monospace()
-                                .color(w::dim()),
-                            );
-                        });
-                        w::graph_with_gaps(ui, &vals, slots, peak, 18.0, Some(color), &bands);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{name} {arrow} {:>10}",
+                                        view::bytes(now as u64)
+                                    ))
+                                    .monospace()
+                                    .color(color),
+                                );
+                                ui.label(
+                                    RichText::new(l10n::fmt(
+                                        loc,
+                                        Key::Peak,
+                                        &[&view::bytes(peak_lin as u64)],
+                                    ))
+                                    .monospace()
+                                    .color(w::dim()),
+                                );
+                            });
+                            w::graph_with_gaps(ui, &vals, slots, peak, 18.0, Some(color), &bands);
+                        }
                     }
                 }
-            }
-        });
-        let collapsed = !open;
-        if collapsed != self.cfg.collapsed_disk {
-            self.cfg.collapsed_disk = collapsed;
-            let _ = store::save_config(&self.cfg);
+            },
+        );
+        if let Some(t) = pick_new {
+            self.set_module_target(m.id, t);
         }
+        if open == m.collapsed {
+            self.set_module_collapsed(m.id, !open);
+        }
+        act
     }
 
     /// Compact per-process detail. Hidden unless a row is selected; never
@@ -5263,6 +5545,7 @@ impl App {
                 let tabs: Vec<(SettingsTab, &str)> = vec![
                     (SettingsTab::Sources, l10n::text(loc, Key::TabSources)),
                     (SettingsTab::Display, l10n::text(loc, Key::TabDisplay)),
+                    (SettingsTab::Modules, l10n::text(loc, Key::TabModules)),
                     (SettingsTab::Theme, l10n::text(loc, Key::TabTheme)),
                     (SettingsTab::Connection, l10n::text(loc, Key::TabConnection)),
                     #[cfg(not(feature = "store"))]
@@ -5284,9 +5567,12 @@ impl App {
                         }
                     }
                 };
-                // Five tab labels do not fit one line in a 480x420 window at
-                // 200% zoom, so the row wraps when the window is small. Above
-                // that threshold it stays one line, exactly as before.
+                // Six tab labels fit one line at 520 pt (measured: all six
+                // share one row) and take two rows at 200% zoom in a 480x420
+                // window, where the content cap shrinks to ~240 pt. The
+                // threshold is re-derived for the sixth tab by
+                // `settings_tab_row_fits_six_labels_at_the_threshold`, not
+                // inherited from the five-tab value.
                 if screen_w >= 520.0 {
                     ui.horizontal(&mut row);
                 } else {
@@ -5305,6 +5591,17 @@ impl App {
                 match self.settings_tab {
                     SettingsTab::Sources => self.settings_sources(ctx, ui),
                     SettingsTab::Display => self.settings_display(ui),
+                    // The Modules pane lists every instance with four action
+                    // buttons, so it can outgrow a short window: its body
+                    // scrolls inside a height capped to the window, minus the
+                    // title and tab row, exactly like the Theme pane.
+                    SettingsTab::Modules => {
+                        let max_h = (ui.ctx().content_rect().height() - 140.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-modules-scroll")
+                            .max_height(max_h)
+                            .show(ui, |ui| self.settings_modules(ui));
+                    }
                     // The Theme pane is the tallest tab (three schemes, user
                     // files, folder path and two notes). In a 480x420 window it
                     // ran past the bottom edge, so its body scrolls inside a
@@ -5748,37 +6045,189 @@ impl App {
         }
     }
 
-    fn settings_display(&mut self, ui: &mut Ui) {
+    /// Settings → Modules: the dashboard's module list, in order, with the
+    /// controls that manage it (add, move, switch column, remove, reset, and
+    /// the layout choice). Every action writes the config once.
+    fn settings_modules(&mut self, ui: &mut Ui) {
         let loc = self.loc();
+        // Collected during the draw and applied once afterwards: the list is a
+        // snapshot, so it is never mutated while it is being iterated.
+        let mut edit: Option<ModuleEdit> = None;
         ui.label(
             RichText::new(l10n::text(loc, Key::PanelsHeader))
                 .strong()
                 .color(w::text()),
         );
-        egui::Grid::new("panels")
-            .num_columns(3)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                let changed_cpu = ui
-                    .checkbox(&mut self.cfg.show_cpu, l10n::text(loc, Key::PanelCpu))
-                    .changed();
-                let changed_gpu = ui
-                    .checkbox(&mut self.cfg.show_gpu, l10n::text(loc, Key::PanelGpu))
-                    .changed();
-                let changed_mem = ui
-                    .checkbox(&mut self.cfg.show_mem, l10n::text(loc, Key::PanelMem))
-                    .changed();
-                ui.end_row();
-                let changed_net = ui
-                    .checkbox(&mut self.cfg.show_net, l10n::text(loc, Key::PanelNet))
-                    .changed();
-                let changed_disk = ui
-                    .checkbox(&mut self.cfg.show_disk, l10n::text(loc, Key::PanelDisk))
-                    .changed();
-                if changed_cpu || changed_gpu || changed_mem || changed_net || changed_disk {
-                    let _ = store::save_config(&self.cfg);
+        // Layout: the one setting that applies to the whole zone.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(l10n::text(loc, Key::ModuleLayout)).color(w::dim()));
+            for layout in store::ModuleLayout::ALL {
+                let selected = self.cfg.resolved_module_layout() == layout;
+                let key = match layout {
+                    store::ModuleLayout::Paired => Key::ModuleLayoutPaired,
+                    store::ModuleLayout::Stacked => Key::ModuleLayoutStacked,
+                };
+                if ui
+                    .selectable_label(selected, l10n::text(loc, key))
+                    .clicked()
+                {
+                    self.cfg.module_layout = layout.id().to_string();
+                    self.save_cfg();
+                }
+            }
+        });
+        ui.separator();
+        // The pane's primary actions sit above the list, so Add and Reset stay
+        // on screen at 480x420 (and at 200% zoom) where only part of the list
+        // fits and the rest scrolls.
+        ui.horizontal_wrapped(|ui| {
+            ui.menu_button(l10n::text(loc, Key::ModuleAdd), |ui| {
+                for kind in store::ModuleKind::ALL {
+                    if ui.button(module_name(loc, kind)).clicked() {
+                        edit = Some(ModuleEdit::Add(kind));
+                        ui.close();
+                    }
                 }
             });
+            if ui.button(l10n::text(loc, Key::ModuleReset)).clicked() {
+                edit = Some(ModuleEdit::Reset);
+            }
+        });
+        ui.label(
+            RichText::new(l10n::text(loc, Key::ModuleResetNote))
+                .small()
+                .color(w::dim()),
+        );
+        ui.separator();
+        // CPU and memory take no target; one line says so for both, instead of
+        // repeating a note under every such instance or offering a picker that
+        // would do nothing.
+        ui.label(
+            RichText::new(l10n::text(loc, Key::ModuleNoTarget))
+                .small()
+                .color(w::dim()),
+        );
+        let modules = self.cfg.module_list();
+        let paired = self.cfg.resolved_module_layout() == store::ModuleLayout::Paired;
+        if modules.is_empty() {
+            ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
+        }
+        for (i, m) in modules.iter().enumerate() {
+            // Position within this instance's column decides which move
+            // buttons can act, so an edge button is disabled, never a no-op
+            // that looks broken.
+            let column: Vec<&store::ModuleEntry> =
+                modules.iter().filter(|e| e.column == m.column).collect();
+            let slot = column.iter().position(|e| e.id == m.id).unwrap_or(0);
+            let first = slot == 0;
+            let last = slot + 1 == column.len();
+            // One row per instance: name, column, target, then its four
+            // actions. Wrapped, so a narrow (or 200 % zoom) pane stacks them
+            // instead of clipping, and the whole list fits a short window
+            // without scrolling five separate blocks.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("{}. {}", i + 1, module_name(loc, m.kind)))
+                        .monospace()
+                        .strong()
+                        .color(w::text()),
+                );
+                ui.label(
+                    RichText::new(if m.column == 0 {
+                        l10n::text(loc, Key::ModuleColumnLeft)
+                    } else {
+                        l10n::text(loc, Key::ModuleColumnRight)
+                    })
+                    .monospace()
+                    .color(w::dim()),
+                );
+                if m.kind.takes_target() {
+                    // A text field, not a picker: this pane draws without the
+                    // live state, and the dashboard headers carry the pickers.
+                    // A target the host does not report shows the module's note
+                    // rather than silently falling back.
+                    let mut text = m.target.clone().unwrap_or_default();
+                    ui.label(RichText::new(l10n::text(loc, Key::ModuleTarget)).color(w::dim()));
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut text)
+                                .hint_text(l10n::text(loc, Key::DiskAuto))
+                                .desired_width(110.0),
+                        )
+                        .accessible_name(l10n::text(loc, Key::ModuleTarget));
+                    if field.changed() {
+                        let t = text.trim().to_string();
+                        edit = Some(ModuleEdit::Target(m.id, (!t.is_empty()).then_some(t)));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !first,
+                        egui::Button::new(l10n::text(loc, Key::ModuleMoveUp)),
+                    )
+                    .clicked()
+                {
+                    edit = Some(ModuleEdit::Move(m.id, -1));
+                }
+                if ui
+                    .add_enabled(
+                        !last,
+                        egui::Button::new(l10n::text(loc, Key::ModuleMoveDown)),
+                    )
+                    .clicked()
+                {
+                    edit = Some(ModuleEdit::Move(m.id, 1));
+                }
+                let other = if m.column == 0 {
+                    Key::ModuleColumnRight
+                } else {
+                    Key::ModuleColumnLeft
+                };
+                if ui
+                    .add_enabled(paired, egui::Button::new(l10n::text(loc, other)))
+                    .on_hover_text(l10n::text(loc, Key::ModuleOtherColumn))
+                    .clicked()
+                {
+                    edit = Some(ModuleEdit::Column(m.id, 1u8 - m.column.min(1)));
+                }
+                if ui.button(l10n::text(loc, Key::BtnRemove)).clicked() {
+                    edit = Some(ModuleEdit::Remove(m.id));
+                }
+            });
+        }
+        ui.separator();
+        match edit {
+            Some(ModuleEdit::Move(id, dir)) => {
+                self.cfg.move_module(id, dir, paired);
+                self.save_cfg();
+            }
+            Some(ModuleEdit::Column(id, col)) => {
+                self.cfg.set_module_column(id, col);
+                self.save_cfg();
+            }
+            Some(ModuleEdit::Remove(id)) => {
+                self.cfg.remove_module(id);
+                self.save_cfg();
+            }
+            Some(ModuleEdit::Target(id, t)) => self.set_module_target(id, t),
+            Some(ModuleEdit::Add(kind)) => {
+                self.cfg.add_module(kind);
+                self.save_cfg();
+            }
+            Some(ModuleEdit::Reset) => {
+                self.cfg.reset_modules();
+                self.save_cfg();
+            }
+            None => {}
+        }
+    }
+
+    fn settings_display(&mut self, ui: &mut Ui) {
+        let loc = self.loc();
+        // The panel visibility grid moved to the Modules pane: a checkbox
+        // cannot express duplicates, order or targets, and unticking one would
+        // remove every instance of that kind. This pane keeps the settings that
+        // still apply to the whole dashboard.
         let top_height = ui
             .add(
                 egui::Slider::new(&mut self.cfg.top_frac, 0.25..=0.75)
@@ -10019,12 +10468,574 @@ mod tests {
         app.settings_open = true;
         app.settings_tab = SettingsTab::Display;
         let t = render(&mut app, 960.0, 1000.0);
-        for s in ["Panels", "Top height", "log scale"] {
+        for s in ["Top height", "log scale", "Language"] {
             assert!(t.iter().any(|x| x.contains(s)), "{s} missing: {t:?}");
         }
+        // The panel grid moved to the Modules pane: a checkbox cannot express
+        // duplicates, order or targets, so it must not linger here as a second
+        // surface writing the same state.
+        assert!(
+            !t.iter().any(|x| x == "Panels"),
+            "the panel grid is still on the Display tab: {t:?}"
+        );
         assert!(
             !t.iter().any(|x| x.contains("Agent URL")),
             "connection fields leak: {t:?}"
+        );
+    }
+
+    /// Six tab labels fit one row at the threshold the tab row uses (520 pt of
+    /// window) and wrap below it. Re-derived for the sixth tab rather than
+    /// inherited: the row only wraps when the labels no longer fit.
+    #[test]
+    fn settings_tab_row_fits_six_labels_at_the_threshold() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Modules;
+        let mut labels = vec!["Sources", "Display", "Modules", "Theme", "Connection"];
+        if cfg!(not(feature = "store")) {
+            labels.push("Updates");
+        }
+        let rows = |f: &a11y::Frame| -> usize {
+            let mut ys: Vec<i32> = f
+                .nodes
+                .iter()
+                .filter(|n| n.name().is_some_and(|s| labels.contains(&s)))
+                .filter_map(|n| n.rect.map(|r| r[1] as i32))
+                .collect();
+            ys.sort();
+            ys.dedup();
+            ys.len()
+        };
+        let mut walk = a11y::Walk::new();
+        let f = walk.settle(&mut app, (520.0, 1000.0));
+        assert_eq!(rows(&f), 1, "the tab row must stay one line at 520 px");
+        // 200 % zoom in a 480x420 window is the case the wrap exists for: the
+        // content cap shrinks to ~240 pt and the six labels take two rows.
+        let mut walk = a11y::Walk::at_zoom(2.0);
+        let f = walk.settle(&mut app, (480.0, 420.0));
+        assert_eq!(rows(&f), 2, "at 200 % zoom the tab row wraps to two lines");
+    }
+
+    /// The Modules pane is the dashboard's list editor: the five kinds, their
+    /// order controls, the layout choice and the reset, all on one surface.
+    #[test]
+    fn modules_tab_lists_the_modules_and_their_controls() {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Modules;
+        let t = render(&mut app, 960.0, 1000.0);
+        for s in [
+            "Panels",
+            "Add module",
+            "Reset to defaults",
+            "Two columns",
+            "CPU",
+            "Mem",
+            "Disk",
+        ] {
+            assert!(t.iter().any(|x| x.contains(s)), "{s} missing: {t:?}");
+        }
+        // CPU and memory take no target, and the pane says so instead of
+        // offering a picker that would do nothing.
+        assert!(
+            t.iter().any(|x| x.contains("same data")),
+            "the same-data note is missing: {t:?}"
+        );
+    }
+
+    // ---- Dashboard modules: the list, its controls, per-instance targets ----
+
+    /// A module header's position, from the AccessKit tree: order and columns
+    /// come from the real layout, not from a flat list of painted strings.
+    fn header_pos(f: &a11y::Frame, title: &str) -> (f32, f32) {
+        f.nodes
+            .iter()
+            .find(|n| n.name().is_some_and(|s| s.starts_with(title)))
+            .and_then(|n| n.rect)
+            .map(|r| (r[0], r[1]))
+            .unwrap_or_else(|| panic!("{title} header missing from the tree"))
+    }
+
+    /// Two disks, two GPUs (and the two interfaces `fake_state` already has),
+    /// each with its own numbers, so a pinned module has something distinct to
+    /// show. Applied as events, never by widening the shared base fixture.
+    fn fake_second_devices(app: &App, now: u64) {
+        let disk = |name: &str, total: u64, available: u64| DiskInfo {
+            name: name.to_string(),
+            total,
+            available,
+            temperature: None,
+            is_partition: false,
+        };
+        let mut s = app.shared().lock().unwrap().clone();
+        s.apply(
+            Event::Disks {
+                d: vec![
+                    disk("/dev/nvme0n1", 1 << 40, 1 << 39),
+                    disk("/dev/sda", 2 << 40, 1 << 40),
+                ],
+                recv_ms: now,
+            },
+            now,
+        );
+        if let Some(mut m) = s.metrics.clone() {
+            m.sampled_at_ms = now;
+            m.disks = vec![
+                disk("/dev/nvme0n1", 1 << 40, 1 << 39),
+                disk("/dev/sda", 2 << 40, 1 << 40),
+            ];
+            m.disk_io = vec![
+                ebbtop_core::wire::DiskIo {
+                    name: "nvme0n1".into(),
+                    read_bytes: 4_000_000,
+                    written_bytes: 1_000_000,
+                },
+                ebbtop_core::wire::DiskIo {
+                    name: "sda".into(),
+                    read_bytes: 900_000,
+                    written_bytes: 100_000,
+                },
+            ];
+            m.gpus = Some(vec![
+                GpuMetrics {
+                    name: "GPU Alpha".into(),
+                    utilization_gpu_pct: 37,
+                    mem_used_bytes: 1 << 30,
+                    mem_total_bytes: 4 << 30,
+                    temperature_c: Some(56.0),
+                    index: 0,
+                },
+                GpuMetrics {
+                    name: "GPU Beta".into(),
+                    utilization_gpu_pct: 84,
+                    mem_used_bytes: 2 << 30,
+                    mem_total_bytes: 8 << 30,
+                    temperature_c: Some(70.0),
+                    index: 1,
+                },
+            ]);
+            s.apply(Event::Metrics { m, recv_ms: now }, now);
+        }
+        *app.shared().lock().unwrap() = s;
+    }
+
+    fn modules_app() -> App {
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        fake_state(&app, client::now_ms());
+        app
+    }
+
+    /// The default screen draws today's five modules, in today's order, with
+    /// CPU+GPU in the left column and memory, network and disk in the right one
+    /// at 1920x1080 — and base's narrow packing at 960x1000.
+    #[test]
+    fn modules_default_order_and_columns() {
+        let mut app = modules_app();
+        let mut walk = a11y::Walk::new();
+        let f = walk.settle(&mut app, (1920.0, 1080.0));
+        let (cpu_x, cpu_y) = header_pos(&f, "v cpu");
+        let (gpu_x, gpu_y) = header_pos(&f, "v gpu");
+        let (mem_x, mem_y) = header_pos(&f, "v mem");
+        let (net_x, net_y) = header_pos(&f, "v net");
+        let (disk_x, disk_y) = header_pos(&f, "v disk");
+        assert!(
+            (cpu_x - gpu_x).abs() < 1.0,
+            "cpu and gpu share the left column"
+        );
+        assert!(gpu_y > cpu_y, "gpu sits under cpu");
+        assert!(
+            (mem_x - net_x).abs() < 1.0 && (net_x - disk_x).abs() < 1.0,
+            "memory, network and disk share the right column"
+        );
+        assert!(
+            mem_y < net_y && net_y < disk_y,
+            "the right column keeps its order"
+        );
+        assert!(
+            mem_x > cpu_x + 100.0,
+            "the right column starts right of the left"
+        );
+
+        // Narrow: graph panels full width, then two lanes (memory and disk
+        // left, network right) — the arrangement the previous build drew.
+        let mut walk = a11y::Walk::new();
+        let f = walk.settle(&mut app, (960.0, 1000.0));
+        let (_, cpu_y) = header_pos(&f, "v cpu");
+        let (mem_x, mem_y) = header_pos(&f, "v mem");
+        let (net_x, _) = header_pos(&f, "v net");
+        let (disk_x, disk_y) = header_pos(&f, "v disk");
+        assert!(cpu_y < mem_y, "cpu spans the frame above the lanes");
+        assert!((mem_x - disk_x).abs() < 1.0, "memory and disk share a lane");
+        assert!(net_x > mem_x, "network is the other lane");
+        assert!(disk_y > mem_y, "disk follows memory in its lane");
+    }
+
+    /// Drive one primary-button click at `pos` through the headless walk.
+    fn walk_click(w: &mut a11y::Walk, app: &mut App, pos: egui::Pos2) {
+        let btn = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let screen = (1920.0, 1080.0);
+        w.frame(app, screen, vec![egui::Event::PointerMoved(pos)]);
+        w.frame(app, screen, vec![btn(true)]);
+        w.frame(app, screen, vec![btn(false)]);
+        w.frame(app, screen, vec![]);
+    }
+
+    /// A click on a module's title still collapses it, and a click on that
+    /// module's actions control opens the menu without touching any state: the
+    /// header's hit target stops where the control starts.
+    #[test]
+    fn modules_header_and_actions_clicks_do_not_cross() {
+        let mut app = modules_app();
+        let mut walk = a11y::Walk::new();
+        let f = walk.settle(&mut app, (1920.0, 1080.0));
+        let rect_of = |f: &a11y::Frame, pred: &dyn Fn(&str) -> bool| -> egui::Rect {
+            let r = f
+                .nodes
+                .iter()
+                .find(|n| n.name().is_some_and(pred))
+                .and_then(|n| n.rect)
+                .expect("node with bounds");
+            egui::Rect::from_min_max(egui::pos2(r[0], r[1]), egui::pos2(r[2], r[3]))
+        };
+        let header = rect_of(&f, &|n| n.starts_with("v cpu"));
+        let actions = rect_of(&f, &|n| n == "Actions");
+        walk_click(
+            &mut walk,
+            &mut app,
+            egui::pos2(header.min.x + 12.0, header.center().y),
+        );
+        assert!(
+            app.cfg.module_list()[0].collapsed,
+            "a click on the title still collapses the module"
+        );
+        let before = app.cfg.module_list();
+        walk_click(&mut walk, &mut app, actions.center());
+        assert_eq!(
+            app.cfg.module_list(),
+            before,
+            "the actions click must not collapse, move or remove anything"
+        );
+        let f = walk.frame(&mut app, (1920.0, 1080.0), vec![]);
+        assert!(
+            f.by_name("Remove").is_some(),
+            "the actions click opens the menu instead"
+        );
+    }
+
+    /// Removing one instance changes nothing about the others, and adding one
+    /// appends it expanded and unpinned.
+    #[test]
+    fn modules_add_and_remove_change_only_what_they_name() {
+        let mut app = modules_app();
+        let ids: Vec<u64> = app.cfg.module_list().iter().map(|m| m.id).collect();
+        let (cpu, mem, net, disk) = (ids[0], ids[2], ids[3], ids[4]);
+        app.cfg.update_module(mem, |m| m.collapsed = true);
+        app.cfg
+            .update_module(disk, |m| m.target = Some("nvme0n1".into()));
+        app.cfg.remove_module(net);
+        let list = app.cfg.module_list();
+        assert_eq!(list.len(), 4);
+        assert_eq!(
+            list.iter().position(|m| m.id == cpu),
+            Some(0),
+            "order intact"
+        );
+        assert!(
+            list.iter()
+                .find(|m| m.id == mem)
+                .is_some_and(|m| m.collapsed),
+            "the collapsed sibling stayed collapsed"
+        );
+        assert_eq!(
+            list.iter()
+                .find(|m| m.id == disk)
+                .and_then(|m| m.target.clone())
+                .as_deref(),
+            Some("nvme0n1"),
+            "the pinned sibling kept its target"
+        );
+        let added = app.cfg.add_module(store::ModuleKind::Memory);
+        let list = app.cfg.module_list();
+        let m = list
+            .iter()
+            .find(|x| x.id == added)
+            .expect("the new instance");
+        assert_eq!(m.kind, store::ModuleKind::Memory);
+        assert!(
+            !m.collapsed && m.target.is_none(),
+            "new instances start plain"
+        );
+        assert_eq!(
+            list.iter()
+                .filter(|x| x.kind == store::ModuleKind::Memory)
+                .count(),
+            2,
+            "duplicates of one kind are allowed"
+        );
+    }
+
+    /// With every module removed the dashboard still draws: the Add control is
+    /// the way back and the process zone is untouched.
+    #[test]
+    fn modules_remove_all_keeps_the_dashboard_drawable() {
+        let mut app = modules_app();
+        for m in app.cfg.module_list() {
+            app.cfg.remove_module(m.id);
+        }
+        assert!(app.cfg.module_list().is_empty());
+        let t = render(&mut app, 480.0, 420.0);
+        assert!(
+            t.iter().any(|x| x.contains("Add module")),
+            "the way back is on screen: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x.contains("v proc")),
+            "the process zone is untouched: {t:?}"
+        );
+        assert!(
+            !t.iter().any(|x| x.contains("v cpu")),
+            "no module remains: {t:?}"
+        );
+    }
+
+    /// Collapse is per instance, and the legacy projection reports the first
+    /// instance of the kind.
+    #[test]
+    fn modules_per_instance_collapse_is_independent() {
+        let mut app = modules_app();
+        let first = app.cfg.module_list()[0].id;
+        app.cfg.update_module(first, |m| m.collapsed = true);
+        app.cfg.add_module(store::ModuleKind::Cpu);
+        let t = render(&mut app, 1920.0, 1080.0);
+        assert!(
+            t.iter().any(|x| x.starts_with("> cpu")),
+            "one instance is collapsed: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x.starts_with("v cpu")),
+            "the other stays open: {t:?}"
+        );
+        assert!(
+            app.cfg.collapsed_cpu,
+            "the projection reads the first instance"
+        );
+    }
+
+    /// A move swaps neighbours and carries collapse and target with the
+    /// instance; the drawn order follows.
+    #[test]
+    fn modules_reorder_preserves_identity() {
+        let mut app = modules_app();
+        let ids: Vec<u64> = app.cfg.module_list().iter().map(|m| m.id).collect();
+        app.cfg.update_module(ids[0], |m| m.collapsed = true);
+        app.cfg.move_module(ids[1], -1, true);
+        let list = app.cfg.module_list();
+        assert_eq!(list[0].id, ids[1], "gpu moved above cpu");
+        assert_eq!(list[1].id, ids[0]);
+        assert!(list[1].collapsed, "collapse rides with the instance");
+        let t = render(&mut app, 1920.0, 1080.0);
+        let gpu = t
+            .iter()
+            .position(|x| x.starts_with("v gpu"))
+            .expect("gpu header");
+        let cpu = t
+            .iter()
+            .position(|x| x.starts_with("> cpu"))
+            .expect("cpu header");
+        assert!(gpu < cpu, "the frame follows the new order: {t:?}");
+    }
+
+    /// Reset restores exactly the pristine list; the layout choice is separate.
+    #[test]
+    fn modules_reset_restores_the_pristine_list() {
+        let mut app = modules_app();
+        let first = app.cfg.module_list()[0].id;
+        app.cfg.add_module(store::ModuleKind::Disk);
+        app.cfg.update_module(first, |m| m.collapsed = true);
+        app.cfg.module_layout = "stacked".into();
+        app.cfg.reset_modules();
+        assert_eq!(app.cfg.module_list(), store::default_module_list());
+        assert_eq!(
+            app.cfg.module_layout, "stacked",
+            "the layout is a zone setting, not part of the list"
+        );
+    }
+
+    /// Two instances of one kind carry their own widget ids: two pickers, both
+    /// on screen, each naming its own interface.
+    #[test]
+    fn modules_duplicates_have_their_own_pickers() {
+        let mut app = modules_app();
+        let net = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .find(|m| m.kind == store::ModuleKind::Network)
+            .expect("a network instance")
+            .id;
+        app.cfg.update_module(net, |m| m.target = Some("lo".into()));
+        let second = app.cfg.add_module(store::ModuleKind::Network);
+        app.cfg
+            .update_module(second, |m| m.target = Some("wlp59s0".into()));
+        let mut walk = a11y::Walk::new();
+        let f = walk.settle(&mut app, (1920.0, 1080.0));
+        let ids: std::collections::BTreeSet<String> = f
+            .nodes
+            .iter()
+            .filter(|n| n.role == egui::Role::ComboBox)
+            .map(|n| format!("{:?}", n.id))
+            .collect();
+        assert_eq!(ids.len(), 2, "two instances expose two distinct pickers");
+        let t = render(&mut app, 1920.0, 1080.0);
+        assert!(t.iter().any(|x| x == "lo"), "one picker names lo: {t:?}");
+        assert!(
+            t.iter().any(|x| x == "wlp59s0"),
+            "the other names the wifi NIC: {t:?}"
+        );
+    }
+
+    /// The list and the layout survive a restart (one save, one load).
+    #[test]
+    fn modules_survive_a_restart() {
+        let p = std::env::temp_dir().join(format!(
+            "ebbtop-modules-restart-{}.json",
+            std::process::id()
+        ));
+        store::set_test_config(Some(p.clone()));
+        let mut app = modules_app();
+        let first = app.cfg.module_list()[0].id;
+        app.cfg.update_module(first, |m| m.collapsed = true);
+        app.cfg.add_module(store::ModuleKind::Disk);
+        app.cfg.module_layout = "stacked".into();
+        app.save_cfg();
+        let back = store::load_config();
+        store::set_test_config(None);
+        assert_eq!(back.module_list(), app.cfg.module_list());
+        assert_eq!(back.resolved_module_layout(), store::ModuleLayout::Stacked);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Two disks pinned to two devices draw their own meters, each formatted
+    /// from that disk's own numbers.
+    #[test]
+    fn target_two_disks_show_their_own_usage() {
+        let mut app = modules_app();
+        fake_second_devices(&app, client::now_ms());
+        let disk = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .find(|m| m.kind == store::ModuleKind::Disk)
+            .expect("a disk instance")
+            .id;
+        app.cfg
+            .update_module(disk, |m| m.target = Some("sda".into()));
+        let second = app.cfg.add_module(store::ModuleKind::Disk);
+        app.cfg
+            .update_module(second, |m| m.target = Some("/dev/nvme0n1".into()));
+        let t = render(&mut app, 1920.0, 1600.0);
+        let sda = format!(
+            "{} / {}",
+            view::bytes((2u64 << 40) - (1u64 << 40)),
+            view::bytes(2u64 << 40)
+        );
+        let nvme = format!(
+            "{} / {}",
+            view::bytes((1u64 << 40) - (1u64 << 39)),
+            view::bytes(1u64 << 40)
+        );
+        assert!(t.iter().any(|x| x == &sda), "sda's own usage: {t:?}");
+        assert!(t.iter().any(|x| x == &nvme), "nvme's own usage: {t:?}");
+        assert!(t.iter().any(|x| x == "sda"), "the meter is labelled sda");
+        assert!(t.iter().any(|x| x == "nvme0n1"), "and the other nvme0n1");
+    }
+
+    /// Two network modules pinned to two interfaces draw their own graphs.
+    #[test]
+    fn target_two_interfaces_draw_their_own_graphs() {
+        let mut app = modules_app();
+        let net = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .find(|m| m.kind == store::ModuleKind::Network)
+            .expect("a network instance")
+            .id;
+        app.cfg.update_module(net, |m| m.target = Some("lo".into()));
+        let second = app.cfg.add_module(store::ModuleKind::Network);
+        app.cfg
+            .update_module(second, |m| m.target = Some("wlp59s0".into()));
+        let t = render(&mut app, 1920.0, 1600.0);
+        let rx: Vec<&String> = t.iter().filter(|x| x.starts_with("rx ")).collect();
+        assert_eq!(rx.len(), 2, "each instance draws its own rx line: {t:?}");
+        assert_ne!(rx[0], rx[1], "the two interfaces report different rates");
+    }
+
+    /// A pinned GPU index draws that GPU; two instances cover both devices.
+    #[test]
+    fn target_two_gpu_indexes_draw_their_own_device() {
+        let mut app = modules_app();
+        fake_second_devices(&app, client::now_ms());
+        let gpu = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .find(|m| m.kind == store::ModuleKind::Gpu)
+            .expect("a gpu instance")
+            .id;
+        app.cfg.update_module(gpu, |m| m.target = Some("1".into()));
+        let second = app.cfg.add_module(store::ModuleKind::Gpu);
+        app.cfg
+            .update_module(second, |m| m.target = Some("0".into()));
+        let t = render(&mut app, 1920.0, 1600.0);
+        assert!(
+            t.iter().any(|x| x.contains("G1 GPU Beta")),
+            "the pinned instance draws GPU 1: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x.contains("G0 GPU Alpha")),
+            "and the other draws GPU 0: {t:?}"
+        );
+        assert!(t.iter().any(|x| x == "84%"), "GPU 1's own load");
+        assert!(t.iter().any(|x| x == "37%"), "GPU 0's own load");
+    }
+
+    /// A target the host does not report draws the note and nothing else: no
+    /// silent fallback to another device.
+    #[test]
+    fn target_missing_renders_the_note_not_a_fallback() {
+        let mut app = modules_app();
+        let disk = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .find(|m| m.kind == store::ModuleKind::Disk)
+            .expect("a disk instance")
+            .id;
+        app.cfg
+            .update_module(disk, |m| m.target = Some("sdz".into()));
+        let t = render(&mut app, 1920.0, 1080.0);
+        assert!(
+            t.iter()
+                .any(|x| x.contains("sdz") && x.contains("not reported")),
+            "the note names the missing target: {t:?}"
+        );
+        let nvme = format!(
+            "{} / {}",
+            view::bytes((1u64 << 40) - (1u64 << 39)),
+            view::bytes(1u64 << 40)
+        );
+        assert!(
+            !t.iter().any(|x| x == &nvme),
+            "no other disk's numbers stand in: {t:?}"
         );
     }
 

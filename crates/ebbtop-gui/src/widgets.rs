@@ -381,24 +381,7 @@ pub fn title_font(style: &egui::Style) -> egui::FontId {
 /// (`open` false = collapsed, content is skipped so frame cost drops
 /// and siblings reflow). Arrow is ASCII (proportional lacks ▼/▶).
 pub fn panel(ui: &mut Ui, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
-    panel_full(ui, title, None, None, open, add);
-}
-
-/// `panel` plus a hardware model on the title line, e.g. `v cpu · i7-9750H`.
-///
-/// The model rides on the header label itself, not a second widget, so it
-/// stays visible while the panel is collapsed and costs no extra row. The
-/// label is truncated (`…`, auto tooltip) rather than wrapped, so an
-/// over-long model cannot grow the header row or push siblings aside at the
-/// minimum width. `model` None/blank leaves the title alone — no separator.
-pub fn panel_with_model(
-    ui: &mut Ui,
-    title: &str,
-    model: Option<&str>,
-    open: &mut bool,
-    add: impl FnOnce(&mut Ui),
-) {
-    panel_full(ui, title, model, None, open, add);
+    let _ = panel_full(ui, title, None, None, open, None, add);
 }
 
 /// `panel` with an explanation attached to the title line.
@@ -416,8 +399,54 @@ pub fn panel_with_note(
     open: &mut bool,
     add: impl FnOnce(&mut Ui),
 ) {
-    panel_full(ui, title, None, Some(note), open, add);
+    let _ = panel_full(ui, title, None, Some(note), open, None, add);
 }
+
+/// What a module header's actions menu asked for. The panel widget only
+/// reports it: the caller owns the persisted module list and applies it, so the
+/// widget never needs to know which instance it is drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleAction {
+    MoveUp,
+    MoveDown,
+    Remove,
+}
+
+/// The four labels a module header's actions control needs, so the widget stays
+/// free of localization: the dashboard passes `l10n::text` results.
+pub struct ModuleMenuLabels<'a> {
+    /// Name of the control itself (the menu button's text and AccessKit name).
+    pub actions: &'a str,
+    pub up: &'a str,
+    pub down: &'a str,
+    pub remove: &'a str,
+}
+
+/// `panel` plus the hardware model on the title line and a named actions
+/// control: Move up,
+/// Move down and Remove for one dashboard module.
+///
+/// `salt` must be unique per instance (the dashboard passes the module id):
+/// without it two modules of one kind would share the menu's widget id and its
+/// open state. The control is a `menu_button`, so it is a named, Tab-reachable
+/// stop operable with Space/Enter, and the header's own click still toggles
+/// collapse because the control only occupies its own slice of the row.
+pub fn panel_module(
+    ui: &mut Ui,
+    title: &str,
+    model: Option<&str>,
+    open: &mut bool,
+    salt: egui::Id,
+    labels: &ModuleMenuLabels<'_>,
+    add: impl FnOnce(&mut Ui),
+) -> Option<ModuleAction> {
+    panel_full(ui, title, model, None, open, Some((salt, labels)), add)
+}
+
+/// Width reserved for a module header's actions control. Fits the widest label
+/// the three locales use ("Actions") at the title font, and leaves the title
+/// truncated (not wrapped) on a narrow pane.
+const MODULE_ACTION_W: f32 = 78.0;
 
 fn panel_full(
     ui: &mut Ui,
@@ -425,8 +454,10 @@ fn panel_full(
     model: Option<&str>,
     note: Option<&str>,
     open: &mut bool,
+    actions: Option<(egui::Id, &ModuleMenuLabels<'_>)>,
     add: impl FnOnce(&mut Ui),
-) {
+) -> Option<ModuleAction> {
+    let mut action: Option<ModuleAction> = None;
     egui::Frame::new()
         .fill(box_fill())
         .stroke(Stroke::new(1.0, line()))
@@ -458,9 +489,20 @@ fn panel_full(
                 .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
                 .collect();
             let header_w = ui.available_width();
-            let (rect, resp, _child) = min_height_row(ui, header_w);
+            let btn_w = if actions.is_some() {
+                MODULE_ACTION_W
+            } else {
+                0.0
+            };
+            // The header's own hit target stops where the actions control
+            // starts: two overlapping click senses in one row would let a click
+            // on the menu also collapse the module.
+            let (rect, resp, _child) = min_height_row(ui, (header_w - btn_w).max(40.0));
+            // The title owns everything but the actions control's slice, so a
+            // long model truncates instead of running underneath the button.
+            let label_rect = rect;
             let mut job = job;
-            job.wrap.max_width = rect.width();
+            job.wrap.max_width = label_rect.width();
             job.wrap.max_rows = 1;
             let galley = ui.painter().layout_job(job);
             // egui's Label passes white as the galley fallback when
@@ -471,12 +513,15 @@ fn panel_full(
             } else {
                 text()
             };
-            ui.painter_at(rect).galley(
-                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+            ui.painter_at(label_rect).galley(
+                egui::pos2(
+                    label_rect.left(),
+                    label_rect.center().y - galley.size().y / 2.0,
+                ),
                 galley,
                 fallback,
             );
-            paint_accesskit_label(ui, resp.id, rect, job_text);
+            paint_accesskit_label(ui, resp.id, label_rect, job_text);
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             // An attached explanation rides the header as hover text, which
             // also becomes its AccessKit description (see `panel_with_note`).
@@ -486,6 +531,39 @@ fn panel_full(
             };
             if resp.clicked() {
                 *open = !*open;
+            }
+            // The per-module actions control: a named menu button on the title
+            // row's last slice. It is a real Tab stop (so a keyboard user can
+            // move or remove a module), it carries the instance's own id salt
+            // (so two modules of one kind never share the menu), and it sits
+            // outside the header's hit rect so the header click still toggles
+            // collapse.
+            if let Some((salt, labels)) = actions {
+                let btn_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.max.x, rect.min.y),
+                    egui::vec2(header_w - rect.width(), rect.height()),
+                );
+                let mut bar = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(btn_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                bar.push_id(salt, |ui| {
+                    ui.menu_button(egui::RichText::new(labels.actions).monospace(), |ui| {
+                        if ui.button(labels.up).clicked() {
+                            action = Some(ModuleAction::MoveUp);
+                            ui.close();
+                        }
+                        if ui.button(labels.down).clicked() {
+                            action = Some(ModuleAction::MoveDown);
+                            ui.close();
+                        }
+                        if ui.button(labels.remove).clicked() {
+                            action = Some(ModuleAction::Remove);
+                            ui.close();
+                        }
+                    });
+                });
             }
             // Accent rule under the title: a section boundary that survives
             // colour blindness and a monochrome screenshot (weight cannot —
@@ -518,6 +596,7 @@ fn panel_full(
                 ui.scroll_to_rect(content_rect, None);
             }
         });
+    action
 }
 
 /// Inline CPU% cell: translucent heat bar behind monospace text.

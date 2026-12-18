@@ -11,7 +11,10 @@
 //! name it in their doc comment); the fixing slice flips them, it does not
 //! relax them.
 
+use super::l10n::{pane_texts, window_rect};
 use super::*;
+
+use crate::l10n;
 
 use egui::accesskit::{Action, NodeId, TreeUpdate};
 
@@ -142,6 +145,27 @@ impl Frame {
                 let vis = t.visual_bounding_rect().intersect(c.clip_rect);
                 if vis.width() > 0.5 && vis.height() > 0.5 {
                     out.push((vis, text));
+                }
+            }
+        }
+        out
+    }
+
+    /// Visible text runs in paint order, each with the index of its shape. Used
+    /// by the localization walk to keep a check on one layer: the Settings
+    /// window paints an opaque background over the dashboard, so only the runs
+    /// painted after that background belong to the pane.
+    pub(super) fn visible_texts_indexed(&self) -> Vec<(usize, egui::Rect, String)> {
+        let mut out = vec![];
+        for (i, c) in self.shapes.iter().enumerate() {
+            if let egui::Shape::Text(t) = &c.shape {
+                let text = t.galley.text().trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let vis = t.visual_bounding_rect().intersect(c.clip_rect);
+                if vis.width() > 0.5 && vis.height() > 0.5 {
+                    out.push((i, vis, text));
                 }
             }
         }
@@ -750,12 +774,13 @@ fn a11y_keyboard_selects_a_row_and_reaches_kill() {
 
     // Tab reaches the Kill button without a pointer.
     let (stop, _) = w
-        .focus_matching(&mut app, SCREEN, 20, |n| n.name() == Some("Kill"))
+        .focus_matching(&mut app, SCREEN, 40, |n| n.name() == Some("Kill"))
         .expect("Kill must be reachable with Tab");
     assert_eq!(
-        stop, 14,
-        "documented tab order changed: Kill is stop 15 (index 14) since the \
-         top-bar Spikes control (#137) added one earlier stop"
+        stop, 20,
+        "documented tab order changed: Kill is stop 21 (index 20): the Spikes \
+         control (#137) added one earlier stop and the module system adds six \
+         (five module action menus and the Add control) above the tables"
     );
 
     // Space activates the focused button and opens the confirm dialog.
@@ -957,12 +982,133 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     // unchanged, and six fewer stops land on anonymous nodes because the cycle
     // wraps 6 presses earlier).
     assert_eq!(
-        unnamed_stops, 9,
+        unnamed_stops, 8,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
     );
     assert_eq!(
         row_stops, 0,
         "the table-row stop census moved; update A-2's numbers instead of widening the finding"
+    );
+}
+
+/// Invariant: the Settings → Modules pane fits the minimum window and 200%
+/// zoom inside the 620 pt content cap, and every control in it is a named stop.
+///
+/// The pane's body scrolls, so "fits" is measured on the pane's own paint
+/// layer: no run of it may stick out of the window, and every input must carry
+/// a real name (a placeholder alone is not one).
+#[test]
+fn a11y_modules_pane_fits_the_minimum_window_and_200_percent_zoom() {
+    for (zoom, screen) in [(1.0, (480.0, 420.0)), (2.0, (480.0, 420.0))] {
+        let mut w = Walk::at_zoom(zoom);
+        let mut app = dashboard();
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Modules;
+        let f = w.settle(&mut app, screen);
+        let loc = app.cfg.locale();
+        let pane = window_rect(&f).expect("the Settings window node");
+        for (r, text) in pane_texts(&f, pane) {
+            assert!(
+                r.min.x >= pane.min.x - 1.0 && r.max.x <= pane.max.x + 1.0,
+                "zoom {zoom}: {text:?} is painted outside the window: {r:?} vs {pane:?}"
+            );
+        }
+        let joined = f.texts.join("\n");
+        // What must be on screen at every zoom: the pane's heading, its layout
+        // choice and its two primary actions. The instance rows live below
+        // them and scroll inside the pane's cap, which is what the cap is for.
+        for key in [
+            Key::TabModules,
+            Key::PanelsHeader,
+            Key::ModuleAdd,
+            Key::ModuleReset,
+            Key::ModuleLayout,
+        ] {
+            assert!(
+                joined.contains(l10n::text(loc, key)),
+                "zoom {zoom}: modules pane lost {key:?}"
+            );
+        }
+        if zoom <= 1.0 {
+            for key in [Key::ModuleMoveUp, Key::BtnRemove] {
+                assert!(
+                    joined.contains(l10n::text(loc, key)),
+                    "zoom {zoom}: modules pane lost {key:?}"
+                );
+            }
+            // The list itself starts on screen at the minimum size; its tail
+            // scrolls inside the pane's cap.
+            assert!(
+                joined.contains("1. "),
+                "zoom {zoom}: the module list is missing: {joined:.300}"
+            );
+        }
+        for n in f
+            .nodes
+            .iter()
+            .filter(|n| egui::accessibility::is_input(n.role))
+        {
+            assert!(
+                n.name().is_some(),
+                "zoom {zoom}: input without a real name: {:?}",
+                n.role
+            );
+        }
+    }
+}
+
+/// The dashboard modules are operable without a pointer: a module's `Actions`
+/// menu is a Tab stop, Space opens it, its three items are named, and a screen
+/// reader's click on `Remove` removes that instance.
+#[test]
+fn a11y_module_actions_are_keyboard_operable() {
+    const SCREEN: (f32, f32) = (960.0, 1000.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    w.settle(&mut app, SCREEN);
+    let before: Vec<u64> = app.cfg.module_list().iter().map(|m| m.id).collect();
+    let (stop, f) = w
+        .focus_matching(&mut app, SCREEN, 40, |n| n.name() == Some("Actions"))
+        .expect("a module's actions menu must be a Tab stop");
+    assert!(
+        stop < 20,
+        "the zone's stops come before the tables (Kill is 20): {stop}"
+    );
+    let _ = f;
+    // Space activates the focused button, which opens the menu.
+    w.frame(&mut app, SCREEN, vec![key(egui::Key::Space)]);
+    let f = w.frame(&mut app, SCREEN, vec![]);
+    for item in ["Move up", "Move down", "Remove"] {
+        assert!(
+            f.by_name(item).is_some(),
+            "{item} must be in the open menu: {:?}",
+            f.tree_text()
+        );
+    }
+    // What a screen reader issues: activate the item by its node.
+    let remove = f.by_name("Remove").expect("the Remove item").id;
+    w.frame(
+        &mut app,
+        SCREEN,
+        vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: remove,
+                data: None,
+            },
+        )],
+    );
+    let _ = w.frame(&mut app, SCREEN, vec![]);
+    let after: Vec<u64> = app.cfg.module_list().iter().map(|m| m.id).collect();
+    assert_eq!(
+        after.len(),
+        before.len() - 1,
+        "activating Remove removes exactly one instance: {before:?} -> {after:?}"
+    );
+    assert!(
+        before.iter().filter(|id| !after.contains(id)).count() == 1,
+        "the removed instance is the one whose menu was opened"
     );
 }
 
@@ -1234,7 +1380,7 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
         // agent-version chip in the status bar. Higher zooms still clip it.
         // #137 adds one more: the top-bar Spikes control (hidden below
         // 720 px, so only the 100% census moves).
-        vec![(1.0, (170, 3)), (1.5, (78, 12)), (2.0, (62, 18))],
+        vec![(1.0, (175, 3)), (1.5, (80, 12)), (2.0, (63, 18))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }
@@ -1251,15 +1397,18 @@ fn a11y_keyboard_reveals_the_values_clipped_at_200_percent() {
     let visible =
         |f: &Frame| -> Vec<String> { f.visible_texts().into_iter().map(|(_, t)| t).collect() };
 
-    for target in ["v mem", "v disk"] {
+    // Each pane is proved by its OWN values, not by a shared label: at 200 %
+    // the viewport is small enough that revealing the disk pane scrolls the
+    // memory pane out, so "Used" is the memory case's marker only.
+    for (target, marker) in [("v mem", "Used"), ("v disk", "nvme0n1")] {
         let mut w = Walk::at_zoom(2.0);
         let mut app = dashboard();
         let f = w.settle(&mut app, SCREEN);
         assert!(
-            !visible(&f).iter().any(|t| t == "Used"),
-            "setup: Used must start clipped at 200%"
+            !visible(&f).iter().any(|t| t == marker),
+            "setup: {marker} must start clipped at 200%"
         );
-        w.focus_matching(&mut app, SCREEN, 16, |n| match n.name() {
+        w.focus_matching(&mut app, SCREEN, 20, |n| match n.name() {
             Some(name) => name.starts_with(target),
             None => false,
         })
@@ -1269,7 +1418,7 @@ fn a11y_keyboard_reveals_the_values_clipped_at_200_percent() {
         let mut revealed = false;
         for _ in 0..30 {
             let f = w.frame(&mut app, SCREEN, vec![]);
-            if visible(&f).iter().any(|t| t == "Used") {
+            if visible(&f).iter().any(|t| t == marker) {
                 revealed = true;
                 break;
             }
@@ -1406,7 +1555,10 @@ fn a11y_settings_takes_focus_when_it_opens() {
     let f = w.tab(&mut app, SCREEN);
     let next = f.focus().and_then(|n| n.name()).map(str::to_string);
     assert!(
-        matches!(next.as_deref(), Some("Theme") | Some("Connection")),
+        matches!(
+            next.as_deref(),
+            Some("Modules") | Some("Theme") | Some("Connection") | Some("Updates")
+        ),
         "one Tab from the active tab must stay inside the window, got {next:?}"
     );
 
