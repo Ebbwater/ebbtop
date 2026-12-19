@@ -769,7 +769,9 @@ fn i53_click_from_workloads_filters_to_the_culprit() {
 
     // The click set the filter; it did not open the detail pane.
     assert_eq!(
-        app.workload_filter.as_deref(),
+        module_of(&app.cfg, store::ModuleKind::Workloads)
+            .filter
+            .as_deref(),
         Some(sc.click.workload_key.as_str()),
         "the click must set the workload filter"
     );
@@ -841,7 +843,7 @@ fn i53_click_from_workloads_filters_to_the_culprit() {
     let mut ro = build_app(&sc);
     apply_fixture(&ro, &sc, now);
     ro.selected = Some(sc.expected.culprit_pid);
-    ro.workload_filter = Some(sc.click.workload_key.clone());
+    set_workload_filter(&mut ro.cfg, Some(&sc.click.workload_key));
     let t_ro = texts(&frame(&ctx, &mut ro, w, h, vec![]));
     assert!(
         t_ro.iter()
@@ -1187,7 +1189,9 @@ fn a_click_on_the_name_filters_the_table() {
     );
     frame(&ctx, &mut app, w, h, vec![]);
     assert_eq!(
-        app.workload_filter.as_deref(),
+        module_of(&app.cfg, store::ModuleKind::Workloads)
+            .filter
+            .as_deref(),
         Some(sc.click.workload_key.as_str()),
         "a click aimed at the workload NAME must filter the table"
     );

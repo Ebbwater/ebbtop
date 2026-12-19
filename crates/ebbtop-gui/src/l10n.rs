@@ -374,9 +374,21 @@ strings! {
     ModuleMoveDown => ("Move down", "下移", "下移"),
     ModuleReset => ("Reset to defaults", "恢复默认", "還原預設值"),
     ModuleResetNote => (
-        "Puts back the five panels a new install shows: expanded, in their usual columns, with no pinned targets.",
-        "恢复新安装时的五个面板：全部展开、位于原来的栏位、不固定目标。",
-        "還原為新安裝時的五個面板：全部展開、位於原本的欄位、不固定目標。"
+        "Puts back the eight dashboard modules a new install shows: five resource modules and three process modules, expanded, in their usual columns, with no pinned targets or presets.",
+        "恢复新安装时的八个仪表板模块：五个资源模块和三个进程模块，全部展开、位于原来的栏位、不固定目标或预设。",
+        "還原為新安裝時的八個儀表板模組：五個資源模組與三個處理程序模組，全部展開、位於原本的欄位、不固定目標或預設。"
+    ),
+    ModuleGroupResource => ("Resource modules", "资源模块", "資源模組"),
+    ModuleGroupProcess => ("Process modules", "进程模块", "處理程序模組"),
+    ModuleZoneNote => (
+        "A module's zone is fixed by its kind, so Move up and Move down reorder within a group only.",
+        "模块所属区域由类型固定，上移和下移只会在组内调整顺序。",
+        "模組所屬區域由類型固定，上移與下移只會在群組內調整順序。"
+    ),
+    ModuleDetailShared => (
+        "All process-detail modules show the same selected process.",
+        "所有进程详情模块都显示同一个选中的进程。",
+        "所有處理程序詳細資料模組都顯示同一個選取的處理程序。"
     ),
     ModuleLayout => ("Layout", "布局", "版面配置"),
     ModuleLayoutPaired => ("Two columns", "双栏", "雙欄"),

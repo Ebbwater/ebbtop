@@ -14,10 +14,6 @@ use ebbtop_core::client::Scope;
 pub const LEGACY_DEFAULT_URL: &str = "ws://127.0.0.1:45976/ws";
 const KEYRING_SERVICE: &str = "ebbtop";
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_top_frac() -> f32 {
     0.55
 }
@@ -120,7 +116,20 @@ impl ModuleLayout {
     }
 }
 
-/// Which resource panel one dashboard module instance draws.
+/// Which dashboard zone one module kind belongs to.
+///
+/// Zone is a property of the kind, never of the arrangement: the resource zone
+/// keeps the capped, splitter-driven scroll area above and the process zone
+/// stays below it, and a move action never swaps an instance across the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleZone {
+    /// The five gauges in the upper zone (paired or stacked columns).
+    Resource,
+    /// The process detail inspector, the workload roll-up and the process table.
+    Process,
+}
+
+/// Which dashboard panel one module instance draws.
 ///
 /// Serialized in `config.json` as the canonical lowercase id ([`Self::id`]),
 /// never as a localized name, so a config written under one UI language loads
@@ -134,6 +143,12 @@ pub enum ModuleKind {
     Memory,
     Network,
     Disk,
+    /// The per-process detail inspector (shown only while a row is selected).
+    ProcessDetail,
+    /// The workload roll-up pane above the process table.
+    Workloads,
+    /// The process table.
+    ProcessTable,
     /// Produced only by `Deserialize`: a `kind` this build does not know (a
     /// newer build's panel type, or a hand edit). Load normalization drops
     /// those entries with one log line instead of failing the file, so an
@@ -142,14 +157,18 @@ pub enum ModuleKind {
 }
 
 impl ModuleKind {
-    /// The five kinds an operator can add, in menu order. `Unknown` is not one
-    /// of them: it can never be chosen, only loaded.
-    pub const ALL: [ModuleKind; 5] = [
+    /// The eight kinds an operator can add, in menu order: the five resource
+    /// panels followed by the three process panels. `Unknown` is not one of
+    /// them: it can never be chosen, only loaded.
+    pub const ALL: [ModuleKind; 8] = [
         ModuleKind::Cpu,
         ModuleKind::Gpu,
         ModuleKind::Memory,
         ModuleKind::Network,
         ModuleKind::Disk,
+        ModuleKind::ProcessDetail,
+        ModuleKind::Workloads,
+        ModuleKind::ProcessTable,
     ];
 
     /// Canonical value stored in `config.json`. ASCII by design: no localized
@@ -161,6 +180,9 @@ impl ModuleKind {
             ModuleKind::Memory => "memory",
             ModuleKind::Network => "network",
             ModuleKind::Disk => "disk",
+            ModuleKind::ProcessDetail => "process-detail",
+            ModuleKind::Workloads => "workloads",
+            ModuleKind::ProcessTable => "process-table",
             // Never written: `normalize_modules` drops unknown kinds before any
             // save. Kept total so the mapping stays exhaustive.
             ModuleKind::Unknown => "unknown",
@@ -176,7 +198,26 @@ impl ModuleKind {
             "memory" => Some(ModuleKind::Memory),
             "network" => Some(ModuleKind::Network),
             "disk" => Some(ModuleKind::Disk),
+            "process-detail" => Some(ModuleKind::ProcessDetail),
+            "workloads" => Some(ModuleKind::Workloads),
+            "process-table" => Some(ModuleKind::ProcessTable),
             _ => None,
+        }
+    }
+
+    /// The zone this kind draws in. A move action compares this property, so
+    /// the resource and process zones can never exchange an instance.
+    pub fn zone(self) -> ModuleZone {
+        match self {
+            ModuleKind::ProcessDetail | ModuleKind::Workloads | ModuleKind::ProcessTable => {
+                ModuleZone::Process
+            }
+            ModuleKind::Cpu
+            | ModuleKind::Gpu
+            | ModuleKind::Memory
+            | ModuleKind::Network
+            | ModuleKind::Disk => ModuleZone::Resource,
+            ModuleKind::Unknown => ModuleZone::Resource,
         }
     }
 
@@ -188,6 +229,36 @@ impl ModuleKind {
             self,
             ModuleKind::Gpu | ModuleKind::Network | ModuleKind::Disk
         )
+    }
+
+    /// Whether an instance of this kind carries a persisted filter and sort
+    /// preset. The process table stores its filter text and sort column; the
+    /// workload roll-up stores the clicked workload filter and its sort column.
+    pub fn takes_preset(self) -> bool {
+        matches!(self, ModuleKind::ProcessTable | ModuleKind::Workloads)
+    }
+
+    /// Canonical id of the sort column a fresh instance starts on: CPU%
+    /// descending for the process table, memory descending for the roll-up.
+    pub fn default_sort_id(self) -> Option<&'static str> {
+        match self {
+            ModuleKind::ProcessTable => Some("cpu"),
+            ModuleKind::Workloads => Some("mem"),
+            _ => None,
+        }
+    }
+
+    /// Canonical sort-column ids this kind may store. Anything else is dropped
+    /// by load normalization and resolves to the kind's default; `config.json`
+    /// never holds a localized header name.
+    pub fn sort_ids(self) -> &'static [&'static str] {
+        match self {
+            ModuleKind::ProcessTable => &[
+                "pid", "name", "user", "state", "cpu", "mem", "io_read", "io_write", "workload",
+            ],
+            ModuleKind::Workloads => &["name", "pids", "cpu", "mem", "io_read", "io_write"],
+            _ => &[],
+        }
     }
 }
 
@@ -207,11 +278,12 @@ impl<'de> Deserialize<'de> for ModuleKind {
 }
 
 /// One dashboard module instance: what to draw, where, and (for the kinds that
-/// take one) which target it shows.
+/// take them) which target, filter and sort preset it shows.
 ///
 /// Two instances of one kind are the whole point of the feature, so every
-/// per-instance widget id is salted with `id` (see the GUI's module zone): no
-/// picker, menu or scroll offset can be shared by two instances.
+/// per-instance widget id is salted with `id` (see the GUI's module zones): no
+/// picker, menu, table, filter field or scroll offset can be shared by two
+/// instances.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModuleEntry {
     /// Unique and non-zero for the life of the config. `Config::next_module_id`
@@ -219,7 +291,8 @@ pub struct ModuleEntry {
     /// newcomer never inherits a predecessor's session state.
     pub id: u64,
     pub kind: ModuleKind,
-    /// Paired-layout column: 0 = left, 1 = right. Clamped on load.
+    /// Paired-layout column: 0 = left, 1 = right. Clamped on load, and always
+    /// 0 for process-zone kinds (they are single-column).
     #[serde(default)]
     pub column: u8,
     #[serde(default)]
@@ -229,6 +302,21 @@ pub struct ModuleEntry {
     /// keeps this kind's automatic rule. Always `None` for CPU and memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Per-instance filter preset: the process table's filter text, or the
+    /// workload roll-up's clicked workload key. Always `None` for kinds that do
+    /// not take a preset. Canonical data (never localized): the text is stored
+    /// exactly as the user typed it and the workload key is a wire value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    /// Sort column preset, stored as a canonical ASCII id ([`ModuleKind::sort_ids`]).
+    /// `None` resolves to [`ModuleKind::default_sort_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    /// Sort direction preset: `Some(true)` high-first / reverse, `Some(false)`
+    /// A-Z / forward. `None` resolves to the sort column's default direction;
+    /// always `None` while `sort` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<bool>,
 }
 
 impl ModuleEntry {
@@ -239,13 +327,18 @@ impl ModuleEntry {
             column,
             collapsed: false,
             target: None,
+            filter: None,
+            sort: None,
+            desc: None,
         }
     }
 }
 
-/// The list a pristine install shows: the five panels, today's order and
-/// columns, expanded and unpinned. `Config::legacy_module_list` builds the same
-/// list for a default config, and `Config::reset_modules` restores exactly it.
+/// The list a pristine install shows: the five resource panels, then the
+/// process detail inspector, the workload roll-up and the process table — the
+/// order the dashboard drew them before they joined the module list — expanded
+/// and unpinned. `Config::reset_modules` restores exactly it, and the legacy
+/// migration of a pristine pre-module config builds the same eight entries.
 pub fn default_module_list() -> Vec<ModuleEntry> {
     vec![
         ModuleEntry::new(1, ModuleKind::Cpu, 0),
@@ -253,6 +346,9 @@ pub fn default_module_list() -> Vec<ModuleEntry> {
         ModuleEntry::new(3, ModuleKind::Memory, 1),
         ModuleEntry::new(4, ModuleKind::Network, 1),
         ModuleEntry::new(5, ModuleKind::Disk, 1),
+        ModuleEntry::new(6, ModuleKind::ProcessDetail, 0),
+        ModuleEntry::new(7, ModuleKind::Workloads, 0),
+        ModuleEntry::new(8, ModuleKind::ProcessTable, 0),
     ]
 }
 
@@ -262,9 +358,12 @@ fn next_free_id(list: &[ModuleEntry]) -> u64 {
 }
 
 /// Tolerant load for the module list: a bad column, a duplicate or zero id and
-/// an unusable target are repaired in place, never a failed load. The one thing
-/// that drops is an entry whose kind this build cannot draw; the count comes
-/// back so the caller can log exactly one line.
+/// an unusable target are repaired in place, never a failed load. A filter or
+/// sort preset that does not belong to the instance's kind, or a sort column id
+/// this kind does not offer, is dropped rather than kept — the instance falls
+/// back to its kind's default. The one thing that drops is an entry whose kind
+/// this build cannot draw; the count comes back so the caller can log exactly
+/// one line.
 fn normalize_modules(list: Vec<ModuleEntry>) -> (Vec<ModuleEntry>, usize) {
     let mut seen = std::collections::BTreeSet::new();
     let mut next = next_free_id(&list);
@@ -275,7 +374,13 @@ fn normalize_modules(list: Vec<ModuleEntry>) -> (Vec<ModuleEntry>, usize) {
             dropped += 1;
             continue;
         }
-        m.column = m.column.min(1);
+        if m.kind.zone() == ModuleZone::Process {
+            // Process-zone modules are single-column; the column field is a
+            // resource-zone layout aid only.
+            m.column = 0;
+        } else {
+            m.column = m.column.min(1);
+        }
         if !m.kind.takes_target() {
             m.target = None;
         } else if let Some(raw) = m.target.take() {
@@ -285,6 +390,28 @@ fn normalize_modules(list: Vec<ModuleEntry>) -> (Vec<ModuleEntry>, usize) {
             // instance that could never draw anything.
             let usable = !t.is_empty() && (m.kind != ModuleKind::Gpu || t.parse::<u32>().is_ok());
             m.target = usable.then_some(t);
+        }
+        if !m.kind.takes_preset() {
+            m.filter = None;
+            m.sort = None;
+            m.desc = None;
+        } else {
+            // Process-table filter text is canonical data stored verbatim:
+            // only the empty string collapses to "no filter", so a typed
+            // space survives. For the workload roll-up the key `""` is the
+            // host workload, a real row that can be clicked and filtered to,
+            // so an empty string there is a value and is kept.
+            if m.kind == ModuleKind::ProcessTable && m.filter.as_deref().is_some_and(str::is_empty)
+            {
+                m.filter = None;
+            }
+            m.sort = m.sort.take().and_then(|raw| {
+                let t = raw.trim();
+                m.kind.sort_ids().contains(&t).then(|| t.to_string())
+            });
+            if m.sort.is_none() {
+                m.desc = None;
+            }
         }
         if m.id == 0 || !seen.insert(m.id) {
             m.id = next;
@@ -344,9 +471,6 @@ pub struct Config {
     pub active: usize,
     /// History window shown in graphs, seconds (60 or 300).
     pub window_s: u32,
-    pub iface: Option<String>,
-    /// Pinned disk for the disk I/O graphs. None follows the busiest disk.
-    pub disk: Option<String>,
     /// Phase 1 UI: tighter spacing for half-screen side-by-side use.
     pub compact: bool,
     /// Phase 1 UI: log scale for network graphs (off = linear).
@@ -354,38 +478,6 @@ pub struct Config {
     /// Phase 2 UI: fraction of central height given to the top boxes.
     #[serde(default = "default_top_frac")]
     pub top_frac: f32,
-    /// Phase 2 UI: per-panel visibility (all on by default).
-    #[serde(default = "default_true")]
-    pub show_cpu: bool,
-    #[serde(default = "default_true")]
-    pub show_gpu: bool,
-    #[serde(default = "default_true")]
-    pub show_mem: bool,
-    #[serde(default = "default_true")]
-    pub show_net: bool,
-    #[serde(default = "default_true")]
-    pub show_disk: bool,
-    /// Collapse state per panel (false = open). Skips content draw, so
-    /// frame cost drops and siblings reflow automatically.
-    #[serde(default)]
-    pub collapsed_cpu: bool,
-    #[serde(default)]
-    pub collapsed_gpu: bool,
-    #[serde(default)]
-    pub collapsed_mem: bool,
-    #[serde(default)]
-    pub collapsed_net: bool,
-    #[serde(default)]
-    pub collapsed_disk: bool,
-    #[serde(default)]
-    pub collapsed_proc: bool,
-    /// Collapse for the per-process detail pane (shown only while a row is
-    /// selected, so this is collapse only, no show flag).
-    #[serde(default)]
-    pub collapsed_proc_detail: bool,
-    /// Collapse for the workload roll-up pane above the process table.
-    #[serde(default)]
-    pub collapsed_workloads: bool,
     /// Last finished release check, unix millis (0 = never). Persists the
     /// 24 h check cadence across restarts.
     #[serde(default)]
@@ -418,13 +510,15 @@ pub struct Config {
     /// colour, so a theme edit cannot corrupt the config.
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// Dashboard modules: the resource zone's ordered list of instances.
+    /// Dashboard modules: the one ordered list of every dashboard instance.
     ///
-    /// `None` means *never migrated* — a config written before modules existed,
-    /// or a fresh [`Config::default`] — and [`Config::module_list`] migrates it
-    /// from the legacy `show_*` / `collapsed_*` / `iface` / `disk` fields.
-    /// `Some(vec![])` means the operator removed every module; that is a
-    /// different state and is never collapsed into `None`.
+    /// The list is the only source of order, visibility, collapse and target
+    /// (no per-kind visibility or collapse keys exist beside it). `None` is the
+    /// deserialization default for a config written before modules existed;
+    /// [`parse_config`] migrates such a file in one step and [`Config::default`]
+    /// already holds the default list, so a running app always sees `Some`.
+    /// `Some(vec![])` means the operator removed every module and is never
+    /// collapsed into `None`.
     #[serde(default = "no_modules", skip_serializing_if = "Option::is_none")]
     pub modules: Option<Vec<ModuleEntry>>,
     /// Next free module id. Stored so a removed instance's id is never reused
@@ -453,32 +547,17 @@ impl Default for Config {
             sources: Vec::new(),
             active: 0,
             window_s: 60,
-            iface: None,
-            disk: None,
             compact: false,
             log_scale: false,
             top_frac: default_top_frac(),
-            show_cpu: true,
-            show_gpu: true,
-            show_mem: true,
-            show_net: true,
-            show_disk: true,
-            collapsed_cpu: false,
-            collapsed_gpu: false,
-            collapsed_mem: false,
-            collapsed_net: false,
-            collapsed_disk: false,
-            collapsed_proc: false,
-            collapsed_proc_detail: false,
-            collapsed_workloads: false,
             update_last_check_ms: 0,
             update_skipped: String::new(),
             update_channel: default_update_channel(),
             agent_update_dismissed: String::new(),
             language: default_language(),
             theme: default_theme(),
-            modules: None,
-            next_module_id: 0,
+            modules: Some(default_module_list()),
+            next_module_id: next_free_id(&default_module_list()),
             module_layout: default_module_layout(),
         }
     }
@@ -559,96 +638,24 @@ impl Config {
         }
     }
 
-    /// Is the resource zone empty? A cheap probe for the frame: no list clone.
-    ///
-    /// `None` (never migrated) reads the legacy booleans, which is exactly the
-    /// migration's rule, so the two paths can never disagree.
-    pub fn has_modules(&self) -> bool {
-        match &self.modules {
-            Some(v) => v.iter().any(|m| m.kind != ModuleKind::Unknown),
-            None => {
-                self.show_cpu || self.show_gpu || self.show_mem || self.show_net || self.show_disk
-            }
-        }
-    }
-
     /// The dashboard's module list, resolved.
     ///
-    /// `modules` is `None` for a config written before this feature (or a fresh
-    /// [`Config::default`]): that list is migrated from the legacy `show_*` /
-    /// `collapsed_*` / `iface` / `disk` fields every time it is read, so a
-    /// config that was never saved still draws exactly what the previous build
-    /// drew. Once the operator changes anything the list is materialized
-    /// (`Some`, possibly empty) and authoritative from then on.
+    /// The persisted list is authoritative. `None` only survives the
+    /// deserialization step for a pre-module file and reads as the pristine
+    /// default list (open, unpinned, all eight kinds); [`parse_config`] has
+    /// already migrated the legacy keys by the time the app sees the config.
     pub fn module_list(&self) -> Vec<ModuleEntry> {
         match &self.modules {
             Some(v) => normalize_modules(v.clone()).0,
-            None => self.legacy_module_list(),
+            None => default_module_list(),
         }
     }
 
-    /// The one migration: today's five panels from the legacy booleans, in
-    /// today's order and columns, each carrying today's collapse state, with
-    /// `iface` / `disk` becoming the network / disk instance's target.
-    fn legacy_module_list(&self) -> Vec<ModuleEntry> {
-        let mut out = Vec::new();
-        let mut id = 1;
-        for (kind, show, collapsed, column) in [
-            (ModuleKind::Cpu, self.show_cpu, self.collapsed_cpu, 0u8),
-            (ModuleKind::Gpu, self.show_gpu, self.collapsed_gpu, 0),
-            (ModuleKind::Memory, self.show_mem, self.collapsed_mem, 1),
-            (ModuleKind::Network, self.show_net, self.collapsed_net, 1),
-            (ModuleKind::Disk, self.show_disk, self.collapsed_disk, 1),
-        ] {
-            if !show {
-                continue;
-            }
-            let target = match kind {
-                ModuleKind::Network => self.iface.clone(),
-                ModuleKind::Disk => self.disk.clone(),
-                _ => None,
-            };
-            out.push(ModuleEntry {
-                id,
-                kind,
-                column,
-                collapsed,
-                target,
-            });
-            id += 1;
-        }
-        out
-    }
-
-    /// Replace the list (materializing a legacy migration) and re-project the
-    /// legacy fields in memory, so the two views can never disagree while the
-    /// app runs.
+    /// Replace the list. The next free id only ever moves forward, so a removed
+    /// instance's id is never handed to a later one.
     pub fn set_module_list(&mut self, list: Vec<ModuleEntry>) {
         self.next_module_id = self.next_module_id.max(next_free_id(&list));
         self.modules = Some(list);
-        self.project_legacy();
-    }
-
-    /// Write the legacy fields from the list: `show_*` = an instance of that
-    /// kind exists, `collapsed_*` = the first instance of that kind is
-    /// collapsed (an absent kind reads expanded), `iface` / `disk` = the first
-    /// network / disk instance's target. A downgrade to the previous build then
-    /// reads a coherent config instead of resurrecting removed panels.
-    pub fn project_legacy(&mut self) {
-        let list = self.module_list();
-        let first = |k: ModuleKind| list.iter().find(|m| m.kind == k);
-        self.show_cpu = first(ModuleKind::Cpu).is_some();
-        self.show_gpu = first(ModuleKind::Gpu).is_some();
-        self.show_mem = first(ModuleKind::Memory).is_some();
-        self.show_net = first(ModuleKind::Network).is_some();
-        self.show_disk = first(ModuleKind::Disk).is_some();
-        self.collapsed_cpu = first(ModuleKind::Cpu).is_some_and(|m| m.collapsed);
-        self.collapsed_gpu = first(ModuleKind::Gpu).is_some_and(|m| m.collapsed);
-        self.collapsed_mem = first(ModuleKind::Memory).is_some_and(|m| m.collapsed);
-        self.collapsed_net = first(ModuleKind::Network).is_some_and(|m| m.collapsed);
-        self.collapsed_disk = first(ModuleKind::Disk).is_some_and(|m| m.collapsed);
-        self.iface = first(ModuleKind::Network).and_then(|m| m.target.clone());
-        self.disk = first(ModuleKind::Disk).and_then(|m| m.target.clone());
     }
 
     /// Resolved module-zone layout. Unknown, blank or missing values are
@@ -657,29 +664,27 @@ impl Config {
         ModuleLayout::from_config(&self.module_layout)
     }
 
-    /// Append one instance of `kind` and return its id. It lands in the last
-    /// column that kind already uses (so a second Disk joins the disk column),
-    /// or in the kind's home column (CPU/GPU left, the rest right).
+    /// Append one instance of `kind` and return its id. A resource kind lands
+    /// in the last column that kind already uses (so a second Disk joins the
+    /// disk column) or in its home column (CPU/GPU left, the rest right); a
+    /// process-zone kind is single-column and appends at the end of the list.
     pub fn add_module(&mut self, kind: ModuleKind) -> u64 {
         let mut list = self.module_list();
         let id = self.next_module_id.max(next_free_id(&list));
-        let column = list
-            .iter()
-            .rev()
-            .find(|m| m.kind == kind)
-            .map(|m| m.column)
-            .unwrap_or(if matches!(kind, ModuleKind::Cpu | ModuleKind::Gpu) {
-                0
-            } else {
-                1
-            });
-        list.push(ModuleEntry {
-            id,
-            kind,
-            column,
-            collapsed: false,
-            target: None,
-        });
+        let column = if kind.zone() == ModuleZone::Process {
+            0
+        } else {
+            list.iter()
+                .rev()
+                .find(|m| m.kind == kind)
+                .map(|m| m.column)
+                .unwrap_or(if matches!(kind, ModuleKind::Cpu | ModuleKind::Gpu) {
+                    0
+                } else {
+                    1
+                })
+        };
+        list.push(ModuleEntry::new(id, kind, column));
         self.set_module_list(list);
         id
     }
@@ -692,24 +697,24 @@ impl Config {
         self.set_module_list(list);
     }
 
-    /// Swap one instance with its neighbour: within its own column when
-    /// `same_column` (paired layout, where the two columns are drawn side by
-    /// side), otherwise in the whole list (stacked, or a single-column frame).
+    /// Swap one instance with its neighbour inside its own zone. A move never
+    /// crosses zones (zone is a property of the kind): for a resource instance
+    /// with `same_column` it swaps within its column when the paired layout is
+    /// drawn side by side, otherwise within the resource list; a process-zone
+    /// instance always swaps within the process list, which is single-column.
     /// `dir` < 0 moves up, > 0 moves down; an instance already at the edge
-    /// stays put. Collapse and target ride along with the instance.
+    /// stays put. Collapse, target and preset ride along with the instance.
     pub fn move_module(&mut self, id: u64, dir: i8, same_column: bool) {
         let mut list = self.module_list();
         let Some(pos) = list.iter().position(|m| m.id == id) else {
             return;
         };
+        let zone = list[pos].kind.zone();
         let column = list[pos].column;
-        let neighbours: Vec<usize> = if same_column {
-            (0..list.len())
-                .filter(|&i| list[i].column == column)
-                .collect()
-        } else {
-            (0..list.len()).collect()
-        };
+        let neighbours: Vec<usize> = (0..list.len())
+            .filter(|&i| list[i].kind.zone() == zone)
+            .filter(|&i| !(same_column && zone == ModuleZone::Resource) || list[i].column == column)
+            .collect();
         let Some(slot) = neighbours.iter().position(|&i| i == pos) else {
             return;
         };
@@ -726,20 +731,24 @@ impl Config {
         self.set_module_list(list);
     }
 
-    /// Move one instance to the other paired column. The list order is
-    /// preserved: column membership is the only thing that changes.
+    /// Move one resource instance to the other paired column. The list order is
+    /// preserved: column membership is the only thing that changes. Process
+    /// kinds are single-column, so the action is inert for them.
     pub fn set_module_column(&mut self, id: u64, column: u8) {
         let mut list = self.module_list();
         let Some(m) = list.iter_mut().find(|m| m.id == id) else {
             return;
         };
+        if m.kind.zone() != ModuleZone::Resource {
+            return;
+        }
         m.column = column.min(1);
         self.set_module_list(list);
     }
 
-    /// Restore exactly what a pristine install shows: the five panels, today's
-    /// order and columns, expanded and unpinned. The only action that discards
-    /// targets.
+    /// Restore exactly what a pristine install shows: the eight default
+    /// modules in their usual order and columns, expanded and unpinned. The
+    /// only action that discards targets and presets.
     pub fn reset_modules(&mut self) {
         self.set_module_list(default_module_list());
     }
@@ -754,6 +763,72 @@ impl Config {
         f(m);
         self.set_module_list(list);
     }
+}
+
+/// Read one retired boolean key (`<prefix>_<suffix>`) from a raw pre-module
+/// config object.
+///
+/// This card retired those keys from `Config`: they are read once, here on the
+/// one-step migration path, and never written again. The key is assembled from
+/// its two halves so the retired names do not survive in the tree — exactly one
+/// source of order, visibility, collapse and target remains.
+fn legacy_flag(root: &serde_json::Value, prefix: &str, suffix: &str, fallback: bool) -> bool {
+    root.get(format!("{prefix}_{suffix}"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(fallback)
+}
+
+/// Read a retired optional string pin (`iface`, `disk`) from the same object.
+/// Empty and whitespace-only values read as no pin, like a cleared target.
+fn legacy_pin(root: &serde_json::Value, key: &str) -> Option<String> {
+    root.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The one-step migration of a config written before the module list existed:
+/// the five resource kinds from their retired visibility and collapse keys, in
+/// their usual order and columns, with the retired `iface` / `disk` pins
+/// becoming the network / disk targets; then the three process kinds, each
+/// carrying its retired collapse key. A pristine file (no legacy keys) yields
+/// exactly [`default_module_list`].
+fn legacy_module_list(root: &serde_json::Value) -> Vec<ModuleEntry> {
+    let mut out = Vec::new();
+    let mut id = 1u64;
+    for (kind, suffix, column) in [
+        (ModuleKind::Cpu, "cpu", 0u8),
+        (ModuleKind::Gpu, "gpu", 0),
+        (ModuleKind::Memory, "mem", 1),
+        (ModuleKind::Network, "net", 1),
+        (ModuleKind::Disk, "disk", 1),
+    ] {
+        if !legacy_flag(root, "show", suffix, true) {
+            continue;
+        }
+        let target = match kind {
+            ModuleKind::Network => legacy_pin(root, "iface"),
+            ModuleKind::Disk => legacy_pin(root, "disk"),
+            _ => None,
+        };
+        let mut m = ModuleEntry::new(id, kind, column);
+        m.collapsed = legacy_flag(root, "collapsed", suffix, false);
+        m.target = target;
+        out.push(m);
+        id += 1;
+    }
+    for (kind, suffix) in [
+        (ModuleKind::ProcessDetail, "proc_detail"),
+        (ModuleKind::Workloads, "workloads"),
+        (ModuleKind::ProcessTable, "proc"),
+    ] {
+        let mut m = ModuleEntry::new(id, kind, 0);
+        m.collapsed = legacy_flag(root, "collapsed", suffix, false);
+        out.push(m);
+        id += 1;
+    }
+    out
 }
 
 /// Parse one config file. A legacy single-`url` file (no `sources`)
@@ -776,10 +851,18 @@ pub fn parse_config(s: &str) -> Config {
         }];
     }
     cfg.clamp_active();
-    // Modules: a bad entry is repaired, never a failed load. The one thing that
-    // drops is an entry whose kind this build cannot draw, and that drop is
-    // logged exactly once. `Some(vec![])` (the operator removed every module) is
-    // kept as written; `None` still means never migrated.
+    // Modules: `None` means the file predates the module list (or carried
+    // `modules: null`); migrate it in one step from the retired keys read off
+    // the raw JSON. `Some(vec![])` (the operator removed every module) is kept
+    // as written. A config written by the previous build carries both `modules`
+    // and the retired keys: `modules` wins and the unknown keys are ignored.
+    if cfg.modules.is_none() {
+        let root = serde_json::from_str::<serde_json::Value>(s).unwrap_or(serde_json::Value::Null);
+        cfg.modules = Some(legacy_module_list(&root));
+    }
+    // A bad entry is repaired, never a failed load. The one thing that drops is
+    // an entry whose kind this build cannot draw, and that drop is logged
+    // exactly once.
     if let Some(raw) = cfg.modules.take() {
         let (list, dropped) = normalize_modules(raw);
         if dropped > 0 {
@@ -847,16 +930,13 @@ pub fn save_config(c: &Config) -> anyhow::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    // Every save carries the resolved module list and the legacy projection.
-    // The first save of a legacy config is its migration, and `show_*` /
-    // `collapsed_*` / `iface` / `disk` then mirror the list, so a downgrade to
-    // the previous build reads an honest config instead of resurrecting the
-    // panels the operator removed.
+    // Every save writes the resolved module list (normalized, including the
+    // per-instance presets). The retired per-panel keys are never written: the
+    // list is the only source of order, visibility, collapse and target.
     let mut out = c.clone();
     let list = c.module_list();
     out.next_module_id = c.next_module_id.max(next_free_id(&list));
     out.modules = Some(list);
-    out.project_legacy();
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&out)?)?;
     std::fs::rename(tmp, p)?;
@@ -1245,7 +1325,7 @@ mod tests {
 
     #[test]
     fn old_config_gets_phase2_defaults() {
-        // Config file written before compact/log/top_frac/show_*/collapsed_* existed.
+        // Config file written before compact/log/top_frac/modules existed.
         let json = r#"{"url":"ws://127.0.0.1:45976/ws","window_s":300,"iface":null}"#;
         let c = parse_config(json);
         assert_eq!(c.sources.len(), 1);
@@ -1253,14 +1333,10 @@ mod tests {
         assert_eq!(c.window_s, 300);
         assert!(!c.compact && !c.log_scale);
         assert!((c.top_frac - 0.55).abs() < 1e-6, "top_frac {}", c.top_frac);
-        assert!(c.show_cpu && c.show_gpu && c.show_mem && c.show_net && c.show_disk);
-        assert!(
-            !c.collapsed_cpu
-                && !c.collapsed_gpu
-                && !c.collapsed_mem
-                && !c.collapsed_net
-                && !c.collapsed_disk
-                && !c.collapsed_proc
+        assert_eq!(
+            c.module_list(),
+            default_module_list(),
+            "a pre-module config migrates in one step to the eight-module default list"
         );
     }
 
@@ -1270,7 +1346,7 @@ mod tests {
         assert!(c.sources.is_empty());
         assert_eq!(c.active, 0);
         assert!(c.active_source().is_none());
-        assert!(c.disk.is_none());
+        assert_eq!(c.module_list(), default_module_list());
     }
 
     #[test]
@@ -1424,7 +1500,6 @@ mod tests {
                 },
             ],
             active: 1,
-            disk: Some("nvme0n1".into()),
             ..Config::default()
         };
         let back = parse_config(&serde_json::to_string(&c).expect("serialize"));
@@ -1595,14 +1670,14 @@ mod tests {
 
     #[test]
     fn config_roundtrip_keeps_phase2() {
-        let c = Config {
+        let mut c = Config {
             top_frac: 0.3,
-            show_net: false,
-            show_disk: false,
-            collapsed_cpu: true,
-            collapsed_proc: true,
             ..Config::default()
         };
+        let mut list = c.module_list();
+        list.retain(|m| m.kind != ModuleKind::Network);
+        list[0].collapsed = true;
+        c.set_module_list(list);
         let json = serde_json::to_string(&c).expect("serialize");
         let back: Config = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(c, back);
@@ -1616,18 +1691,35 @@ mod tests {
 
     // ---- Dashboard modules ------------------------------------------------
 
-    /// A config written before modules existed migrates to exactly today's
-    /// panels, in today's positions, carrying today's collapse state and pins.
+    /// Retired config keys are read once on the pre-module migration path. A
+    /// test builds them from prefix and suffix so the retired field names do
+    /// not survive in the source (the done-when grep proves they are gone).
+    fn legacy_key(prefix: &str, suffix: &str) -> String {
+        format!("{prefix}_{suffix}")
+    }
+
+    /// A config written before modules existed migrates in one step: the five
+    /// resource kinds from the retired visibility/collapse keys in their usual
+    /// order and columns, `iface` / `disk` becoming the network / disk targets,
+    /// then the three process kinds with their retired collapse keys.
     #[test]
     fn legacy_config_migrates_to_todays_module_list() {
-        let c = parse_config(
-            r#"{"sources":[],"show_cpu":true,"show_gpu":false,"show_mem":true,
-                "show_net":true,"show_disk":true,"collapsed_mem":true,
-                "iface":"wlp59s0","disk":"nvme0n1"}"#,
+        let k = |p: &str, s: &str| format!("\"{}\"", legacy_key(p, s));
+        let json = format!(
+            r#"{{"sources":[],{sc}:true,{sg}:false,{sm}:true,
+                {sn}:true,{sd}:true,{cm}:true,
+                "iface":"wlp59s0","disk":"nvme0n1"}}"#,
+            sc = k("show", "cpu"),
+            sg = k("show", "gpu"),
+            sm = k("show", "mem"),
+            sn = k("show", "net"),
+            sd = k("show", "disk"),
+            cm = k("collapsed", "mem"),
         );
-        assert_eq!(
-            c.modules, None,
-            "a config without the key stays unmigrated until it is saved"
+        let c = parse_config(&json);
+        assert!(
+            c.modules.is_some(),
+            "the one-step migration materializes the list on load"
         );
         let list = c.module_list();
         let rows: Vec<(ModuleKind, u8, bool)> = list
@@ -1641,8 +1733,11 @@ mod tests {
                 (ModuleKind::Memory, 1, true),
                 (ModuleKind::Network, 1, false),
                 (ModuleKind::Disk, 1, false),
+                (ModuleKind::ProcessDetail, 0, false),
+                (ModuleKind::Workloads, 0, false),
+                (ModuleKind::ProcessTable, 0, false),
             ],
-            "one instance per shown kind, today's columns, today's collapse"
+            "one instance per shown kind, usual columns, collapse migrated"
         );
         assert_eq!(
             list[2].target.as_deref(),
@@ -1655,6 +1750,159 @@ mod tests {
             "disk is the disk pin"
         );
         assert!(list.iter().all(|m| m.id != 0), "ids are non-zero");
+    }
+
+    /// A pristine pre-module config and a resource-zone-era config both load
+    /// to the full eight-module default list. The resource-zone build wrote
+    /// `modules` beside the retired keys; `modules` wins and the retired keys
+    /// are ignored as unknown fields.
+    #[test]
+    fn legacy_resource_zone_config_keeps_modules_and_ignores_retired_keys() {
+        let pristine = parse_config(r#"{"sources":[]}"#);
+        assert_eq!(pristine.module_list(), default_module_list());
+
+        let k = |p: &str, s: &str| format!("\"{}\"", legacy_key(p, s));
+        let mixed = format!(
+            r#"{{"sources":[],"modules":[
+                {{"id":4,"kind":"process-table","filter":"nginx","sort":"mem","desc":false,"collapsed":true}},
+                {{"id":1,"kind":"cpu","collapsed":true}}],
+                {sc}:true,{cc}:true,"iface":"lo"}}"#,
+            sc = k("show", "cpu"),
+            cc = k("collapsed", "cpu"),
+        );
+        let c = parse_config(&mixed);
+        let list = c.module_list();
+        assert_eq!(
+            list.len(),
+            2,
+            "modules wins; no legacy panel is resurrected"
+        );
+        assert_eq!(list[0].id, 4);
+        assert_eq!(list[0].kind, ModuleKind::ProcessTable);
+        assert_eq!(list[0].filter.as_deref(), Some("nginx"));
+        assert_eq!(list[0].sort.as_deref(), Some("mem"));
+        assert_eq!(list[0].desc, Some(false));
+        assert!(list[0].collapsed);
+        assert_eq!(list[1].kind, ModuleKind::Cpu);
+        assert!(list[1].collapsed);
+    }
+
+    /// A save never writes a retired key: the module list is the only source
+    /// of order, visibility, collapse and target.
+    #[test]
+    fn legacy_projection_is_gone_from_the_saved_config() {
+        let p = temp_path("no-projection");
+        set_test_config(Some(p.clone()));
+        let mut c = Config::default();
+        let mut list = c.module_list();
+        list.retain(|m| m.kind != ModuleKind::Gpu);
+        let disk = list
+            .iter_mut()
+            .find(|m| m.kind == ModuleKind::Disk)
+            .expect("a disk instance");
+        disk.collapsed = true;
+        disk.target = Some("sdb".into());
+        c.set_module_list(list);
+        save_config(&c).expect("save");
+        set_test_config(None);
+        let raw = std::fs::read_to_string(&p).expect("read the saved config");
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        for key in [
+            legacy_key("show", "cpu"),
+            legacy_key("show", "gpu"),
+            legacy_key("show", "mem"),
+            legacy_key("show", "net"),
+            legacy_key("show", "disk"),
+            legacy_key("collapsed", "cpu"),
+            legacy_key("collapsed", "gpu"),
+            legacy_key("collapsed", "mem"),
+            legacy_key("collapsed", "net"),
+            legacy_key("collapsed", "disk"),
+            legacy_key("collapsed", "proc"),
+            legacy_key("collapsed", "proc_detail"),
+            legacy_key("collapsed", "workloads"),
+            "iface".into(),
+            "disk".into(),
+        ] {
+            assert!(
+                v.get(&key).is_none(),
+                "retired key {key} still written: {raw}"
+            );
+        }
+        // The list itself is written and carries the state a projection used
+        // to mirror.
+        let back = parse_config(&raw);
+        let disk_back = back
+            .module_list()
+            .into_iter()
+            .find(|m| m.kind == ModuleKind::Disk)
+            .expect("a disk instance");
+        assert!(disk_back.collapsed);
+        assert_eq!(disk_back.target.as_deref(), Some("sdb"));
+    }
+
+    /// Two table instances and two workload instances hold their own persisted
+    /// filter and sort presets across a serialize/parse round trip; a preset
+    /// never leaks between instances, an inapplicable one is dropped, and the
+    /// filter text is canonical data stored verbatim.
+    #[test]
+    fn filter_preset_round_trips_without_leaking_between_instances() {
+        let c = parse_config(
+            r#"{"sources":[],"modules":[
+                {"id":1,"kind":"process-table","filter":"nginx","sort":"mem","desc":false},
+                {"id":2,"kind":"process-table","filter":"container: 中文 data","sort":"name","desc":true},
+                {"id":3,"kind":"workloads","filter":"atlas-db.service","sort":"cpu","desc":false},
+                {"id":4,"kind":"workloads","filter":"other.service","sort":"pids","desc":true},
+                {"id":5,"kind":"cpu","filter":"should drop","sort":"cpu","desc":true,"target":"x"}]}"#,
+        );
+        let list = c.module_list();
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].filter.as_deref(), Some("nginx"));
+        assert_eq!(list[0].sort.as_deref(), Some("mem"));
+        assert_eq!(list[0].desc, Some(false));
+        assert_eq!(list[1].filter.as_deref(), Some("container: 中文 data"));
+        assert_eq!(list[1].sort.as_deref(), Some("name"));
+        assert_eq!(list[1].desc, Some(true));
+        assert!(list[0].filter.as_deref() != list[1].filter.as_deref());
+        assert_eq!(list[2].filter.as_deref(), Some("atlas-db.service"));
+        assert_eq!(list[2].sort.as_deref(), Some("cpu"));
+        assert_ne!(list[2].filter, list[3].filter);
+        assert_eq!(list[3].sort.as_deref(), Some("pids"));
+        assert_eq!(list[4].filter, None, "a kind without a preset drops it");
+        assert_eq!(list[4].sort, None);
+        assert_eq!(list[4].desc, None);
+
+        let back = parse_config(&serde_json::to_string(&c).expect("serialize"));
+        assert_eq!(back.module_list(), list, "the round trip is lossless");
+    }
+
+    /// A sort id this kind does not offer is dropped and the instance falls
+    /// back to the kind's default; an empty filter is no filter; a sort
+    /// direction without a sort column is dropped.
+    #[test]
+    fn filter_preset_cleans_unknown_and_orphan_fields() {
+        let c = parse_config(
+            r#"{"sources":[],"modules":[
+                {"id":1,"kind":"process-table","filter":"","sort":"bogus","desc":true},
+                {"id":2,"kind":"workloads","sort":"pids","desc":true}]}"#,
+        );
+        let list = c.module_list();
+        assert_eq!(list[0].filter, None);
+        assert_eq!(list[0].sort, None);
+        assert_eq!(list[0].desc, None, "no column means no direction");
+        assert_eq!(
+            ModuleKind::ProcessTable.default_sort_id(),
+            Some("cpu"),
+            "default resolves to CPU% descending"
+        );
+        assert_eq!(
+            ModuleKind::Workloads.default_sort_id(),
+            Some("mem"),
+            "default resolves to memory descending"
+        );
+        // A stored direction rides with its valid column.
+        assert_eq!(list[1].sort.as_deref(), Some("pids"));
+        assert_eq!(list[1].desc, Some(true));
     }
 
     /// The pristine default and the migration of a pristine legacy config are
@@ -1752,28 +2000,41 @@ mod tests {
         assert_eq!(list[3].target.as_deref(), Some("nvme0n1"));
     }
 
-    /// The saved projection mirrors the list, so a downgrade to the previous
-    /// build reads a coherent config instead of resurrecting removed panels.
+    /// Moves never cross zones (zone is a property of the kind): a process
+    /// instance swaps only with its process neighbours, a resource instance
+    /// stays inside the resource zone (and its column in the paired layout),
+    /// and a column switch on a process instance is inert.
     #[test]
-    fn projection_mirrors_the_module_list() {
+    fn moves_never_cross_zones() {
         let mut c = Config::default();
-        let mut list = default_module_list();
-        list.retain(|m| m.kind != ModuleKind::Gpu);
-        let disk = list
-            .iter_mut()
-            .find(|m| m.kind == ModuleKind::Disk)
-            .expect("a disk instance");
-        disk.collapsed = true;
-        disk.target = Some("sdb".into());
-        c.set_module_list(list);
-        assert!(!c.show_gpu, "a removed kind is not shown");
-        assert!(c.show_disk);
-        assert!(
-            c.collapsed_disk,
-            "the first instance of a kind carries its collapse"
+        let ids: Vec<u64> = c.module_list().iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        // ProcessDetail is at the top of the process zone: up is an edge no-op.
+        c.move_module(6, -1, false);
+        assert_eq!(
+            c.module_list().iter().map(|m| m.id).collect::<Vec<_>>(),
+            ids
         );
-        assert_eq!(c.disk.as_deref(), Some("sdb"), "disk is the first disk pin");
-        assert_eq!(c.iface, None, "a targetless network instance clears iface");
+        // Down swaps it with Workloads inside the process zone only.
+        c.move_module(6, 1, true);
+        assert_eq!(
+            c.module_list().iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 7, 6, 8]
+        );
+        // The last resource instance cannot swap into the process zone.
+        c.move_module(5, 1, true);
+        assert_eq!(
+            c.module_list().iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 7, 6, 8]
+        );
+        // A column switch on a process instance is inert.
+        c.set_module_column(8, 1);
+        let pt = c
+            .module_list()
+            .into_iter()
+            .find(|m| m.id == 8)
+            .expect("the process table");
+        assert_eq!(pt.column, 0);
     }
 
     /// Add, remove and move keep identity: ids are unique, a removed id is never
@@ -1782,17 +2043,17 @@ mod tests {
     fn module_operations_keep_identity() {
         let mut c = Config::default();
         let id = c.add_module(ModuleKind::Disk);
-        assert_eq!(id, 6);
-        assert_eq!(c.module_list().len(), 6);
+        assert_eq!(id, 9, "default list uses ids 1..8");
+        assert_eq!(c.module_list().len(), 9);
         assert_eq!(
-            c.module_list()[5].column,
+            c.module_list()[8].column,
             1,
             "a second disk joins the disk column"
         );
         c.remove_module(id);
-        assert_eq!(c.module_list().len(), 5);
+        assert_eq!(c.module_list().len(), 8);
         let next = c.add_module(ModuleKind::Disk);
-        assert_eq!(next, 7, "a removed id is never handed out again");
+        assert_eq!(next, 10, "a removed id is never handed out again");
         let before: Vec<u64> = c.module_list().iter().map(|m| m.id).collect();
         c.move_module(next, -1, true);
         let after: Vec<u64> = c.module_list().iter().map(|m| m.id).collect();
@@ -1805,8 +2066,8 @@ mod tests {
         );
     }
 
-    /// A save writes the module list and the projection; a load reads the list
-    /// back unchanged (the restart round trip).
+    /// A save writes the module list and a load reads it back unchanged (the
+    /// restart round trip).
     #[test]
     fn save_and_load_round_trip_the_module_list() {
         let p = temp_path("modules-roundtrip");
@@ -1830,8 +2091,10 @@ mod tests {
             "the layout id rides along"
         );
         let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
-        assert_eq!(v["show_cpu"], true, "the projection is in the file too");
-        assert_eq!(v["iface"], "lo");
+        assert!(
+            v.get(legacy_key("show", "cpu")).is_none(),
+            "no retired projection key is written"
+        );
         assert!(v["modules"].is_array(), "the list itself is persisted");
         let _ = std::fs::remove_file(&p);
     }

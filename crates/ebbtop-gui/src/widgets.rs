@@ -375,33 +375,6 @@ pub fn title_font(style: &egui::Style) -> egui::FontId {
     egui::FontId::new(body.size + TITLE_STEP, body.family)
 }
 
-/// Titled box with btop-like border. Title is proportional and one step
-/// larger than body text, with an accent rule under it (phase 1);
-/// numbers inside stay monospace. Clicking the title collapses/expands
-/// (`open` false = collapsed, content is skipped so frame cost drops
-/// and siblings reflow). Arrow is ASCII (proportional lacks ▼/▶).
-pub fn panel(ui: &mut Ui, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
-    let _ = panel_full(ui, title, None, None, open, None, add);
-}
-
-/// `panel` with an explanation attached to the title line.
-///
-/// The note is NOT drawn into the title: a long second clause grows the
-/// header and, on a centred pane, runs under a floating Settings window at
-/// 960 px (the a11y render test counts that as colliding text). It instead
-/// rides the title label as hover text, which also sets the AccessKit
-/// description, so a pointer and a screen reader both get it while the header
-/// keeps its width.
-pub fn panel_with_note(
-    ui: &mut Ui,
-    title: &str,
-    note: &str,
-    open: &mut bool,
-    add: impl FnOnce(&mut Ui),
-) {
-    let _ = panel_full(ui, title, None, Some(note), open, None, add);
-}
-
 /// What a module header's actions menu asked for. The panel widget only
 /// reports it: the caller owns the persisted module list and applies it, so the
 /// widget never needs to know which instance it is drawing.
@@ -441,6 +414,22 @@ pub fn panel_module(
     add: impl FnOnce(&mut Ui),
 ) -> Option<ModuleAction> {
     panel_full(ui, title, model, None, open, Some((salt, labels)), add)
+}
+
+/// [`panel_module`] with an explanation attached to the title line, for a
+/// module whose heading carries a note (the workload roll-up's summed-RSS
+/// note). The note rides the hover text and AccessKit description exactly like
+/// [`panel_with_note`], so the heading keeps its width.
+pub fn panel_module_with_note(
+    ui: &mut Ui,
+    title: &str,
+    note: &str,
+    open: &mut bool,
+    salt: egui::Id,
+    labels: &ModuleMenuLabels<'_>,
+    add: impl FnOnce(&mut Ui),
+) -> Option<ModuleAction> {
+    panel_full(ui, title, None, Some(note), open, Some((salt, labels)), add)
 }
 
 /// Width reserved for a module header's actions control. Fits the widest label

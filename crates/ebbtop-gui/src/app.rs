@@ -143,9 +143,100 @@ fn module_name(loc: Locale, kind: store::ModuleKind) -> &'static str {
         store::ModuleKind::Memory => l10n::text(loc, Key::PanelMem),
         store::ModuleKind::Network => l10n::text(loc, Key::PanelNet),
         store::ModuleKind::Disk => l10n::text(loc, Key::PanelDisk),
+        store::ModuleKind::ProcessDetail => l10n::text(loc, Key::PanelTitleProcDetail),
+        store::ModuleKind::Workloads => l10n::text(loc, Key::PanelTitleWorkloads),
+        store::ModuleKind::ProcessTable => l10n::text(loc, Key::PanelTitleProc),
         // Not a drawn kind: the zone returns before using a name for it.
         store::ModuleKind::Unknown => "",
     }
+}
+
+/// Canonical ids for the process table's sort columns. `config.json` stores
+/// these ASCII ids, never a localized header, exactly like `ModuleKind::id`.
+fn proc_sort_id(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Pid => "pid",
+        SortKey::Name => "name",
+        SortKey::User => "user",
+        SortKey::State => "state",
+        SortKey::Cpu => "cpu",
+        SortKey::Mem => "mem",
+        SortKey::IoRead => "io_read",
+        SortKey::IoWrite => "io_write",
+        SortKey::Workload => "workload",
+    }
+}
+
+fn proc_sort_from_id(raw: &str) -> Option<SortKey> {
+    match raw {
+        "pid" => Some(SortKey::Pid),
+        "name" => Some(SortKey::Name),
+        "user" => Some(SortKey::User),
+        "state" => Some(SortKey::State),
+        "cpu" => Some(SortKey::Cpu),
+        "mem" => Some(SortKey::Mem),
+        "io_read" => Some(SortKey::IoRead),
+        "io_write" => Some(SortKey::IoWrite),
+        "workload" => Some(SortKey::Workload),
+        _ => None,
+    }
+}
+
+fn wl_sort_id(key: view::WorkloadSortKey) -> &'static str {
+    match key {
+        view::WorkloadSortKey::Name => "name",
+        view::WorkloadSortKey::Pids => "pids",
+        view::WorkloadSortKey::Cpu => "cpu",
+        view::WorkloadSortKey::Mem => "mem",
+        view::WorkloadSortKey::IoRead => "io_read",
+        view::WorkloadSortKey::IoWrite => "io_write",
+    }
+}
+
+fn wl_sort_from_id(raw: &str) -> Option<view::WorkloadSortKey> {
+    match raw {
+        "name" => Some(view::WorkloadSortKey::Name),
+        "pids" => Some(view::WorkloadSortKey::Pids),
+        "cpu" => Some(view::WorkloadSortKey::Cpu),
+        "mem" => Some(view::WorkloadSortKey::Mem),
+        "io_read" => Some(view::WorkloadSortKey::IoRead),
+        "io_write" => Some(view::WorkloadSortKey::IoWrite),
+        _ => None,
+    }
+}
+
+/// Resolve one process-table instance's persisted sort preset: the current
+/// behaviour when nothing is stored is CPU% descending.
+fn proc_sort_preset(m: &store::ModuleEntry) -> (SortKey, bool) {
+    let key = m
+        .sort
+        .as_deref()
+        .and_then(proc_sort_from_id)
+        .unwrap_or_else(|| {
+            m.kind
+                .default_sort_id()
+                .and_then(proc_sort_from_id)
+                .unwrap_or(SortKey::Cpu)
+        });
+    let desc = m.desc.unwrap_or_else(|| default_desc(key));
+    (key, desc)
+}
+
+/// Resolve one workload-roll-up instance's persisted sort preset: the current
+/// behaviour when nothing is stored is memory descending.
+fn wl_sort_preset(m: &store::ModuleEntry) -> (view::WorkloadSortKey, bool) {
+    let key = m
+        .sort
+        .as_deref()
+        .and_then(wl_sort_from_id)
+        .unwrap_or_else(|| {
+            m.kind
+                .default_sort_id()
+                .and_then(wl_sort_from_id)
+                .unwrap_or(view::WorkloadSortKey::Mem)
+        });
+    let desc = m.desc.unwrap_or_else(|| default_desc_workload(key));
+    (key, desc)
 }
 
 /// Does a host-reported disk name satisfy a pinned target? Either side may carry
@@ -472,24 +563,12 @@ pub struct App {
     task: Option<tokio::task::JoinHandle<()>>,
     token: Option<String>,
     token_src: TokenSource,
-    filter: String,
-    /// Workload selected in the roll-up pane, applied on top of `filter`.
-    /// None shows every workload. Set by clicking a workload row, cleared by
-    /// clicking it again or the chip in the proc header.
-    workload_filter: Option<String>,
     /// Proc panel chrome (title + filter + table header + margins), measured
     /// each frame so the proc body cap leaves room for it and the group does
     /// not overflow in a normal window.
     proc_chrome: f32,
     /// Scroll range of the workloads+proc group frame (0 when it all fits).
     group_scroll_max: f32,
-    sort: SortKey,
-    desc: bool,
-    /// Workloads pane sort, session only like `sort`/`desc`. Default
-    /// `Mem`/descending, which is the order `group_by_workload` emits, so a
-    /// fresh launch looks exactly like the memory-ordered pane.
-    wl_sort: view::WorkloadSortKey,
-    wl_desc: bool,
     selected: Option<u32>,
     /// Pinned process row, anchored on `(pid, start_time_ms)` so PID reuse
     /// cannot inherit the pin. Session only, not persisted in config.
@@ -1242,14 +1321,8 @@ impl App {
             task: None,
             token,
             token_src,
-            filter: String::new(),
-            workload_filter: None,
             proc_chrome: 0.0,
             group_scroll_max: 0.0,
-            sort: SortKey::Cpu,
-            desc: true,
-            wl_sort: view::WorkloadSortKey::Mem,
-            wl_desc: true,
             selected: None,
             pinned: None,
             detail_pid: Arc::new(AtomicU32::new(client::NO_DETAIL_PID)),
@@ -1957,13 +2030,25 @@ impl App {
                 let slots = self.cfg.window_s as usize;
                 let wide = ui.available_width() >= 1100.0;
                 let total_h = ui.available_height();
-                let any_top = self.cfg.has_modules();
+                // The resource zone renders only resource-zone kinds; an empty
+                // resource zone still draws the Add control, which is the one
+                // way back to a module the operator removed.
+                let any_top = self.cfg.module_list().iter().any(|m| {
+                    m.kind.zone() == store::ModuleZone::Resource
+                        && m.kind != store::ModuleKind::Unknown
+                });
                 if any_top {
                     let frac = self.cfg.top_frac.clamp(0.25, 0.75);
-                    // Dynamic handoff: if the process table is collapsed,
-                    // give the freed height to the top boxes instead of
-                    // leaving it blank at the bottom. One bool branch.
-                    let top_max = if self.cfg.collapsed_proc {
+                    // Dynamic handoff: if every process-table instance is
+                    // collapsed, give the freed height to the top boxes instead
+                    // of leaving it blank at the bottom. One bool branch.
+                    let proc_collapsed = self
+                        .cfg
+                        .module_list()
+                        .iter()
+                        .filter(|m| m.kind == store::ModuleKind::ProcessTable)
+                        .all(|m| m.collapsed);
+                    let top_max = if proc_collapsed {
                         total_h.max(120.0)
                     } else if total_h > 0.0 {
                         (total_h * frac).max(120.0)
@@ -2062,42 +2147,16 @@ impl App {
                         let _ = store::save_config(&self.cfg);
                     }
                 } else {
-                    // No modules at all: the zone is still drawn, because its
-                    // Add control is the only way back to a panel the operator
-                    // removed. One 24 pt row, so the process zone below still
-                    // shows its first rows at 480x420.
+                    // No resource modules: the Add control is the only way back
+                    // to a resource module the operator removed. One 24 pt row,
+                    // so the process zone below still shows its first rows at
+                    // 480x420.
                     self.add_module_row(ui);
                 }
-                // Detail pane sits between the top boxes and the process
-                // table; it is hidden unless a row is selected.
-                self.proc_detail_box(ui, &st, slots);
-                // Workloads + proc scroll as a group (like the top resource
-                // boxes) while each keeps its own inner scroll. Capture the
-                // viewport height before the group so the short-window rule
-                // and the proc cap are sized from what is actually visible.
-                let group_h = ui.available_height();
-                let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
-                    .max(crate::theme::INTERACTIVE_MIN_H);
-                let group_out = egui::ScrollArea::vertical()
-                    .id_salt("tables")
-                    .max_height(group_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let y0 = ui.cursor().min.y;
-                        self.workloads_box(ui, &st, group_h);
-                        let wl_h = ui.cursor().min.y - y0;
-                        // Proc fills what the roll-up leaves (minus its own
-                        // chrome), with a floor so a short window scrolls the
-                        // group instead of squeezing.
-                        let proc_cap = (group_h - wl_h - self.proc_chrome).max(row_h * 8.0);
-                        let y1 = ui.cursor().min.y;
-                        let proc = self.proc_box(ui, &st, proc_cap);
-                        self.proc_chrome = (ui.cursor().min.y - y1) - proc.viewport;
-                    });
-                self.group_scroll_max =
-                    (group_out.content_size.y - group_out.inner_rect.height()).max(0.0);
-                // The two bodies scroll independently: egui keeps each one's
-                // offset by id_salt, so no cross-table sync is applied here.
+                // The process zone follows the same ordered list: its modules
+                // (detail inspector, workload roll-up, process table) draw in
+                // list order below the resource zone.
+                self.process_zone(ui, &st, slots);
             });
         // On-demand spike observations for the selected host. Drawn with the
         // frame's state lock held, like the other windows; it never takes the
@@ -2281,7 +2340,14 @@ impl App {
     /// The Add control always comes last, which keeps a module-less dashboard
     /// recoverable.
     fn module_zone(&mut self, ui: &mut Ui, st: &State, slots: usize, wide: bool) {
-        let modules = self.cfg.module_list();
+        // Only resource-zone kinds draw in this zone; process-zone kinds draw
+        // below it from the same ordered list (see `process_zone`).
+        let modules: Vec<store::ModuleEntry> = self
+            .cfg
+            .module_list()
+            .into_iter()
+            .filter(|m| m.kind.zone() == store::ModuleZone::Resource)
+            .collect();
         let paired = self.cfg.resolved_module_layout() == store::ModuleLayout::Paired;
         // Wide frames keep the tall CPU graph; a narrow one keeps the
         // half-screen height it always used.
@@ -2364,8 +2430,8 @@ impl App {
         self.add_module_row(ui);
     }
 
-    /// Draw one module instance and report what its header's actions menu asked
-    /// for, if anything.
+    /// Draw one resource module instance and report what its header's actions
+    /// menu asked for, if anything.
     fn module_box(
         &mut self,
         ui: &mut Ui,
@@ -2380,7 +2446,12 @@ impl App {
             store::ModuleKind::Memory => self.mem_box(ui, st, slots, m),
             store::ModuleKind::Network => self.net_box(ui, st, slots, m),
             store::ModuleKind::Disk => self.disk_box(ui, st, slots, m),
-            store::ModuleKind::Unknown => None,
+            // Process-zone kinds are filtered out before this loop; Unknown is
+            // dropped by load normalization.
+            store::ModuleKind::ProcessDetail
+            | store::ModuleKind::Workloads
+            | store::ModuleKind::ProcessTable
+            | store::ModuleKind::Unknown => None,
         }
     }
 
@@ -3355,22 +3426,229 @@ impl App {
         act
     }
 
+    /// The process zone: the process-detail, workload and process-table
+    /// instances in list order, drawn below the resource zone from the same
+    /// ordered module list.
+    ///
+    /// Consecutive table-style instances (workloads / process table) share one
+    /// group scroll area — the scroll the two panes shared before they joined
+    /// the module list — while each keeps its own inner table scroll. A detail
+    /// instance draws outside the group where it stands, so reordering a
+    /// process module changes what the dashboard shows. A header action is
+    /// applied once after the frame, so the snapshot list is never mutated while
+    /// it is being drawn.
+    fn process_zone(&mut self, ui: &mut Ui, st: &State, slots: usize) {
+        let modules: Vec<store::ModuleEntry> = self
+            .cfg
+            .module_list()
+            .into_iter()
+            .filter(|m| m.kind.zone() == store::ModuleZone::Process)
+            .collect();
+        self.group_scroll_max = 0.0;
+        if modules.is_empty() {
+            return;
+        }
+        let detail_count = modules
+            .iter()
+            .filter(|m| m.kind == store::ModuleKind::ProcessDetail)
+            .count();
+        // One table drives the shared keyboard shortcuts (Up/Down, Esc, `P`,
+        // `/`), exactly as the single table did; every table still paints the
+        // shared selection and selects on click/Space.
+        let mut first_table = true;
+        // Which filter field holds the keyboard, across every table instance.
+        let any_filter_focus = modules.iter().any(|mm| {
+            mm.kind == store::ModuleKind::ProcessTable
+                && ui.memory(|mem| mem.has_focus(egui::Id::unique(("proc-filter", mm.id))))
+        });
+        let mut action: Option<(u64, w::ModuleAction)> = None;
+        let mut i = 0usize;
+        while i < modules.len() {
+            match modules[i].kind {
+                store::ModuleKind::ProcessDetail => {
+                    self.proc_detail_box(ui, st, slots, &modules[i], detail_count > 1, &mut action);
+                    i += 1;
+                }
+                store::ModuleKind::Workloads | store::ModuleKind::ProcessTable => {
+                    let start = i;
+                    while i < modules.len()
+                        && matches!(
+                            modules[i].kind,
+                            store::ModuleKind::Workloads | store::ModuleKind::ProcessTable
+                        )
+                    {
+                        i += 1;
+                    }
+                    let run = &modules[start..i];
+                    // Reserve room for any process module that follows this
+                    // table run (a detail instance placed below the tables
+                    // must still draw in list order). The default list ends
+                    // with the process table, so this reserve is zero there.
+                    let trailing: f32 = modules[i..]
+                        .iter()
+                        .map(|m| self.process_module_reserve(m))
+                        .sum();
+                    // Capture the viewport height before the group so the
+                    // short-window rule and the proc cap are sized from what is
+                    // actually visible (the rule the two-pane group used).
+                    let group_h = (ui.available_height() - trailing).max(0.0);
+                    let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                        .max(crate::theme::INTERACTIVE_MIN_H);
+                    let salt = ("tables", run[0].id);
+                    let group_out = egui::ScrollArea::vertical()
+                        .id_salt(salt)
+                        .max_height(group_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let y0 = ui.cursor().min.y;
+                            for (j, m) in run.iter().enumerate() {
+                                match m.kind {
+                                    store::ModuleKind::Workloads => {
+                                        self.workloads_box(ui, st, group_h, m, &mut action);
+                                    }
+                                    store::ModuleKind::ProcessTable => {
+                                        // A table inherits the clicked
+                                        // workload filters of every workload
+                                        // instance that precedes it in the
+                                        // process-zone list. The default list
+                                        // has one roll-up above one table,
+                                        // which is exactly the behaviour before
+                                        // the panes joined the list.
+                                        let idx = start + j;
+                                        let filters: Vec<(u64, String)> = modules[..idx]
+                                            .iter()
+                                            .filter(|w| w.kind == store::ModuleKind::Workloads)
+                                            .filter_map(|w| w.filter.clone().map(|k| (w.id, k)))
+                                            .collect();
+                                        let done = ui.cursor().min.y - y0;
+                                        // Share what the earlier modules
+                                        // leave among the process tables
+                                        // still to draw (minus each one's own
+                                        // chrome), with a floor so a short
+                                        // window scrolls the group instead of
+                                        // squeezing. With one table this is the
+                                        // original group rule unchanged.
+                                        let remaining_tables = run[j..]
+                                            .iter()
+                                            .filter(|x| x.kind == store::ModuleKind::ProcessTable)
+                                            .count()
+                                            .max(1)
+                                            as f32;
+                                        // Workload roll-ups still to come in
+                                        // this run keep their own height too,
+                                        // so a roll-up moved below a table
+                                        // still draws in list order.
+                                        let future_workloads: f32 = run[j + 1..]
+                                            .iter()
+                                            .filter(|x| x.kind == store::ModuleKind::Workloads)
+                                            .map(|x| if x.collapsed { 30.0 } else { 260.0 })
+                                            .sum();
+                                        let proc_cap = ((group_h
+                                            - done
+                                            - future_workloads
+                                            - self.proc_chrome * remaining_tables)
+                                            / remaining_tables)
+                                            .max(if remaining_tables > 1.0 {
+                                                row_h
+                                            } else {
+                                                row_h * 8.0
+                                            });
+                                        let y1 = ui.cursor().min.y;
+                                        let driver = first_table;
+                                        first_table = false;
+                                        let tbl = self.proc_box(
+                                            ui,
+                                            st,
+                                            proc_cap,
+                                            m,
+                                            driver,
+                                            any_filter_focus,
+                                            &filters,
+                                            &mut action,
+                                        );
+                                        if tbl.viewport > 0.0 {
+                                            self.proc_chrome =
+                                                (ui.cursor().min.y - y1) - tbl.viewport;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    self.group_scroll_max =
+                        (group_out.content_size.y - group_out.inner_rect.height()).max(0.0);
+                }
+                _ => i += 1,
+            }
+        }
+        if let Some((id, a)) = action {
+            self.apply_module_action(id, a, false);
+        }
+    }
+
+    /// Rough height reserved for a process module drawn after a table run, so
+    /// a module the operator moved below the tables still gets its own space
+    /// in list order instead of being squeezed to nothing by the group scroll.
+    fn process_module_reserve(&self, m: &store::ModuleEntry) -> f32 {
+        match m.kind {
+            store::ModuleKind::ProcessDetail => {
+                if self.selected.is_none() {
+                    0.0
+                } else if m.collapsed {
+                    30.0
+                } else {
+                    260.0
+                }
+            }
+            store::ModuleKind::Workloads => {
+                if m.collapsed {
+                    30.0
+                } else {
+                    260.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
     /// Compact per-process detail. Hidden unless a row is selected; never
     /// blocks the 1 s loop (the client task fills `st.proc_detail` at 1 Hz
     /// while a pid is selected). While the first reply is still in flight
     /// it shows "waiting for data" like the other boxes; "no detail" means
     /// a reply arrived for a different pid (stale after a fast reselect).
     /// The Kill action lives in this header so the table below never
-    /// reflows when the selection changes.
-    fn proc_detail_box(&mut self, ui: &mut Ui, st: &State, slots: usize) {
+    /// reflows when the selection changes. Every instance follows the one
+    /// shared selection (there is one 1 Hz poll); when more than one instance
+    /// is on the dashboard, the first line says so.
+    fn proc_detail_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        slots: usize,
+        m: &store::ModuleEntry,
+        shared_note: bool,
+        action: &mut Option<(u64, w::ModuleAction)>,
+    ) {
         let Some(pid) = self.selected else { return };
         let loc = self.loc();
-        let mut open = !self.cfg.collapsed_proc_detail;
-        w::panel(
+        let mut open = !m.collapsed;
+        let menu = self.module_menu();
+        let title = l10n::text(loc, Key::PanelTitleProcDetail);
+        let act = w::panel_module(
             ui,
-            l10n::text(loc, Key::PanelTitleProcDetail),
+            title,
+            None,
             &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
             |ui| {
+                if shared_note {
+                    ui.label(
+                        RichText::new(l10n::text(loc, Key::ModuleDetailShared))
+                            .small()
+                            .color(w::dim()),
+                    );
+                }
                 let row = st
                     .procs
                     .as_ref()
@@ -3690,17 +3968,28 @@ impl App {
                 }
             },
         );
+        if let Some(a) = act {
+            *action = Some((m.id, a));
+        }
         let collapsed = !open;
-        if collapsed != self.cfg.collapsed_proc_detail {
-            self.cfg.collapsed_proc_detail = collapsed;
-            let _ = store::save_config(&self.cfg);
+        if collapsed != m.collapsed {
+            self.set_module_collapsed(m.id, collapsed);
         }
     }
 
     /// Workload roll-up: one row per cgroup boundary (container, unit, host),
     /// summed from the current process sample. Clicking a row filters the
-    /// process table to that workload; clicking the active row clears it.
-    fn workloads_box(&mut self, ui: &mut Ui, st: &State, viewport_h: f32) -> LinkedTable {
+    /// process table to that workload; clicking the active row clears it. The
+    /// clicked workload filter and the sort preset are per-instance and
+    /// persisted on this module entry.
+    fn workloads_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        viewport_h: f32,
+        m: &store::ModuleEntry,
+        action: &mut Option<(u64, w::ModuleAction)>,
+    ) -> LinkedTable {
         let loc = self.loc();
         if st.procs.is_none() || st.workloads.is_empty() {
             return LinkedTable::NONE;
@@ -3711,29 +4000,36 @@ impl App {
         if viewport_h < 240.0 {
             return LinkedTable::NONE;
         }
-        let mut open = !self.cfg.collapsed_workloads;
+        let mut open = !m.collapsed;
         let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
         let mut scroll = LinkedTable::NONE;
+        let (mut sort_key, mut sort_desc) = wl_sort_preset(m);
+        let orig_sort = (sort_key, sort_desc);
+        let mut pick: Option<String> = None;
+        let menu = self.module_menu();
         // The heading carries the accounting note as hover text and as the
         // AccessKit description, not as a longer title: the pane sits centred,
         // and a long second clause runs under a floating Settings window at
         // 960 px. The note is what tells a reader the memory columns are a sum
         // over a cgroup boundary rather than the container runtime's own
         // figure (issue 58).
-        w::panel_with_note(
+        let title = l10n::text(loc, Key::PanelTitleWorkloads);
+        let note = l10n::text(loc, Key::HoverWorkloadRss);
+        let act = w::panel_module_with_note(
             ui,
-            l10n::text(loc, Key::PanelTitleWorkloads),
-            l10n::text(loc, Key::HoverWorkloadRss),
+            title,
+            note,
             &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
             |ui| {
                 let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
                     .max(crate::theme::INTERACTIVE_MIN_H);
                 let narrow = ui.available_width() < 640.0;
-                let mut pick: Option<String> = None;
                 // Header click order for this frame; written back after the
                 // table, like `proc_box`. MEM% and Mem share `Mem`, exactly as
                 // the process table's two memory columns share `SortKey::Mem`.
-                let mut sort = (self.wl_sort, self.wl_desc);
+                let mut sort = (sort_key, sort_desc);
                 let mut groups = st.workloads.clone();
                 // Sort by the name the cell draws: a container the agent
                 // resolved sorts under its container name, not its id.
@@ -3741,7 +4037,7 @@ impl App {
                     workload_display(key, st, loc).0
                 });
                 let mut tb = TableBuilder::new(ui)
-                    .id_salt("workloads-table")
+                    .id_salt(("workloads-table", m.id))
                     .striped(true)
                     // CLICK, not click(): rows keep whole-row mouse clicks
                     // but leave the tab order; the named first cell is the
@@ -3871,7 +4167,7 @@ impl App {
                     .body(|body| {
                         body.rows(row_h, groups.len(), |mut row| {
                             let g = &groups[row.index()];
-                            let active = self.workload_filter.as_deref() == Some(g.key.as_str());
+                            let active = m.filter.as_deref() == Some(g.key.as_str());
                             let mut kb_activate = false;
                             let mut first_resp = None;
                             row.set_selected(active);
@@ -3996,496 +4292,595 @@ impl App {
                         });
                     });
                 scroll.viewport = out.inner_rect.height();
-                (self.wl_sort, self.wl_desc) = sort;
-                if let Some(key) = pick {
-                    self.workload_filter = if self.workload_filter.as_deref() == Some(key.as_str())
-                    {
-                        None
-                    } else {
-                        Some(key)
-                    };
-                }
+                sort_key = sort.0;
+                sort_desc = sort.1;
             },
         );
-        if !open != self.cfg.collapsed_workloads {
-            self.cfg.collapsed_workloads = !open;
-            let _ = store::save_config(&self.cfg);
+        if let Some(a) = act {
+            *action = Some((m.id, a));
+        }
+        let sort_changed = (sort_key, sort_desc) != orig_sort;
+        if sort_changed || pick.is_some() {
+            let toggle = pick.as_deref().map(|key| {
+                if m.filter.as_deref() == Some(key) {
+                    None
+                } else {
+                    Some(key.to_string())
+                }
+            });
+            self.cfg.update_module(m.id, |e| {
+                if sort_changed {
+                    e.sort = Some(wl_sort_id(sort_key).to_string());
+                    e.desc = Some(sort_desc);
+                }
+                if let Some(filter) = toggle.clone() {
+                    e.filter = filter;
+                }
+            });
+            self.save_cfg();
+        }
+        if !open != m.collapsed {
+            self.set_module_collapsed(m.id, !open);
         }
         scroll
     }
 
-    fn proc_box(&mut self, ui: &mut Ui, st: &State, max_h: f32) -> LinkedTable {
+    #[allow(clippy::too_many_arguments)]
+    fn proc_box(
+        &mut self,
+        ui: &mut Ui,
+        st: &State,
+        max_h: f32,
+        m: &store::ModuleEntry,
+        keyboard_driver: bool,
+        any_filter_focus: bool,
+        wl_filters: &[(u64, String)],
+        action: &mut Option<(u64, w::ModuleAction)>,
+    ) -> LinkedTable {
         let loc = self.loc();
-        let mut open = !self.cfg.collapsed_proc;
+        let mut open = !m.collapsed;
         let mut scroll = LinkedTable::NONE;
-        w::panel(ui, l10n::text(loc, Key::PanelTitleProc), &mut open, |ui| {
-            let Some(p) = &st.procs else {
-                ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
-                return;
-            };
-            let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
-            let idx = {
-                let mut v =
-                    view::select_rows_by(&p.rows, &self.filter, self.sort, self.desc, &|key| {
-                        workload_display(key, st, loc).0
-                    });
-                if let Some(w) = &self.workload_filter {
-                    v.retain(|&i| st.row_workload.get(i).is_some_and(|k| k == w));
+        let title = l10n::text(loc, Key::PanelTitleProc);
+        let menu = self.module_menu();
+        let mut filter = m.filter.clone().unwrap_or_default();
+        let (mut sort_key, mut sort_desc) = proc_sort_preset(m);
+        let orig_sort = (sort_key, sort_desc);
+        let mut filter_changed = false;
+        let mut clear_wl: Option<u64> = None;
+        let filter_id = egui::Id::unique(("proc-filter", m.id));
+        let act = w::panel_module(
+            ui,
+            title,
+            None,
+            &mut open,
+            egui::Id::unique(("module-header", m.id)),
+            &menu,
+            |ui| {
+                let Some(p) = &st.procs else {
+                    ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
+                    return;
+                };
+                // A module whose filter row and header would sit entirely below
+                // the group's clip is kept in the scroll range but not painted:
+                // egui still emits some fully clipped text shapes, and hidden
+                // instances should neither bloat the rendered text census nor
+                // look clipped. It draws as soon as it is scrolled into view.
+                let body_row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                    .max(crate::theme::INTERACTIVE_MIN_H);
+                if !keyboard_driver && ui.cursor().min.y >= ui.clip_rect().bottom() {
+                    ui.allocate_space(egui::vec2(ui.available_width(), max_h + body_row_h * 4.0));
+                    return;
                 }
-                pinned_first(&p.rows, v, self.pinned)
-            };
-            let slash_pressed =
-                !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Slash));
-            let mut clear_workload = false;
-            // True while the filter holds the keyboard. The only text field on
-            // this screen, and the one place a user types characters.
-            let mut filter_has_focus = false;
-            ui.horizontal(|ui| {
-                let r = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text(l10n::text(loc, Key::FilterHint))
-                            .desired_width(220.0),
-                    )
-                    .accessible_name(l10n::text(loc, Key::AccessFilterProcesses));
-                filter_has_focus = r.has_focus();
-                // `/` focuses the filter only when no text field holds
-                // the keyboard. Decided here, after the filter is
-                // drawn, on this frame's focus (the same pattern as
-                // the `p` pin guard below) rather than last frame's:
-                // a field focused by click or Tab in this very frame
-                // must keep the character. The other text fields sit
-                // outside this screen: Settings fields behind
-                // settings_open, onboarding fields behind the wizard,
-                // which shows only while no state has arrived (the
-                // st.procs early return above).
-                if slash_pressed && !filter_has_focus {
-                    r.request_focus();
-                }
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.filter.clear();
-                }
-                ui.label(
-                    RichText::new(l10n::fmt(
-                        loc,
-                        Key::CountOf,
-                        &[&idx.len().to_string(), &p.rows.len().to_string()],
-                    ))
-                    .monospace()
-                    .color(w::dim()),
-                );
-                if let Some(wk) = &self.workload_filter {
-                    // The chip names the group the way its row does: a
-                    // resolved container name, not the libpod id.
-                    let label = workload_display(wk, st, loc).0;
-                    let chip = l10n::fmt(loc, Key::WorkloadChip, &[&label]);
-                    let resp = ui
+                let mem_total = st.metrics.as_ref().map(|m| m.mem_total).unwrap_or(0).max(1);
+                let idx = {
+                    let mut v =
+                        view::select_rows_by(&p.rows, &filter, sort_key, sort_desc, &|key| {
+                            workload_display(key, st, loc).0
+                        });
+                    // Workload-click filters: a table honours every workload
+                    // instance above it whose row was clicked (the default list has
+                    // the one roll-up directly above the one table).
+                    if !wl_filters.is_empty() {
+                        v.retain(|&i| {
+                            st.row_workload
+                                .get(i)
+                                .is_some_and(|k| wl_filters.iter().any(|(_, w)| w == k))
+                        });
+                    }
+                    pinned_first(&p.rows, v, self.pinned)
+                };
+                let slash_pressed = keyboard_driver
+                    && !self.settings_open
+                    && !any_filter_focus
+                    && ui.input(|i| i.key_pressed(egui::Key::Slash));
+                // True while any table's filter holds the keyboard, and this
+                // table's own field's same-frame focus.
+                let mut filter_has_focus = false;
+                ui.horizontal(|ui| {
+                    let r = ui
                         .add(
-                            egui::Label::new(RichText::new(chip).monospace().color(w::accent()))
-                                .sense(egui::Sense::click()),
+                            egui::TextEdit::singleline(&mut filter)
+                                .id(filter_id)
+                                .hint_text(l10n::text(loc, Key::FilterHint))
+                                .desired_width(220.0),
                         )
-                        .on_hover_text(l10n::text(loc, Key::HoverClearWorkload))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        clear_workload = true;
+                        .accessible_name(l10n::text(loc, Key::AccessFilterProcesses));
+                    filter_has_focus = r.has_focus();
+                    if r.changed() {
+                        filter_changed = true;
                     }
-                    // The close affordance is painted, not typed: the cross
-                    // U+2715 has no glyph in the shipped faces, and a painted
-                    // cross needs no glyph at all. It carries its own AccessKit
-                    // name and is keyboard-operable.
-                    if workload_close(ui, loc) {
-                        clear_workload = true;
+                    // `/` focuses the first table's filter only when no text field
+                    // holds the keyboard. The shortcut lives on the driving table;
+                    // the focus test covers every table's field so typing a slash
+                    // in a second table's filter never pulls focus away.
+                    if slash_pressed && !filter_has_focus {
+                        r.request_focus();
+                    }
+                    if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        filter.clear();
+                        filter_changed = true;
+                    }
+                    ui.label(
+                        RichText::new(l10n::fmt(
+                            loc,
+                            Key::CountOf,
+                            &[&idx.len().to_string(), &p.rows.len().to_string()],
+                        ))
+                        .monospace()
+                        .color(w::dim()),
+                    );
+                    for (wid, wk) in wl_filters {
+                        // The chip names the group the way its row does: a
+                        // resolved container name, not the libpod id.
+                        let label = workload_display(wk, st, loc).0;
+                        let chip = l10n::fmt(loc, Key::WorkloadChip, &[&label]);
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(chip).monospace().color(w::accent()),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text(l10n::text(loc, Key::HoverClearWorkload))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            clear_wl = Some(*wid);
+                        }
+                        // The close affordance is painted, not typed: the cross
+                        // U+2715 has no glyph in the shipped faces, and a painted
+                        // cross needs no glyph at all. It carries its own AccessKit
+                        // name and is keyboard-operable.
+                        if workload_close(ui, loc) {
+                            clear_wl = Some(*wid);
+                        }
+                    }
+                    // One named control for pinning, not a tab stop per row. Arrow
+                    // keys select, P toggles the pin, and this button does the same
+                    // for pointer users.
+                    if let Some(pid) = self.selected
+                        && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
+                    {
+                        let next = (pid, r.start_time_ms);
+                        let is_pinned = self.pinned == Some(next);
+                        if ui
+                            .button(l10n::text(
+                                loc,
+                                if is_pinned {
+                                    Key::BtnUnpinProcess
+                                } else {
+                                    Key::BtnPinProcess
+                                },
+                            ))
+                            .on_hover_text(l10n::text(
+                                loc,
+                                if is_pinned {
+                                    Key::HoverUnpinProcess
+                                } else {
+                                    Key::HoverPinProcess
+                                },
+                            ))
+                            .clicked()
+                        {
+                            self.pinned = if is_pinned { None } else { Some(next) };
+                        }
+                    }
+                    if let Some((pid, start)) = self.pinned {
+                        let gone = !p
+                            .rows
+                            .iter()
+                            .any(|r| r.pid == pid && r.start_time_ms == start);
+                        let chip = l10n::fmt(
+                            loc,
+                            if gone {
+                                Key::PinnedGone
+                            } else {
+                                Key::PinnedChip
+                            },
+                            &[&pid.to_string()],
+                        );
+                        let resp = ui
+                            .add(
+                                egui::Label::new(RichText::new(chip).monospace().color(if gone {
+                                    w::warn()
+                                } else {
+                                    w::accent()
+                                }))
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text(l10n::text(loc, Key::HoverUnpinProcess))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            self.pinned = None;
+                        }
+                    }
+                    if p.sampled_at_ms > 0 {
+                        ui.label(
+                            RichText::new(l10n::fmt(
+                                loc,
+                                Key::AtTime,
+                                &[&local_time(p.sampled_at_ms)],
+                            ))
+                            .monospace()
+                            .color(w::dim()),
+                        );
+                    }
+                });
+
+                let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
+                    .max(crate::theme::INTERACTIVE_MIN_H);
+                let mut sort = (sort_key, sort_desc);
+                let mut selected = self.selected;
+                // Esc backs out of the selection, filter focused or not (the
+                // focused-filter Esc above also clears the filter text). The
+                // shared-selection shortcuts run on the driving table only, so a
+                // second table neither applies them twice nor competes for focus.
+                if keyboard_driver
+                    && !self.settings_open
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    selected = None;
+                }
+                // Keyboard selection (zero-dep): Up/Down move in filtered order.
+                if keyboard_driver && !self.settings_open && !idx.is_empty() {
+                    let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                    let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                    if up || down {
+                        selected = move_selection(&p.rows, &idx, selected, up);
                     }
                 }
-                // One named control for pinning, not a tab stop per row. Arrow
-                // keys select, P toggles the pin, and this button does the same
-                // for pointer users.
-                if let Some(pid) = self.selected
+                // P pins or unpins the selected row. The pin identity includes
+                // start time, so a reused pid cannot inherit it. It stays inert
+                // while the filter holds the keyboard: "p" is a character a user
+                // types into the filter, and a shortcut on the same key would pin
+                // a row on every "p" in a process name.
+                if keyboard_driver
+                    && !self.settings_open
+                    && !filter_has_focus
+                    && !any_filter_focus
+                    && ui.input(|i| i.key_pressed(egui::Key::P))
+                    && let Some(pid) = selected
                     && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
                 {
                     let next = (pid, r.start_time_ms);
-                    let is_pinned = self.pinned == Some(next);
-                    if ui
-                        .button(l10n::text(
-                            loc,
-                            if is_pinned {
-                                Key::BtnUnpinProcess
-                            } else {
-                                Key::BtnPinProcess
-                            },
-                        ))
-                        .on_hover_text(l10n::text(
-                            loc,
-                            if is_pinned {
-                                Key::HoverUnpinProcess
-                            } else {
-                                Key::HoverPinProcess
-                            },
-                        ))
-                        .clicked()
-                    {
-                        self.pinned = if is_pinned { None } else { Some(next) };
+                    self.pinned = if self.pinned == Some(next) {
+                        None
+                    } else {
+                        Some(next)
+                    };
+                }
+                let narrow = ui.available_width() < 640.0;
+                // Same gate as the workloads pane: an agent that predates the IO
+                // rate fields (9/10, 0.5.0) gets no IO columns, a current agent
+                // keeps them, and an unreadable version counts as unknown, not
+                // old, so it keeps them and lets the em dash carry the absence.
+                let io_cols = !client::agent_lacks_io_rates(
+                    st.metrics.as_ref().and_then(|m| m.agent_version.as_deref()),
+                );
+                let mut tb = TableBuilder::new(ui)
+                    .id_salt(("proc-table", m.id))
+                    .striped(true)
+                    // CLICK, not click(): see the workloads table (A-2).
+                    .sense(egui::Sense::CLICK)
+                    .auto_shrink([false, false])
+                    .max_scroll_height(max_h)
+                    .column(Column::exact(64.0))
+                    .column(Column::remainder().at_least(110.0).clip(true));
+                if !narrow {
+                    tb = tb.column(Column::exact(84.0).clip(true));
+                }
+                tb = tb
+                    .column(Column::exact(20.0))
+                    .column(Column::exact(64.0))
+                    .column(Column::exact(64.0));
+                if !narrow {
+                    tb = tb.column(Column::exact(76.0));
+                    if io_cols {
+                        tb = tb.column(Column::exact(72.0));
+                        tb = tb.column(Column::exact(72.0));
                     }
+                    tb = tb.column(Column::exact(120.0).clip(true));
                 }
-                if let Some((pid, start)) = self.pinned {
-                    let gone = !p
-                        .rows
-                        .iter()
-                        .any(|r| r.pid == pid && r.start_time_ms == start);
-                    let chip = l10n::fmt(
-                        loc,
-                        if gone {
-                            Key::PinnedGone
-                        } else {
-                            Key::PinnedChip
-                        },
-                        &[&pid.to_string()],
-                    );
-                    let resp = ui
-                        .add(
-                            egui::Label::new(RichText::new(chip).monospace().color(if gone {
-                                w::warn()
-                            } else {
-                                w::accent()
-                            }))
-                            .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text(l10n::text(loc, Key::HoverUnpinProcess))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        self.pinned = None;
+                let mut cols: Vec<(&str, SortKey)> = vec![
+                    (l10n::text(loc, Key::ColPid), SortKey::Pid),
+                    (l10n::text(loc, Key::ColName), SortKey::Name),
+                ];
+                if !narrow {
+                    cols.push((l10n::text(loc, Key::ColUser), SortKey::User));
+                }
+                cols.extend([
+                    (l10n::text(loc, Key::ColState), SortKey::State),
+                    (l10n::text(loc, Key::ColCpuPct), SortKey::Cpu),
+                    (l10n::text(loc, Key::ColMemPct), SortKey::Mem),
+                ]);
+                if !narrow {
+                    cols.push((l10n::text(loc, Key::ColMem), SortKey::Mem));
+                    if io_cols {
+                        cols.push((l10n::text(loc, Key::ColIoRead), SortKey::IoRead));
+                        cols.push((l10n::text(loc, Key::ColIoWrite), SortKey::IoWrite));
                     }
+                    // Same rule as the Workloads pane: the column is a sort header
+                    // now, not display only.
+                    cols.push((l10n::text(loc, Key::ColWorkload), SortKey::Workload));
                 }
-                if p.sampled_at_ms > 0 {
-                    ui.label(
-                        RichText::new(l10n::fmt(loc, Key::AtTime, &[&local_time(p.sampled_at_ms)]))
-                            .monospace()
-                            .color(w::dim()),
-                    );
-                }
-            });
-            if clear_workload {
-                self.workload_filter = None;
-            }
-
-            let row_h = (ui.text_style_height(&egui::TextStyle::Monospace) + 4.0)
-                .max(crate::theme::INTERACTIVE_MIN_H);
-            let mut sort = (self.sort, self.desc);
-            let mut selected = self.selected;
-            // Esc backs out of the selection, filter focused or not (the
-            // focused-filter Esc above also clears the filter text).
-            if !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                selected = None;
-            }
-            // Keyboard selection (zero-dep): Up/Down move in filtered order.
-            if !self.settings_open && !idx.is_empty() {
-                let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-                if up || down {
-                    selected = move_selection(&p.rows, &idx, selected, up);
-                }
-            }
-            // P pins or unpins the selected row. The pin identity includes
-            // start time, so a reused pid cannot inherit it. It stays inert
-            // while the filter holds the keyboard: "p" is a character a user
-            // types into the filter, and a shortcut on the same key would pin
-            // a row on every "p" in a process name.
-            if !self.settings_open
-                && !filter_has_focus
-                && ui.input(|i| i.key_pressed(egui::Key::P))
-                && let Some(pid) = selected
-                && let Some(r) = p.rows.iter().find(|r| r.pid == pid)
-            {
-                let next = (pid, r.start_time_ms);
-                self.pinned = if self.pinned == Some(next) {
-                    None
-                } else {
-                    Some(next)
-                };
-            }
-            let narrow = ui.available_width() < 640.0;
-            // Same gate as the workloads pane: an agent that predates the IO
-            // rate fields (9/10, 0.5.0) gets no IO columns, a current agent
-            // keeps them, and an unreadable version counts as unknown, not
-            // old, so it keeps them and lets the em dash carry the absence.
-            let io_cols = !client::agent_lacks_io_rates(
-                st.metrics.as_ref().and_then(|m| m.agent_version.as_deref()),
-            );
-            let mut tb = TableBuilder::new(ui)
-                .id_salt("proc-table")
-                .striped(true)
-                // CLICK, not click(): see the workloads table (A-2).
-                .sense(egui::Sense::CLICK)
-                .auto_shrink([false, false])
-                .max_scroll_height(max_h)
-                .column(Column::exact(64.0))
-                .column(Column::remainder().at_least(110.0).clip(true));
-            if !narrow {
-                tb = tb.column(Column::exact(84.0).clip(true));
-            }
-            tb = tb
-                .column(Column::exact(20.0))
-                .column(Column::exact(64.0))
-                .column(Column::exact(64.0));
-            if !narrow {
-                tb = tb.column(Column::exact(76.0));
-                if io_cols {
-                    tb = tb.column(Column::exact(72.0));
-                    tb = tb.column(Column::exact(72.0));
-                }
-                tb = tb.column(Column::exact(120.0).clip(true));
-            }
-            let mut cols: Vec<(&str, SortKey)> = vec![
-                (l10n::text(loc, Key::ColPid), SortKey::Pid),
-                (l10n::text(loc, Key::ColName), SortKey::Name),
-            ];
-            if !narrow {
-                cols.push((l10n::text(loc, Key::ColUser), SortKey::User));
-            }
-            cols.extend([
-                (l10n::text(loc, Key::ColState), SortKey::State),
-                (l10n::text(loc, Key::ColCpuPct), SortKey::Cpu),
-                (l10n::text(loc, Key::ColMemPct), SortKey::Mem),
-            ]);
-            if !narrow {
-                cols.push((l10n::text(loc, Key::ColMem), SortKey::Mem));
-                if io_cols {
-                    cols.push((l10n::text(loc, Key::ColIoRead), SortKey::IoRead));
-                    cols.push((l10n::text(loc, Key::ColIoWrite), SortKey::IoWrite));
-                }
-                // Same rule as the Workloads pane: the column is a sort header
-                // now, not display only.
-                cols.push((l10n::text(loc, Key::ColWorkload), SortKey::Workload));
-            }
-            let out = tb
-                .header(row_h + 2.0, |mut h| {
-                    for (name, key) in &cols {
-                        h.col(|ui| {
-                            let on = sort.0 == *key;
-                            let txt = if on {
-                                format!("{name}{}", if sort.1 { "▼" } else { "▲" })
-                            } else {
-                                name.to_string()
-                            };
-                            // Text-only sort marker (same clickable-Label pattern
-                            // as panel titles): the filled Accent background is
-                            // reserved for row selection and view toggles, so the
-                            // three blue fills stop competing.
-                            //
-                            // Read the click from the allocated header row
-                            // (floored to the 24px pointer minimum, A-12):
-                            // the label paints inside it.
-                            let (rect, resp, _child) = w::min_height_row(ui, ui.available_width());
-                            w::paint_accesskit_label(ui, resp.id, rect, txt.to_string());
-                            let galley = egui::WidgetText::from(
-                                RichText::new(txt).monospace().strong().color(if on {
-                                    w::accent()
+                let out = tb
+                    .header(row_h + 2.0, |mut h| {
+                        for (name, key) in &cols {
+                            h.col(|ui| {
+                                let on = sort.0 == *key;
+                                let txt = if on {
+                                    format!("{name}{}", if sort.1 { "▼" } else { "▲" })
                                 } else {
-                                    w::text()
-                                }),
-                            )
-                            .into_galley(
-                                ui,
-                                None,
-                                rect.width(),
-                                egui::FontId::default(),
-                            );
-                            ui.painter_at(rect).galley(
-                                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
-                                galley,
-                                egui::Color32::WHITE,
-                            );
-                            let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if matches!(*key, SortKey::IoRead | SortKey::IoWrite) {
-                                resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
-                            }
-                            if resp.clicked() {
-                                sort = if on {
-                                    (*key, !sort.1)
-                                } else {
-                                    // Numbers default to high-first, text to A-Z.
-                                    (*key, default_desc(*key))
+                                    name.to_string()
                                 };
-                            }
-                        });
-                    }
-                })
-                .body(|body| {
-                    body.rows(row_h, idx.len(), |mut row| {
-                        let r = &p.rows[idx[row.index()]];
-                        let row_wk = st.row_workload.get(idx[row.index()]).map(String::as_str);
-                        let sel = selected == Some(r.pid);
-                        let mut kb_activate = false;
-                        let mut first_resp = None;
-                        row.set_selected(sel);
-                        let mono = |s: String, c: Color32| {
-                            RichText::new(s).monospace().color(if sel {
-                                w::selection_text()
-                            } else {
-                                c
-                            })
-                        };
-                        let memf = r.mem_bytes as f32 * 100.0 / mem_total as f32;
-                        row.col(|ui| {
-                            let pinned_here = self.pinned.is_some_and(|(pid, start)| {
-                                pid == r.pid && start == r.start_time_ms
-                            });
-                            let resp = ui.add(
-                                egui::Label::new(mono(
-                                    r.pid.to_string(),
-                                    if pinned_here { w::accent() } else { w::dim() },
-                                ))
-                                .selectable(false)
-                                .sense(egui::Sense::focusable_noninteractive()),
-                            );
-                            first_resp = Some(resp.clone());
-                            if resp.has_focus() {
-                                // Focus indicator (A-7): accent frame
-                                // inside the focused first cell.
-                                let cell = ui.max_rect();
-                                ui.painter_at(cell).rect_stroke(
-                                    cell.shrink(1.0),
-                                    egui::CornerRadius::ZERO,
-                                    egui::Stroke::new(2.0, w::accent()),
-                                    egui::StrokeKind::Inside,
+                                // Text-only sort marker (same clickable-Label pattern
+                                // as panel titles): the filled Accent background is
+                                // reserved for row selection and view toggles, so the
+                                // three blue fills stop competing.
+                                //
+                                // Read the click from the allocated header row
+                                // (floored to the 24px pointer minimum, A-12):
+                                // the label paints inside it.
+                                let (rect, resp, _child) =
+                                    w::min_height_row(ui, ui.available_width());
+                                w::paint_accesskit_label(ui, resp.id, rect, txt.to_string());
+                                let galley = egui::WidgetText::from(
+                                    RichText::new(txt).monospace().strong().color(if on {
+                                        w::accent()
+                                    } else {
+                                        w::text()
+                                    }),
+                                )
+                                .into_galley(
+                                    ui,
+                                    None,
+                                    rect.width(),
+                                    egui::FontId::default(),
                                 );
-                            }
-                            if resp.has_focus()
-                                && ui.input(|i| {
-                                    i.key_pressed(egui::Key::Enter)
-                                        || i.key_pressed(egui::Key::Space)
+                                ui.painter_at(rect).galley(
+                                    egui::pos2(
+                                        rect.left(),
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    egui::Color32::WHITE,
+                                );
+                                let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if matches!(*key, SortKey::IoRead | SortKey::IoWrite) {
+                                    resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
+                                }
+                                if resp.clicked() {
+                                    sort = if on {
+                                        (*key, !sort.1)
+                                    } else {
+                                        // Numbers default to high-first, text to A-Z.
+                                        (*key, default_desc(*key))
+                                    };
+                                }
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(row_h, idx.len(), |mut row| {
+                            let r = &p.rows[idx[row.index()]];
+                            let row_wk = st.row_workload.get(idx[row.index()]).map(String::as_str);
+                            let sel = selected == Some(r.pid);
+                            let mut kb_activate = false;
+                            let mut first_resp = None;
+                            row.set_selected(sel);
+                            let mono = |s: String, c: Color32| {
+                                RichText::new(s).monospace().color(if sel {
+                                    w::selection_text()
+                                } else {
+                                    c
                                 })
-                            {
-                                kb_activate = true;
+                            };
+                            let memf = r.mem_bytes as f32 * 100.0 / mem_total as f32;
+                            row.col(|ui| {
+                                let pinned_here = self.pinned.is_some_and(|(pid, start)| {
+                                    pid == r.pid && start == r.start_time_ms
+                                });
+                                let resp = ui.add(
+                                    egui::Label::new(mono(
+                                        r.pid.to_string(),
+                                        if pinned_here { w::accent() } else { w::dim() },
+                                    ))
+                                    .selectable(false)
+                                    .sense(egui::Sense::focusable_noninteractive()),
+                                );
+                                first_resp = Some(resp.clone());
+                                if resp.has_focus() {
+                                    // Focus indicator (A-7): accent frame
+                                    // inside the focused first cell.
+                                    let cell = ui.max_rect();
+                                    ui.painter_at(cell).rect_stroke(
+                                        cell.shrink(1.0),
+                                        egui::CornerRadius::ZERO,
+                                        egui::Stroke::new(2.0, w::accent()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if resp.has_focus()
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::Enter)
+                                            || i.key_pressed(egui::Key::Space)
+                                    })
+                                {
+                                    kb_activate = true;
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(mono(r.name.clone(), w::text()))
+                                        .selectable(false),
+                                );
+                            });
+                            if !narrow {
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(
+                                            r.user.clone(),
+                                            if r.user == "root" {
+                                                w::warn()
+                                            } else {
+                                                w::dim()
+                                            },
+                                        ))
+                                        .selectable(false),
+                                    );
+                                });
                             }
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(mono(r.name.clone(), w::text())).selectable(false),
-                            );
-                        });
-                        if !narrow {
                             row.col(|ui| {
                                 ui.add(
                                     egui::Label::new(mono(
-                                        r.user.clone(),
-                                        if r.user == "root" {
-                                            w::warn()
-                                        } else {
-                                            w::dim()
-                                        },
+                                        view::state_letter(&r.state).into(),
+                                        w::dim(),
                                     ))
                                     .selectable(false),
                                 );
                             });
-                        }
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(mono(
-                                    view::state_letter(&r.state).into(),
-                                    w::dim(),
-                                ))
-                                .selectable(false),
-                            );
-                        });
-                        row.col(|ui| {
-                            w::cpu_bar_cell(
-                                ui,
-                                r.cpu_usage / 100.0,
-                                &format!("{:5.1}", r.cpu_usage),
-                            );
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(mono(
-                                    format!("{memf:5.1}"),
-                                    w::heat(memf / 100.0),
-                                ))
-                                .selectable(false),
-                            );
-                        });
-                        if !narrow {
                             row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(mono(view::bytes(r.mem_bytes), w::dim()))
-                                        .selectable(false),
+                                w::cpu_bar_cell(
+                                    ui,
+                                    r.cpu_usage / 100.0,
+                                    &format!("{:5.1}", r.cpu_usage),
                                 );
                             });
-                            if io_cols {
-                                row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(mono(
-                                            view::io_rate(r.io_read_bps),
-                                            w::dim(),
-                                        ))
-                                        .selectable(false),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(mono(
-                                            view::io_rate(r.io_write_bps),
-                                            w::dim(),
-                                        ))
-                                        .selectable(false),
-                                    );
-                                });
-                            }
                             row.col(|ui| {
-                                let (label, hover) =
-                                    workload_display(row_wk.unwrap_or(""), st, loc);
-                                ui.add(egui::Label::new(mono(label, w::dim())).selectable(false))
+                                ui.add(
+                                    egui::Label::new(mono(
+                                        format!("{memf:5.1}"),
+                                        w::heat(memf / 100.0),
+                                    ))
+                                    .selectable(false),
+                                );
+                            });
+                            if !narrow {
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(mono(view::bytes(r.mem_bytes), w::dim()))
+                                            .selectable(false),
+                                    );
+                                });
+                                if io_cols {
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(mono(
+                                                view::io_rate(r.io_read_bps),
+                                                w::dim(),
+                                            ))
+                                            .selectable(false),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(mono(
+                                                view::io_rate(r.io_write_bps),
+                                                w::dim(),
+                                            ))
+                                            .selectable(false),
+                                        );
+                                    });
+                                }
+                                row.col(|ui| {
+                                    let (label, hover) =
+                                        workload_display(row_wk.unwrap_or(""), st, loc);
+                                    ui.add(
+                                        egui::Label::new(mono(label, w::dim())).selectable(false),
+                                    )
                                     .on_hover_text(hover);
-                            });
-                        }
-                        // Name the row node like the workload rows (A-2):
-                        // identity first, then the numbers the row paints.
-                        let row_resp = row.response();
-                        let row_display = if r.name.trim().is_empty() {
-                            format!("PID {}", r.pid)
-                        } else {
-                            format!("{} (PID {})", r.name, r.pid)
-                        };
-                        let mut row_name =
-                            format!("{row_display}: {:5.1}% CPU, {:5.1}% MEM", r.cpu_usage, memf);
-                        if let Some(wk) = row_wk {
-                            let (wl_label, _) = workload_display(wk, st, loc);
-                            if !wl_label.is_empty() {
-                                row_name.push_str(&format!(", {wl_label}"));
+                                });
                             }
-                        }
-                        let first = first_resp.expect("process row has a first cell");
-                        first.ctx.accesskit_node_builder(first.id, |node| {
-                            node.set_role(egui::accesskit::Role::Row);
-                            node.set_language(loc.id());
-                            node.set_label(row_name);
-                            node.set_bounds(egui::accesskit::Rect {
-                                x0: row_resp.rect.min.x.into(),
-                                y0: row_resp.rect.min.y.into(),
-                                x1: row_resp.rect.max.x.into(),
-                                y1: row_resp.rect.max.y.into(),
+                            // Name the row node like the workload rows (A-2):
+                            // identity first, then the numbers the row paints.
+                            let row_resp = row.response();
+                            let row_display = if r.name.trim().is_empty() {
+                                format!("PID {}", r.pid)
+                            } else {
+                                format!("{} (PID {})", r.name, r.pid)
+                            };
+                            let mut row_name = format!(
+                                "{row_display}: {:5.1}% CPU, {:5.1}% MEM",
+                                r.cpu_usage, memf
+                            );
+                            if let Some(wk) = row_wk {
+                                let (wl_label, _) = workload_display(wk, st, loc);
+                                if !wl_label.is_empty() {
+                                    row_name.push_str(&format!(", {wl_label}"));
+                                }
+                            }
+                            let first = first_resp.expect("process row has a first cell");
+                            first.ctx.accesskit_node_builder(first.id, |node| {
+                                node.set_role(egui::accesskit::Role::Row);
+                                node.set_language(loc.id());
+                                node.set_label(row_name);
+                                node.set_bounds(egui::accesskit::Rect {
+                                    x0: row_resp.rect.min.x.into(),
+                                    y0: row_resp.rect.min.y.into(),
+                                    x1: row_resp.rect.max.x.into(),
+                                    y1: row_resp.rect.max.y.into(),
+                                });
+                                if sel {
+                                    node.set_selected(true);
+                                }
                             });
-                            if sel {
-                                node.set_selected(true);
+                            if row.response().clicked() || kb_activate {
+                                selected = if selected == Some(r.pid) {
+                                    None
+                                } else {
+                                    Some(r.pid)
+                                };
                             }
                         });
-                        if row.response().clicked() || kb_activate {
-                            selected = if selected == Some(r.pid) {
-                                None
-                            } else {
-                                Some(r.pid)
-                            };
-                        }
                     });
-                });
-            scroll.viewport = out.inner_rect.height();
-            (self.sort, self.desc) = sort;
-            self.selected = selected;
-        });
+                scroll.viewport = out.inner_rect.height();
+                sort_key = sort.0;
+                sort_desc = sort.1;
+                self.selected = selected;
+            },
+        );
+        if let Some(a) = act {
+            *action = Some((m.id, a));
+        }
+        let sort_changed = (sort_key, sort_desc) != orig_sort;
+        if filter_changed || sort_changed {
+            self.cfg.update_module(m.id, |e| {
+                if filter_changed {
+                    e.filter = (!filter.is_empty()).then(|| filter.clone());
+                }
+                if sort_changed {
+                    e.sort = Some(proc_sort_id(sort_key).to_string());
+                    e.desc = Some(sort_desc);
+                }
+            });
+            self.save_cfg();
+        }
+        if let Some(wid) = clear_wl {
+            self.cfg.update_module(wid, |e| e.filter = None);
+            self.save_cfg();
+        }
         let collapsed = !open;
-        if collapsed != self.cfg.collapsed_proc {
-            self.cfg.collapsed_proc = collapsed;
-            let _ = store::save_config(&self.cfg);
+        if collapsed != m.collapsed {
+            self.set_module_collapsed(m.id, collapsed);
         }
         scroll
     }
@@ -6053,13 +6448,19 @@ impl App {
         // Collected during the draw and applied once afterwards: the list is a
         // snapshot, so it is never mutated while it is being iterated.
         let mut edit: Option<ModuleEdit> = None;
-        ui.label(
-            RichText::new(l10n::text(loc, Key::PanelsHeader))
-                .strong()
-                .color(w::text()),
-        );
-        // Layout: the one setting that applies to the whole zone.
+        // This pane is a dense list of rows; a tighter vertical rhythm keeps
+        // all eight default modules visible in the 960x1040 pane without
+        // hiding rows below the fold.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // The heading and the layout choice share one line: layout is the one
+        // setting that applies to the whole zone.
         ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(l10n::text(loc, Key::PanelsHeader))
+                    .strong()
+                    .color(w::text()),
+            );
+            ui.add_space(8.0);
             ui.label(RichText::new(l10n::text(loc, Key::ModuleLayout)).color(w::dim()));
             for layout in store::ModuleLayout::ALL {
                 let selected = self.cfg.resolved_module_layout() == layout;
@@ -6076,10 +6477,11 @@ impl App {
                 }
             }
         });
-        ui.separator();
         // The pane's primary actions sit above the list, so Add and Reset stay
         // on screen at 480x420 (and at 200% zoom) where only part of the list
-        // fits and the rest scrolls.
+        // fits and the rest scrolls. The reset explanation rides the button as
+        // hover text (and its AccessKit description), so the eight-module list
+        // still fits a 960x1040 window without dropping rows below the fold.
         ui.horizontal_wrapped(|ui| {
             ui.menu_button(l10n::text(loc, Key::ModuleAdd), |ui| {
                 for kind in store::ModuleKind::ALL {
@@ -6089,113 +6491,144 @@ impl App {
                     }
                 }
             });
-            if ui.button(l10n::text(loc, Key::ModuleReset)).clicked() {
+            if ui
+                .button(l10n::text(loc, Key::ModuleReset))
+                .on_hover_text(l10n::text(loc, Key::ModuleResetNote))
+                .clicked()
+            {
                 edit = Some(ModuleEdit::Reset);
             }
         });
+        // CPU and memory take no target; one line says so, and says why a move
+        // stays inside its group: zone is a property of the kind, not of the
+        // arrangement. Each group's heading shares its first row's line so all
+        // eight default modules stay above the fold at 960x1040.
         ui.label(
-            RichText::new(l10n::text(loc, Key::ModuleResetNote))
-                .small()
-                .color(w::dim()),
-        );
-        ui.separator();
-        // CPU and memory take no target; one line says so for both, instead of
-        // repeating a note under every such instance or offering a picker that
-        // would do nothing.
-        ui.label(
-            RichText::new(l10n::text(loc, Key::ModuleNoTarget))
-                .small()
-                .color(w::dim()),
+            RichText::new(format!(
+                "{} {}",
+                l10n::text(loc, Key::ModuleNoTarget),
+                l10n::text(loc, Key::ModuleZoneNote)
+            ))
+            .small()
+            .color(w::dim()),
         );
         let modules = self.cfg.module_list();
         let paired = self.cfg.resolved_module_layout() == store::ModuleLayout::Paired;
         if modules.is_empty() {
             ui.label(RichText::new(l10n::text(loc, Key::WaitingForData)).color(w::dim()));
         }
-        for (i, m) in modules.iter().enumerate() {
-            // Position within this instance's column decides which move
-            // buttons can act, so an edge button is disabled, never a no-op
-            // that looks broken.
-            let column: Vec<&store::ModuleEntry> =
-                modules.iter().filter(|e| e.column == m.column).collect();
-            let slot = column.iter().position(|e| e.id == m.id).unwrap_or(0);
-            let first = slot == 0;
-            let last = slot + 1 == column.len();
-            // One row per instance: name, column, target, then its four
-            // actions. Wrapped, so a narrow (or 200 % zoom) pane stacks them
-            // instead of clipping, and the whole list fits a short window
-            // without scrolling five separate blocks.
-            ui.horizontal_wrapped(|ui| {
+        for (zone, heading) in [
+            (store::ModuleZone::Resource, Key::ModuleGroupResource),
+            (store::ModuleZone::Process, Key::ModuleGroupProcess),
+        ] {
+            let group: Vec<&store::ModuleEntry> =
+                modules.iter().filter(|m| m.kind.zone() == zone).collect();
+            if group.is_empty() {
                 ui.label(
-                    RichText::new(format!("{}. {}", i + 1, module_name(loc, m.kind)))
-                        .monospace()
+                    RichText::new(l10n::text(loc, heading))
                         .strong()
                         .color(w::text()),
                 );
-                ui.label(
-                    RichText::new(if m.column == 0 {
-                        l10n::text(loc, Key::ModuleColumnLeft)
-                    } else {
-                        l10n::text(loc, Key::ModuleColumnRight)
-                    })
-                    .monospace()
-                    .color(w::dim()),
-                );
-                if m.kind.takes_target() {
-                    // A text field, not a picker: this pane draws without the
-                    // live state, and the dashboard headers carry the pickers.
-                    // A target the host does not report shows the module's note
-                    // rather than silently falling back.
-                    let mut text = m.target.clone().unwrap_or_default();
-                    ui.label(RichText::new(l10n::text(loc, Key::ModuleTarget)).color(w::dim()));
-                    let field = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut text)
-                                .hint_text(l10n::text(loc, Key::DiskAuto))
-                                .desired_width(110.0),
-                        )
-                        .accessible_name(l10n::text(loc, Key::ModuleTarget));
-                    if field.changed() {
-                        let t = text.trim().to_string();
-                        edit = Some(ModuleEdit::Target(m.id, (!t.is_empty()).then_some(t)));
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        !first,
-                        egui::Button::new(l10n::text(loc, Key::ModuleMoveUp)),
-                    )
-                    .clicked()
-                {
-                    edit = Some(ModuleEdit::Move(m.id, -1));
-                }
-                if ui
-                    .add_enabled(
-                        !last,
-                        egui::Button::new(l10n::text(loc, Key::ModuleMoveDown)),
-                    )
-                    .clicked()
-                {
-                    edit = Some(ModuleEdit::Move(m.id, 1));
-                }
-                let other = if m.column == 0 {
-                    Key::ModuleColumnRight
+            }
+            for (gi, m) in group.iter().enumerate() {
+                // Which buttons can act: a resource instance in the paired
+                // layout moves within its own column; everything else moves
+                // within its zone's list. An edge button is disabled, never a
+                // no-op that looks broken.
+                let (first, last) = if zone == store::ModuleZone::Resource && paired {
+                    let column: Vec<&&store::ModuleEntry> =
+                        group.iter().filter(|e| e.column == m.column).collect();
+                    let slot = column.iter().position(|e| e.id == m.id).unwrap_or(0);
+                    (slot == 0, slot + 1 == column.len())
                 } else {
-                    Key::ModuleColumnLeft
+                    (gi == 0, gi + 1 == group.len())
                 };
-                if ui
-                    .add_enabled(paired, egui::Button::new(l10n::text(loc, other)))
-                    .on_hover_text(l10n::text(loc, Key::ModuleOtherColumn))
-                    .clicked()
-                {
-                    edit = Some(ModuleEdit::Column(m.id, 1u8 - m.column.min(1)));
-                }
-                if ui.button(l10n::text(loc, Key::BtnRemove)).clicked() {
-                    edit = Some(ModuleEdit::Remove(m.id));
-                }
-            });
+                // One row per instance: name, column (resource kinds only),
+                // target, then its actions. Wrapped, so a narrow (or 200 % zoom)
+                // pane stacks them instead of clipping.
+                ui.horizontal_wrapped(|ui| {
+                    if gi == 0 {
+                        ui.label(
+                            RichText::new(l10n::text(loc, heading))
+                                .strong()
+                                .color(w::text()),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    ui.label(
+                        RichText::new(format!("{}. {}", gi + 1, module_name(loc, m.kind)))
+                            .monospace()
+                            .strong()
+                            .color(w::text()),
+                    );
+                    if zone == store::ModuleZone::Resource {
+                        ui.label(
+                            RichText::new(if m.column == 0 {
+                                l10n::text(loc, Key::ModuleColumnLeft)
+                            } else {
+                                l10n::text(loc, Key::ModuleColumnRight)
+                            })
+                            .monospace()
+                            .color(w::dim()),
+                        );
+                    }
+                    if m.kind.takes_target() {
+                        // A text field, not a picker: this pane draws without
+                        // the live state, and the dashboard headers carry the
+                        // pickers. A target the host does not report shows the
+                        // module's note rather than silently falling back.
+                        let mut text = m.target.clone().unwrap_or_default();
+                        ui.label(RichText::new(l10n::text(loc, Key::ModuleTarget)).color(w::dim()));
+                        let field = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut text)
+                                    .hint_text(l10n::text(loc, Key::DiskAuto))
+                                    .desired_width(110.0),
+                            )
+                            .accessible_name(l10n::text(loc, Key::ModuleTarget));
+                        if field.changed() {
+                            let t = text.trim().to_string();
+                            edit = Some(ModuleEdit::Target(m.id, (!t.is_empty()).then_some(t)));
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !first,
+                            egui::Button::new(l10n::text(loc, Key::ModuleMoveUp)),
+                        )
+                        .clicked()
+                    {
+                        edit = Some(ModuleEdit::Move(m.id, -1));
+                    }
+                    if ui
+                        .add_enabled(
+                            !last,
+                            egui::Button::new(l10n::text(loc, Key::ModuleMoveDown)),
+                        )
+                        .clicked()
+                    {
+                        edit = Some(ModuleEdit::Move(m.id, 1));
+                    }
+                    if zone == store::ModuleZone::Resource {
+                        let other = if m.column == 0 {
+                            Key::ModuleColumnRight
+                        } else {
+                            Key::ModuleColumnLeft
+                        };
+                        if ui
+                            .add_enabled(paired, egui::Button::new(l10n::text(loc, other)))
+                            .on_hover_text(l10n::text(loc, Key::ModuleOtherColumn))
+                            .clicked()
+                        {
+                            edit = Some(ModuleEdit::Column(m.id, 1u8 - m.column.min(1)));
+                        }
+                    }
+                    if ui.button(l10n::text(loc, Key::BtnRemove)).clicked() {
+                        edit = Some(ModuleEdit::Remove(m.id));
+                    }
+                });
+            }
         }
-        ui.separator();
         match edit {
             Some(ModuleEdit::Move(id, dir)) => {
                 self.cfg.move_module(id, dir, paired);
@@ -7278,6 +7711,59 @@ mod tests {
     mod i53;
     mod l10n;
 
+    /// First resolved instance of `kind` (tests that used the retired per-kind
+    /// config fields read the one module list instead).
+    fn module_of(cfg: &Config, kind: store::ModuleKind) -> store::ModuleEntry {
+        cfg.module_list()
+            .into_iter()
+            .find(|m| m.kind == kind)
+            .unwrap_or_else(|| panic!("no module of kind {kind:?}"))
+    }
+
+    /// Rewrite the first instance of `kind` in place.
+    fn update_kind(
+        cfg: &mut Config,
+        kind: store::ModuleKind,
+        f: impl FnOnce(&mut store::ModuleEntry),
+    ) {
+        let id = module_of(cfg, kind).id;
+        cfg.update_module(id, f);
+    }
+
+    /// Set the first instance of `kind` collapsed/expanded.
+    fn set_kind_collapsed(cfg: &mut Config, kind: store::ModuleKind, collapsed: bool) {
+        update_kind(cfg, kind, |m| m.collapsed = collapsed);
+    }
+
+    /// Read the first instance of `kind`'s collapse state.
+    fn kind_collapsed(cfg: &Config, kind: store::ModuleKind) -> bool {
+        cfg.module_list()
+            .into_iter()
+            .find(|m| m.kind == kind)
+            .is_some_and(|m| m.collapsed)
+    }
+
+    /// Set the process-table instance's persisted filter text.
+    fn set_process_filter(cfg: &mut Config, text: &str) {
+        update_kind(cfg, store::ModuleKind::ProcessTable, |m| {
+            m.filter = (!text.is_empty()).then(|| text.to_string())
+        });
+    }
+
+    /// Read the process-table instance's persisted filter text.
+    fn process_filter(cfg: &Config) -> String {
+        module_of(cfg, store::ModuleKind::ProcessTable)
+            .filter
+            .unwrap_or_default()
+    }
+
+    /// Set the workload-roll-up instance's clicked workload filter.
+    fn set_workload_filter(cfg: &mut Config, key: Option<&str>) {
+        update_kind(cfg, store::ModuleKind::Workloads, |m| {
+            m.filter = key.map(str::to_string)
+        });
+    }
+
     fn fake_state(app: &App, now: u64) {
         let mut s = app.shared().lock().unwrap().clone();
         s.apply(Event::Connected, now);
@@ -7938,11 +8424,9 @@ mod tests {
 
     #[test]
     fn collapsed_panels_hide_content_but_keep_title() {
-        let cfg = Config {
-            collapsed_cpu: true,
-            collapsed_gpu: true,
-            ..Default::default()
-        };
+        let mut cfg = Config::default();
+        set_kind_collapsed(&mut cfg, store::ModuleKind::Cpu, true);
+        set_kind_collapsed(&mut cfg, store::ModuleKind::Gpu, true);
         let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
         let t = render(&mut app, 1920.0, 1080.0);
@@ -7969,8 +8453,8 @@ mod tests {
             "gpu body row should be hidden: {t:?}"
         );
         // Expand again: titles flip back to v.
-        app.cfg.collapsed_cpu = false;
-        app.cfg.collapsed_gpu = false;
+        set_kind_collapsed(&mut app.cfg, store::ModuleKind::Cpu, false);
+        set_kind_collapsed(&mut app.cfg, store::ModuleKind::Gpu, false);
         let t = render(&mut app, 1920.0, 1080.0);
         assert!(t.iter().any(|x| x.contains("v cpu")));
         assert!(t.iter().any(|x| x.contains("GTX 1650")));
@@ -7998,10 +8482,8 @@ mod tests {
     /// `> gpu` with no model anywhere while collapsed.
     #[test]
     fn gpu_header_shows_model_when_collapsed() {
-        let cfg = Config {
-            collapsed_gpu: true,
-            ..Default::default()
-        };
+        let mut cfg = Config::default();
+        set_kind_collapsed(&mut cfg, store::ModuleKind::Gpu, true);
         let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
         let t = render(&mut app, 1920.0, 1080.0);
@@ -8025,7 +8507,7 @@ mod tests {
             "collapsed gpu body leaked: {t:?}"
         );
         // Expanded: the header keeps the same model.
-        app.cfg.collapsed_gpu = false;
+        set_kind_collapsed(&mut app.cfg, store::ModuleKind::Gpu, false);
         let t = render(&mut app, 1920.0, 1080.0);
         let h = header_text(&t, "gpu").expect("gpu header while expanded");
         assert!(
@@ -8045,10 +8527,8 @@ mod tests {
     /// `panel`) leaves this compiling and fails on the model assertion.
     #[test]
     fn cpu_header_shows_model_when_collapsed() {
-        let cfg = Config {
-            collapsed_cpu: true,
-            ..Default::default()
-        };
+        let mut cfg = Config::default();
+        set_kind_collapsed(&mut cfg, store::ModuleKind::Cpu, true);
         let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
         let t = render(&mut app, 1920.0, 1080.0);
@@ -8061,7 +8541,7 @@ mod tests {
             h.contains("i7-9750H"),
             "collapsed cpu header must name the model: {h:?}"
         );
-        app.cfg.collapsed_cpu = false;
+        set_kind_collapsed(&mut app.cfg, store::ModuleKind::Cpu, false);
         let t = render(&mut app, 1920.0, 1080.0);
         let h = header_text(&t, "cpu").expect("cpu header while expanded");
         assert!(
@@ -8097,10 +8577,8 @@ mod tests {
     /// and the window still renders end to end.
     #[test]
     fn headers_show_label_alone_without_model() {
-        let cfg = Config {
-            collapsed_cpu: true,
-            ..Default::default()
-        };
+        let mut cfg = Config::default();
+        set_kind_collapsed(&mut cfg, store::ModuleKind::Cpu, true);
         let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
         {
@@ -8133,7 +8611,7 @@ mod tests {
             t.iter().any(|x| x.contains("host-lab")),
             "window must still render: {t:?}"
         );
-        app.cfg.collapsed_cpu = false;
+        set_kind_collapsed(&mut app.cfg, store::ModuleKind::Cpu, false);
         let t = render(&mut app, 1920.0, 1080.0);
         assert_eq!(
             header_text(&t, "cpu").as_deref(),
@@ -8186,7 +8664,7 @@ mod tests {
         };
         let s = click(&ctx, &mut app);
         assert!(
-            app.cfg.collapsed_cpu,
+            kind_collapsed(&app.cfg, store::ModuleKind::Cpu),
             "clicking the header must collapse the cpu panel"
         );
         let t = texts(&s);
@@ -8198,7 +8676,7 @@ mod tests {
 
         let s = click(&ctx, &mut app);
         assert!(
-            !app.cfg.collapsed_cpu,
+            !kind_collapsed(&app.cfg, store::ModuleKind::Cpu),
             "a second click must expand it again"
         );
         let t = texts(&s);
@@ -8302,7 +8780,7 @@ mod tests {
         };
         let s = click(&ctx, &mut app);
         assert!(
-            app.cfg.collapsed_cpu,
+            kind_collapsed(&app.cfg, store::ModuleKind::Cpu),
             "clicking the title must collapse the cpu panel"
         );
         let t = texts(&s);
@@ -8313,7 +8791,7 @@ mod tests {
         );
         let s = click(&ctx, &mut app);
         assert!(
-            !app.cfg.collapsed_cpu,
+            !kind_collapsed(&app.cfg, store::ModuleKind::Cpu),
             "a second title click must expand it again"
         );
         let t = texts(&s);
@@ -8450,11 +8928,9 @@ mod tests {
         // still fits there), so elision is genuinely exercised.
         const LONG: &str = "Intel(R) Xeon(R) Platinum 8480C CPU @ 2.00GHz \
 (preproduction qualification sample, 2 sockets, microcode 0x2b000590, all-core turbo 3.80GHz)";
-        let cfg = Config {
-            collapsed_cpu: true,
-            collapsed_gpu: true,
-            ..Default::default()
-        };
+        let mut cfg = Config::default();
+        set_kind_collapsed(&mut cfg, store::ModuleKind::Cpu, true);
+        set_kind_collapsed(&mut cfg, store::ModuleKind::Gpu, true);
         let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
         app.shared()
@@ -8596,7 +9072,7 @@ mod tests {
         let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
         let now = client::now_ms();
         fake_state(&app, now - 5_000); // newest sample 5 s old
-        app.filter = "ROOT".into();
+        set_process_filter(&mut app.cfg, "ROOT");
         // Pin the age so the badge is STALE regardless of when this frame runs.
         let t = render_age(&mut app, 960.0, 1000.0, vec![], Some(5_000));
         assert!(t.iter().any(|x| x.contains(" STALE ")), "{t:?}");
@@ -10742,7 +11218,7 @@ mod tests {
             .update_module(disk, |m| m.target = Some("nvme0n1".into()));
         app.cfg.remove_module(net);
         let list = app.cfg.module_list();
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 7, "five resource + three process minus one");
         assert_eq!(
             list.iter().position(|m| m.id == cpu),
             Some(0),
@@ -10783,7 +11259,8 @@ mod tests {
     }
 
     /// With every module removed the dashboard still draws: the Add control is
-    /// the way back and the process zone is untouched.
+    /// the way back, no zone resurrects a module the list does not hold, and a
+    /// process module re-added through the list draws again.
     #[test]
     fn modules_remove_all_keeps_the_dashboard_drawable() {
         let mut app = modules_app();
@@ -10797,17 +11274,22 @@ mod tests {
             "the way back is on screen: {t:?}"
         );
         assert!(
-            t.iter().any(|x| x.contains("v proc")),
-            "the process zone is untouched: {t:?}"
+            !t.iter().any(|x| x.contains("v proc")),
+            "the process zone is part of the list too: {t:?}"
         );
         assert!(
             !t.iter().any(|x| x.contains("v cpu")),
             "no module remains: {t:?}"
         );
+        app.cfg.add_module(store::ModuleKind::ProcessTable);
+        let t = render(&mut app, 480.0, 420.0);
+        assert!(
+            t.iter().any(|x| x.contains("v proc")),
+            "a process module re-added through the list draws again: {t:?}"
+        );
     }
 
-    /// Collapse is per instance, and the legacy projection reports the first
-    /// instance of the kind.
+    /// Collapse is per instance.
     #[test]
     fn modules_per_instance_collapse_is_independent() {
         let mut app = modules_app();
@@ -10824,8 +11306,8 @@ mod tests {
             "the other stays open: {t:?}"
         );
         assert!(
-            app.cfg.collapsed_cpu,
-            "the projection reads the first instance"
+            kind_collapsed(&app.cfg, store::ModuleKind::Cpu),
+            "the resolved list reads the first instance's collapse"
         );
     }
 
@@ -10921,6 +11403,306 @@ mod tests {
         assert_eq!(back.module_list(), app.cfg.module_list());
         assert_eq!(back.resolved_module_layout(), store::ModuleLayout::Stacked);
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// The process zone is three module kinds in the one list, after the five
+    /// resource kinds, in the order the dashboard drew them before.
+    #[test]
+    fn modules_process_zone_default_order_and_zones() {
+        let list = store::default_module_list();
+        assert_eq!(list.len(), 8);
+        let kinds: Vec<store::ModuleKind> = list.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                store::ModuleKind::Cpu,
+                store::ModuleKind::Gpu,
+                store::ModuleKind::Memory,
+                store::ModuleKind::Network,
+                store::ModuleKind::Disk,
+                store::ModuleKind::ProcessDetail,
+                store::ModuleKind::Workloads,
+                store::ModuleKind::ProcessTable,
+            ]
+        );
+        assert!(
+            list[..5]
+                .iter()
+                .all(|m| m.kind.zone() == store::ModuleZone::Resource)
+        );
+        assert!(
+            list[5..]
+                .iter()
+                .all(|m| m.kind.zone() == store::ModuleZone::Process)
+        );
+        let mut app = modules_app();
+        let mut walk = a11y::Walk::new();
+        let f = walk.settle(&mut app, (1920.0, 1200.0));
+        let (_, disk_y) = header_pos(&f, "v disk");
+        let (_, wl_y) = header_pos(&f, "v workloads");
+        let (_, proc_y) = header_pos(&f, "v proc");
+        assert!(
+            disk_y < wl_y && wl_y < proc_y,
+            "default order: resources, workloads, proc table ({disk_y}, {wl_y}, {proc_y})"
+        );
+        assert!(
+            !f.texts.iter().any(|t| t.contains("proc-detail")),
+            "detail stays hidden until a row is selected: {:?}",
+            f.texts
+        );
+    }
+
+    /// Add, remove and reorder act on process-zone instances in the same list;
+    /// a move stays inside its zone.
+    #[test]
+    fn modules_process_add_remove_reorder() {
+        let mut app = modules_app();
+        let added = app.cfg.add_module(store::ModuleKind::Workloads);
+        assert_eq!(added, 9, "appended after the eight default instances");
+        let list = app.cfg.module_list();
+        assert_eq!(list.len(), 9);
+        assert_eq!(list[8].kind, store::ModuleKind::Workloads);
+        assert_eq!(list[8].column, 0, "process kinds are single-column");
+
+        app.cfg.remove_module(7);
+        let ids: Vec<u64> = app.cfg.module_list().iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 8, 9]);
+
+        // Move the process table (id 8) up: it swaps with ProcessDetail (6)
+        // inside the process zone only, even with same_column set.
+        app.cfg.move_module(8, -1, true);
+        let process_order: Vec<store::ModuleKind> = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .filter(|m| m.kind.zone() == store::ModuleZone::Process)
+            .map(|m| m.kind)
+            .collect();
+        assert_eq!(
+            process_order,
+            vec![
+                store::ModuleKind::ProcessTable,
+                store::ModuleKind::ProcessDetail,
+                store::ModuleKind::Workloads,
+            ]
+        );
+        let resource_ids: Vec<u64> = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .filter(|m| m.kind.zone() == store::ModuleZone::Resource)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            resource_ids,
+            vec![1, 2, 3, 4, 5],
+            "resource order untouched"
+        );
+
+        let t = render(&mut app, 1920.0, 1700.0);
+        let pos = |title: &str| {
+            t.iter()
+                .position(|x| x.starts_with(title))
+                .unwrap_or_else(|| panic!("{title} header missing: {t:?}"))
+        };
+        assert!(
+            pos("v proc") < pos("v workloads"),
+            "the frame follows the new order: {t:?}"
+        );
+    }
+
+    /// Two process tables hold their own persisted filter and sort preset; a
+    /// preset never leaks into the sibling instance.
+    #[test]
+    fn modules_process_duplicate_tables_presets() {
+        let mut app = modules_app();
+        let first = module_of(&app.cfg, store::ModuleKind::ProcessTable).id;
+        let second = app.cfg.add_module(store::ModuleKind::ProcessTable);
+        app.cfg.update_module(first, |m| {
+            m.filter = Some("zzz-no-such-row".into());
+            m.sort = Some("name".into());
+            m.desc = Some(false);
+        });
+        app.cfg.update_module(second, |m| {
+            m.filter = None;
+            m.sort = Some("cpu".into());
+            m.desc = Some(true);
+        });
+        let t = render(&mut app, 1920.0, 1400.0);
+        assert!(
+            t.iter().any(|x| x == "0 of 401"),
+            "the first table applies its own filter: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x == "401 of 401"),
+            "the second table stays unfiltered: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x == "Name▲"),
+            "the first table sorts by its own column: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x == "CPU%▼"),
+            "the second table keeps its own sort: {t:?}"
+        );
+        assert_eq!(t.iter().filter(|x| *x == "0 of 401").count(), 1);
+        // Changing the second table's filter leaves the first preset alone.
+        app.cfg.update_module(second, |m| {
+            m.filter = Some("hottest".into());
+        });
+        let t = render(&mut app, 1920.0, 1400.0);
+        assert!(t.iter().any(|x| x == "0 of 401"), "{t:?}");
+        assert!(
+            t.iter().any(|x| x == "1 of 401"),
+            "second table now filters: {t:?}"
+        );
+        assert_eq!(
+            module_of(&app.cfg, store::ModuleKind::ProcessTable)
+                .filter
+                .as_deref(),
+            Some("zzz-no-such-row"),
+            "the first table's preset was not overwritten"
+        );
+    }
+
+    /// Duplicate workload roll-ups keep their own clicked filter and sort, and
+    /// the process table inherits the filters of the roll-ups above it.
+    #[test]
+    fn modules_process_duplicate_workloads_keep_own_presets() {
+        let mut app = modules_app();
+        let first = module_of(&app.cfg, store::ModuleKind::Workloads).id;
+        let second = app.cfg.add_module(store::ModuleKind::Workloads);
+        app.cfg.update_module(first, |m| {
+            m.sort = Some("name".into());
+            m.desc = Some(false);
+        });
+        app.cfg.update_module(second, |m| {
+            m.sort = Some("pids".into());
+            m.desc = Some(true);
+        });
+        let t = render(&mut app, 1920.0, 1500.0);
+        assert!(
+            t.iter().any(|x| x == "Workload▲"),
+            "first roll-up sorts by name A-Z: {t:?}"
+        );
+        assert!(
+            t.iter().any(|x| x == "PIDs▼"),
+            "second roll-up sorts by pid count high-first: {t:?}"
+        );
+        // The two presets round-trip through the config independently.
+        let back = store::parse_config(&serde_json::to_string(&app.cfg).expect("serialize"));
+        let wl: Vec<store::ModuleEntry> = back
+            .module_list()
+            .into_iter()
+            .filter(|m| m.kind == store::ModuleKind::Workloads)
+            .collect();
+        assert_eq!(wl.len(), 2);
+        assert_eq!(wl[0].sort.as_deref(), Some("name"));
+        assert_eq!(wl[0].desc, Some(false));
+        assert_eq!(wl[1].sort.as_deref(), Some("pids"));
+        assert_eq!(wl[1].desc, Some(true));
+    }
+
+    /// Per-instance presets and collapse survive a save/load restart.
+    #[test]
+    fn modules_process_presets_survive_restart() {
+        let p = std::env::temp_dir().join(format!(
+            "ebbtop-process-restart-{}.json",
+            std::process::id()
+        ));
+        store::set_test_config(Some(p.clone()));
+        let mut app = modules_app();
+        let first = module_of(&app.cfg, store::ModuleKind::ProcessTable).id;
+        let second = app.cfg.add_module(store::ModuleKind::ProcessTable);
+        app.cfg.update_module(first, |m| {
+            m.filter = Some("nginx".into());
+            m.sort = Some("mem".into());
+            m.desc = Some(false);
+        });
+        app.cfg.update_module(second, |m| {
+            m.filter = Some("postgres".into());
+            m.sort = Some("pid".into());
+            m.desc = Some(true);
+        });
+        update_kind(&mut app.cfg, store::ModuleKind::Workloads, |m| {
+            m.filter = Some("atlas-db.service".into());
+            m.sort = Some("cpu".into());
+            m.desc = Some(false);
+        });
+        set_kind_collapsed(&mut app.cfg, store::ModuleKind::ProcessDetail, true);
+        app.save_cfg();
+        let back = store::load_config();
+        store::set_test_config(None);
+        assert_eq!(back.module_list(), app.cfg.module_list());
+        let tables: Vec<store::ModuleEntry> = back
+            .module_list()
+            .into_iter()
+            .filter(|m| m.kind == store::ModuleKind::ProcessTable)
+            .collect();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].filter.as_deref(), Some("nginx"));
+        assert_eq!(tables[1].filter.as_deref(), Some("postgres"));
+        assert!(kind_collapsed(&back, store::ModuleKind::ProcessDetail));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A second process-detail instance renders the same selected process and
+    /// says so in one line; a single instance shows no note. The selection is
+    /// shared and no second poll exists (`detail_pid` stays one atomic).
+    #[test]
+    fn modules_process_detail_duplicates_share_selection_note() {
+        let note = "All process-detail modules show the same selected process.";
+        let mut app = modules_app();
+        let second = app.cfg.add_module(store::ModuleKind::ProcessDetail);
+        assert_eq!(second, 9);
+        app.selected = Some(4242);
+        let t = render(&mut app, 960.0, 1400.0);
+        assert_eq!(
+            t.iter().filter(|x| x.starts_with("v proc-detail")).count(),
+            2,
+            "both detail instances draw: {t:?}"
+        );
+        assert_eq!(
+            t.iter().filter(|x| x.contains(note)).count(),
+            2,
+            "each detail instance carries the one-line shared-selection note: {t:?}"
+        );
+        assert!(
+            t.iter().filter(|x| x.contains("4242 hottest-proc")).count() >= 2,
+            "both instances render the same selected pid: {t:?}"
+        );
+
+        let mut single = modules_app();
+        single.selected = Some(4242);
+        let t = render(&mut single, 960.0, 1000.0);
+        assert!(
+            !t.iter().any(|x| x.contains(note)),
+            "a single detail instance needs no note: {t:?}"
+        );
+    }
+
+    /// The Settings pane lists both groups in one pane with the group
+    /// headings, the zone explanation and every process instance.
+    #[test]
+    fn modules_process_pane_lists_both_groups() {
+        let mut app = modules_app();
+        app.settings_open = true;
+        app.settings_tab = SettingsTab::Modules;
+        let t = render(&mut app, 960.0, 1040.0);
+        let joined = t.join("\n");
+        for expected in [
+            "Resource modules",
+            "Process modules",
+            "zone is fixed by its kind",
+            "1. proc-detail",
+            "2. workloads",
+            "3. proc",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "modules pane missing {expected:?}: {joined}"
+            );
+        }
     }
 
     /// Two disks pinned to two devices draw their own meters, each formatted
@@ -12483,10 +13265,8 @@ mod tests {
 
     #[test]
     fn proc_detail_collapses_like_other_panels() {
-        let cfg = Config {
-            collapsed_proc_detail: true,
-            ..Default::default()
-        };
+        let mut cfg = Config::default();
+        set_kind_collapsed(&mut cfg, store::ModuleKind::ProcessDetail, true);
         let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
         app.selected = Some(4242);
@@ -12499,7 +13279,7 @@ mod tests {
             !t.iter().any(|x| x.contains("4242 hottest-proc")),
             "detail header should hide when collapsed"
         );
-        app.cfg.collapsed_proc_detail = false;
+        set_kind_collapsed(&mut app.cfg, store::ModuleKind::ProcessDetail, false);
         let t = render(&mut app, 960.0, 1000.0);
         assert!(t.iter().any(|x| x.contains("v proc-detail")));
         assert!(t.iter().any(|x| x.contains("4242 hottest-proc")));
@@ -13008,11 +13788,9 @@ mod tests {
         // model can appear, so this is the visual proof for the collapsed state.
         {
             let (w, h) = (960.0f32, 1040.0f32);
-            let cfg = Config {
-                collapsed_cpu: true,
-                collapsed_gpu: true,
-                ..Default::default()
-            };
+            let mut cfg = Config::default();
+            set_kind_collapsed(&mut cfg, store::ModuleKind::Cpu, true);
+            set_kind_collapsed(&mut cfg, store::ModuleKind::Gpu, true);
             let mut app = App::with(cfg, Some("t".into()), TokenSource::Env, None);
             app.onboard = None;
             fake_state(&app, client::now_ms());
@@ -13481,7 +14259,7 @@ mod tests {
             "host group missing: {t:?}"
         );
 
-        app.workload_filter = Some("atlas-db.service".into());
+        set_workload_filter(&mut app.cfg, Some("atlas-db.service"));
         let t2 = render(&mut app, 1600.0, 1000.0);
         assert!(
             t2.iter().any(|x| x.contains("2 of 5")),
@@ -13701,12 +14479,13 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(cpu_header, "CPU%", "the workloads CPU header must be plain");
 
+        let wl = module_of(&app.cfg, store::ModuleKind::Workloads);
+        assert_eq!(wl.filter, None, "a header click must not filter the table");
         assert_eq!(
-            app.workload_filter, None,
-            "a header click must not filter the table"
+            wl_sort_preset(&wl),
+            (view::WorkloadSortKey::Mem, true),
+            "memory sorts high-first"
         );
-        assert_eq!(app.wl_sort, view::WorkloadSortKey::Mem);
-        assert!(app.wl_desc, "memory sorts high-first");
     }
 
     /// The process table's Workload column sorts too (issue #42, item 5):
@@ -13726,8 +14505,9 @@ mod tests {
         // The workloads pane draws its own Workload header first, so the
         // table's is the second occurrence of that text.
         let after = click_header(&ctx, &mut app, w, h, "Workload", 1);
-        assert_eq!(app.sort, SortKey::Workload);
-        assert!(!app.desc, "text defaults A-Z");
+        let pt = module_of(&app.cfg, store::ModuleKind::ProcessTable);
+        assert_eq!(proc_sort_preset(&pt), (SortKey::Workload, false));
+        assert!(!proc_sort_preset(&pt).1, "text defaults A-Z");
         assert_eq!(
             proc_workload_column(&after),
             ["alpha", "alpha", "bravo", "bravo", "bravo", "charlie"],
@@ -13735,7 +14515,8 @@ mod tests {
         );
 
         let after = click_header(&ctx, &mut app, w, h, "Workload", 1);
-        assert!(app.desc, "second click reverses");
+        let pt = module_of(&app.cfg, store::ModuleKind::ProcessTable);
+        assert!(proc_sort_preset(&pt).1, "second click reverses");
         assert_eq!(
             proc_workload_column(&after),
             ["charlie", "bravo", "bravo", "bravo", "alpha", "alpha"]
@@ -13778,7 +14559,10 @@ mod tests {
         assert_eq!(pane_order(&after), ["alpha", "bravo", "charlie"]);
         let after = click_header(&ctx, &mut app, w, h, "CPU%", 0);
         assert_eq!(pane_order(&after), ["bravo", "charlie", "alpha"]);
-        assert_eq!(app.workload_filter, None);
+        assert_eq!(
+            module_of(&app.cfg, store::ModuleKind::Workloads).filter,
+            None
+        );
     }
 
     /// Issue 58: the roll-up's memory columns are labelled as an RSS sum, and
@@ -14424,7 +15208,7 @@ mod tests {
         let mut app = App::with(cfg, token, TokenSource::Env, None);
         // Row visibility is part of the claim: the table sorts CPU-high, so a
         // named idle row is only on screen when the filter selects it.
-        app.filter = filter.clone();
+        set_process_filter(&mut app.cfg, &filter.clone());
         let ctx = egui::Context::default();
         style(&ctx);
         app.start_client(&ctx);
@@ -14674,12 +15458,15 @@ mod tests {
     #[test]
     fn tables_group_scrolls_when_panes_overflow() {
         let mut app = App::with(Config::default(), None, TokenSource::Missing, None);
-        // Drop the resource boxes so the group gets a predictable viewport.
-        app.cfg.show_cpu = false;
-        app.cfg.show_gpu = false;
-        app.cfg.show_mem = false;
-        app.cfg.show_net = false;
-        app.cfg.show_disk = false;
+        // Keep only the process-zone modules so the group gets a predictable
+        // viewport (the one list is the only source of visibility now).
+        let process_only: Vec<store::ModuleEntry> = app
+            .cfg
+            .module_list()
+            .into_iter()
+            .filter(|m| m.kind.zone() == store::ModuleZone::Process)
+            .collect();
+        app.cfg.set_module_list(process_only);
         let now = client::now_ms();
         many_workloads(&app, now);
         let ctx = egui::Context::default();

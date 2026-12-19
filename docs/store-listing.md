@@ -715,8 +715,9 @@ localized) and it deliberately does not claim full screen-reader support.
 EbbTop is built to work with the keyboard and with Windows assistive technology.
 
 Keyboard: the dashboard, the process table and the first-run wizard are operable
-without a pointer. Tab reaches the resource panes and each module's actions
-menu (Move up, Move down, Remove), the Add module control, the filter, the
+without a pointer. Tab reaches the resource and process panes and each module's actions
+menu (Move up, Move down, Remove), the Add module control, the filter field of
+each process table, the
 column headers of the workload and process tables and Settings; the process
 table is driven by
 the arrow keys (Up/Down move the selection through the visible, filtered and

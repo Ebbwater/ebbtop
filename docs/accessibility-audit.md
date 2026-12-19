@@ -77,6 +77,17 @@ The dashboard modules added six named stops (five module action menus and
 the Add control) and no anonymous one: the count fell from 9 to 8, it did
 not rise. Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
 the census assertions in `a11y_tab_order_starts_in_the_status_bar_and_wraps`.
+The process-zone list instances keep the same names and the same floor: a
+duplicate process table exposes its own named filter field, its own named
+clickable sort headers and its own named row targets, none sharing a widget id
+with the first table, and a duplicate detail instance adds only its localized
+shared-selection note rather than a second inspector or a second poll.
+`a11y_duplicate_process_tables_are_named_and_distinct` pins the two named
+filter fields, their distinct node ids, the 24 px height and the duplicate
+rows/header, and `a11y_modules_pane_fits_the_minimum_window_and_200_percent_zoom`
+still requires every input in the pane to carry a real name. The default-list
+census re-derived on this candidate is unchanged: 8 unnamed stops (all the
+Window node) in 400 presses, wrap at press 50, `row_stops == 0`.
 
 Documented tab order (measured by walking this candidate at 960x1000 with no
 selection; one cycle is 50 stops): `Settings`, `Spikes`, `Dense`, `5m`, `60s`,
@@ -544,8 +555,9 @@ screen-reader support or complete keyboard parity.
 EbbTop is built to work with the keyboard and with Windows assistive technology.
 
 Keyboard: the dashboard, the process table and the first-run wizard are operable
-without a pointer. Tab reaches the resource panes and each module's actions
-menu (Move up, Move down, Remove), the Add module control, the filter, the
+without a pointer. Tab reaches the resource and process panes and each module's actions
+menu (Move up, Move down, Remove), the Add module control, the filter field of
+each process table, the
 column headers of the workload and process tables and Settings; the process
 table is driven by
 the arrow keys (Up/Down move the selection through the visible, filtered and
@@ -646,10 +658,14 @@ blanket compliance claim would go beyond what is proven.
 10. **Modules pane** (dashboard modules): **done.** Every module header's
     `Actions` menu is a named, Tab-reachable stop operable with Space/Enter,
     `Add module` closes the zone as one 24 px row, and the Settings → Modules
-    pane keeps its heading, layout choice and both primary actions on screen
-    at 480x420 and at 200 % zoom while the instance list scrolls inside the
-    pane's own cap. Pinned by
+    pane lists both zone groups (`Resource modules` then `Process modules`) in
+    one pane with every instance row, its 24 px controls and the fixed-zone
+    explanation visible at 960x1040. The pane keeps its heading, layout choice
+    and both primary actions on screen at 480x420 and at 200 % zoom while the
+    instance list scrolls inside the pane's own cap. Pinned by
     `a11y_modules_pane_fits_the_minimum_window_and_200_percent_zoom` (which
-    also requires every input in the pane to carry a real name) and by the
-    dashboard census above; the pane's target field is a text field with a
-    hint, the same shape as the Sources add row.
+    also requires every input in the pane to carry a real name),
+    `modules_process_pane_lists_both_groups`, the duplicate-table test above
+    and the dashboard census; the pane's target field is a text field with a
+    hint, the same shape as the Sources add row; a duplicate process table's
+    own filter field and sort headers inherit the same 24 px floor.
