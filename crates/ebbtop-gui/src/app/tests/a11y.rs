@@ -934,10 +934,11 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
 /// pane title once, and wraps — no keyboard trap.
 ///
 /// This test also owns the tab census behind finding A-2: of 400 presses,
-/// 9 land on anonymous nodes, all of them the egui Window node itself at
+/// 7 land on anonymous nodes, all of them the egui Window node itself at
 /// wrap points, and none are table rows (resolved: rows are named stops
-/// on their first cells). The counts are pinned exactly; a change in the
-/// row/tab model must update the finding, not widen it.
+/// on their first cells). The default cycle is 52 stops (wrap at press 52)
+/// with one anonymous Window stop per cycle; the counts are pinned exactly,
+/// so a change in the row/tab model must update the finding, not widen it.
 #[test]
 fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
@@ -979,10 +980,10 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     eprintln!(
         "tab census: {unnamed_stops}/400 unnamed stops, {row_stops} of them table rows (wrap at press {wrap_at})"
     );
-    // Was 337 / 332 before the Workloads sort headers: five pane headers plus
-    // the process table's Workload column became named stops (the rows are
-    // unchanged, and six fewer stops land on anonymous nodes because the cycle
-    // wraps 6 presses earlier).
+    // Re-derived on this candidate: 52-stop cycle (wrap at press 52) with one
+    // anonymous Window stop per cycle, so 400 presses land on 7 unnamed stops
+    // (400 / 52 = 7 remainder 36). The base resource-zone build measured 8
+    // unnamed stops with wrap at press 50 (a 50-stop cycle).
     assert_eq!(
         unnamed_stops, 7,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
