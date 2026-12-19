@@ -78,24 +78,33 @@ the Add control) and no anonymous one: the count fell from 9 to 8, it did
 not rise. Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
 the census assertions in `a11y_tab_order_starts_in_the_status_bar_and_wraps`.
 
-Documented tab order (dashboard, no selection): `Settings`, `Dense`, `5m`,
-`60s`, then the resource zone in list order — each module's pane title followed
-by that module's `Actions` menu (`v cpu`, `Actions`, `v gpu`, `Actions`, `v mem`,
-`Actions`, `v disk`, `Actions`, `v net`, `Actions` with the network-interface
-picker `ComboBox` showing the fixture NIC and the `log scale` check box) — then
-`Add module`, the splitter (named `Top height` since A-2; keyboard operation is
-A-8), `v workloads` (its hover text and AccessKit description explain the
-RSS-sum accounting), the workload rows, that pane's five sort headers (the two
-memory headers carry the same explanation), the filter field, the process
-table's sort headers and every visible process row.
-
-The census test pins the numbers rather than this list: 50 stops per cycle, one
-anonymous node per cycle, and `Kill` at index 20 once a row is selected. The disk
-picker (`ComboBox`, per-volume) only appears when the host reports more than one
+Documented tab order (measured by walking this candidate at 960x1000 with no
+selection; one cycle is 50 stops): `Settings`, `Spikes`, `Dense`, `5m`, `60s`,
+then the resource zone in list order — each module's pane title followed by that
+module's `Actions` menu (`v cpu · Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz`,
+`Actions`, `v gpu · GeForce GTX 1650`, `Actions`, `v mem`, `Actions`, `v net`,
+`Actions` with the network-interface picker `ComboBox` showing the fixture NIC
+and the `log scale` check box, `v disk`, `Actions`) — then `Add module`, the
+splitter (named `Top height` since A-2; keyboard operation is A-8), `v
+workloads` (its hover text and AccessKit description explain the RSS-sum
+accounting), that pane's sort headers (the two memory headers carry the same
+explanation), the workload rows, `v proc`, the filter field, the process table's
+sort headers and every visible process row, then the egui Window node (the one
+anonymous stop per cycle) before the order wraps back to `Settings`. `Spikes` is
+visible at 960 px and hidden below 720 px (`a11y.rs`). The disk picker
+(`ComboBox`, per-volume) only appears when the host reports more than one
 volume, so the one-disk fixture never renders it.
 
-With a selection the detail pane appears before the table, so `v proc-detail` is
-stop 13 and `Kill` is stop 14 (`Tab` index 13).
+The census test pins the numbers rather than this list: 50 stops per cycle, one
+anonymous node per cycle, and `Kill` at index 20 once a row is selected.
+
+With a selection the detail pane appears before the workloads pane, so in the
+960x1000 walk `v proc-detail` is stop 20 (`Tab` index 19) and `Kill` is stop 21
+(`Tab` index 20), which `a11y_keyboard_selects_a_row_and_reaches_kill` asserts
+as index 20. Before the top-bar `Spikes` control and the dashboard modules'
+six named stops (five `Actions` menus and `Add module`), the same walk gave
+`v proc-detail` stop 13 and `Kill` stop 14 (`Tab` index 13); that earlier value
+is historical and is the one quoted in A-3's "Measured before the fix" note.
 
 ### Resolved — dialogs take focus when they open (A-3)
 
@@ -298,10 +307,13 @@ cargo test -p ebbtop-gui --locked wcag_258_pointer_targets_meet_the_minimum -- -
 ```
 
 ```
-2.5.8 click-target heights: Button 4x h=24.0, CheckBox 1x h=24.0,
-  ComboBox 1x h=24.0, Label 42x h=24.0, TextInput 1x h=24.0
+2.5.8 click-target heights: Button 11x h=24.0, CheckBox 1x h=24.0, ComboBox 1x h=24.0, Label 46x h=24.0, TextInput 1x h=24.0
 2.5.8 process-table row pitch: 27.0 px
 ```
+
+(Verbatim output of that command on this candidate. The base tree, same
+command, measured `Button 5x` and `Label 46x`; the dashboard modules add the six
+named buttons — five `Actions` menus and `Add module` — and no label.)
 
 (The pitch is the 24px `row_h` floor plus strip item spacing. The
 taller targets cost density: the A-5 zoom census at 100% moves from
