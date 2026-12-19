@@ -196,10 +196,23 @@ fn l10n_english_default_unchanged() {
     disp.settings_open = true;
     disp.settings_tab = SettingsTab::Display;
     let disp_text = all_painted(&mut disp, 960.0, 1000.0);
-    for expected in ["Panels", "Top height", "Dense", "log scale", "Language"] {
+    for expected in ["Top height", "Dense", "log scale", "Language"] {
         assert!(
             disp_text.contains(expected),
             "English display tab lost {expected:?}"
+        );
+    }
+
+    // The dashboard module controls have their own pane (the Display tab's
+    // checkbox grid is gone: it cannot express duplicates, order or targets).
+    let mut mods = app_in(Locale::English);
+    mods.settings_open = true;
+    mods.settings_tab = SettingsTab::Modules;
+    let mods_text = all_painted(&mut mods, 960.0, 1000.0);
+    for expected in ["Panels", "Add module", "Reset to defaults", "Two columns"] {
+        assert!(
+            mods_text.contains(expected),
+            "English modules tab lost {expected:?}"
         );
     }
 
@@ -335,7 +348,7 @@ fn l10n_switch_persists_to_config() {
 fn l10n_switch_preserves_ui_state() {
     let mut app = app_in(Locale::English);
     app.settings_open = true;
-    app.settings_tab = SettingsTab::Display;
+    app.settings_tab = SettingsTab::Modules;
     app.selected = Some(4242);
     app.filter = "hot".to_string();
     app.cfg.collapsed_proc = true;
@@ -349,7 +362,7 @@ fn l10n_switch_preserves_ui_state() {
     assert_eq!(app.filter, "hot", "filter text lost across the switch");
     assert_eq!(
         app.settings_tab,
-        SettingsTab::Display,
+        SettingsTab::Modules,
         "open tab lost across the switch"
     );
     assert!(app.settings_open, "settings window closed by the switch");
@@ -362,7 +375,7 @@ fn l10n_switch_preserves_ui_state() {
         text.contains("显示"),
         "the switched frame is not Chinese: {text:.400}"
     );
-    assert!(text.contains("面板"), "the display tab body is not Chinese");
+    assert!(text.contains("面板"), "the modules tab body is not Chinese");
 }
 
 /// Every string in the tables has glyphs in both the Proportional and
@@ -511,6 +524,38 @@ fn l10n_render_all_locales_480x420() {
             cjk_overlaps.is_empty(),
             "{loc}: overlapping Chinese text at 480x420: {cjk_overlaps:?}"
         );
+
+        // Settings → Modules: the pane that manages the dashboard must be
+        // localized at the minimum size, and every run of its own layer must
+        // stay inside the window (its body scrolls, so only what is painted
+        // counts).
+        let mut set = app_in(loc);
+        set.settings_open = true;
+        set.settings_tab = SettingsTab::Modules;
+        let f = w.settle(&mut set, (480.0, 420.0));
+        let pane = window_rect(&f).expect("the Settings window node");
+        for key in [
+            Key::TabModules,
+            Key::PanelsHeader,
+            Key::ModuleAdd,
+            Key::ModuleReset,
+        ] {
+            assert!(
+                f.texts.iter().any(|t| t.contains(l10n::text(loc, key))),
+                "{loc}: modules pane lost {key:?} at 480x420"
+            );
+        }
+        for (r, text) in pane_texts(&f, pane) {
+            assert!(
+                r.min.x >= pane.min.x - 1.0 && r.max.x <= pane.max.x + 1.0,
+                "{loc}: {text:?} is painted outside the window at 480x420"
+            );
+        }
+        let inside = cjk_overlaps_in(&f, Some(pane), true);
+        assert!(
+            inside.is_empty(),
+            "{loc}: colliding Chinese runs in the modules pane at 480x420: {inside:?}"
+        );
     }
 }
 
@@ -601,16 +646,16 @@ fn l10n_render_all_locales_960x1040() {
     for loc in Locale::ALL {
         let mut app = app_in(loc);
         app.settings_open = true;
-        app.settings_tab = SettingsTab::Display;
+        app.settings_tab = SettingsTab::Modules;
         let mut w = Walk::new();
         let f = w.settle(&mut app, (960.0, 1040.0));
         let joined = f.texts.join("\n");
         for key in [
             Key::SettingsTitle,
-            Key::TabDisplay,
+            Key::TabModules,
             Key::PanelsHeader,
-            Key::TopHeight,
-            Key::LanguageLabel,
+            Key::ModuleReset,
+            Key::ModuleAdd,
         ] {
             assert!(
                 joined.contains(l10n::text(loc, key)),
@@ -635,7 +680,10 @@ fn l10n_render_all_locales_960x1040() {
         // The settings window floats over the panels behind it (English does
         // the same), so what must hold inside it is that no two Chinese runs
         // collide and that no Chinese run is painted outside its clip rect.
-        let inside = cjk_overlaps(&f, true);
+        // Scoped to the window's own rect: dashboard text painted underneath
+        // an opaque window is not an overlap a user can see.
+        let pane = window_rect(&f).expect("the Settings window node and its bounds");
+        let inside = cjk_overlaps_in(&f, Some(pane), true);
         assert!(
             inside.is_empty(),
             "{loc}: colliding Chinese runs in the settings window: {inside:?}"
@@ -674,7 +722,53 @@ fn l10n_render_all_locales_960x1040() {
 /// to two Chinese runs colliding (what a Chinese layout can break on its own);
 /// otherwise any run that touches a Chinese one counts.
 fn cjk_overlaps(frame: &Frame, both: bool) -> Vec<String> {
-    let texts = frame.visible_texts();
+    cjk_overlaps_in(frame, None, both)
+}
+
+/// The Settings window's own rect, from the AccessKit tree.
+pub(super) fn window_rect(frame: &Frame) -> Option<egui::Rect> {
+    frame
+        .nodes
+        .iter()
+        .find(|n| n.role == egui::Role::Window)
+        .and_then(|n| n.rect)
+        .map(|r| egui::Rect::from_min_max(egui::pos2(r[0], r[1]), egui::pos2(r[2], r[3])))
+}
+
+/// Visible text runs that belong to the floating window.
+///
+/// The Settings window is its own `Area` and is painted last, so the pane's
+/// layer begins after the last run that lies outside its rect: dashboard text
+/// painted underneath an opaque window is invisible, not overlapping. Position
+/// alone cannot separate the two layers (a dashboard header can sit under the
+/// window), which is why the boundary is paint order plus position.
+pub(super) fn pane_texts(frame: &Frame, pane: egui::Rect) -> Vec<(egui::Rect, String)> {
+    let inside = |r: &egui::Rect| {
+        pane.min.x <= r.min.x
+            && pane.min.y <= r.min.y
+            && pane.max.x >= r.max.x
+            && pane.max.y >= r.max.y
+    };
+    let runs = frame.visible_texts_indexed();
+    let last_outside = runs
+        .iter()
+        .filter(|(_, r, _)| !inside(r))
+        .map(|(i, _, _)| *i)
+        .max()
+        .unwrap_or(0);
+    runs.into_iter()
+        .filter(|(i, r, _)| *i > last_outside && inside(r))
+        .map(|(_, r, t)| (r, t))
+        .collect()
+}
+
+/// Overlaps among runs that lie inside `area` (when given), so a floating pane
+/// is measured against its own content and not against what it covers.
+fn cjk_overlaps_in(frame: &Frame, area: Option<egui::Rect>, both: bool) -> Vec<String> {
+    let texts: Vec<(egui::Rect, String)> = match area {
+        Some(pane) => pane_texts(frame, pane),
+        None => frame.visible_texts(),
+    };
     let mut out = vec![];
     for i in 0..texts.len() {
         for j in i + 1..texts.len() {

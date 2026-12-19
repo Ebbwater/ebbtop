@@ -366,6 +366,35 @@ strings! {
     PanelMem => ("Mem", "内存", "記憶體"),
     PanelNet => ("Net", "网络", "網路"),
     PanelDisk => ("Disk", "磁盘", "磁碟"),
+    // ---- Dashboard modules (resource zone) ---------------------------------
+    TabModules => ("Modules", "模块", "模組"),
+    ModuleAdd => ("Add module", "添加模块", "新增模組"),
+    ModuleActions => ("Actions", "模块操作", "模組操作"),
+    ModuleMoveUp => ("Move up", "上移", "上移"),
+    ModuleMoveDown => ("Move down", "下移", "下移"),
+    ModuleReset => ("Reset to defaults", "恢复默认", "還原預設值"),
+    ModuleResetNote => (
+        "Puts back the five panels a new install shows: expanded, in their usual columns, with no pinned targets.",
+        "恢复新安装时的五个面板：全部展开、位于原来的栏位、不固定目标。",
+        "還原為新安裝時的五個面板：全部展開、位於原本的欄位、不固定目標。"
+    ),
+    ModuleLayout => ("Layout", "布局", "版面配置"),
+    ModuleLayoutPaired => ("Two columns", "双栏", "雙欄"),
+    ModuleLayoutStacked => ("One column", "单栏", "單欄"),
+    ModuleColumnLeft => ("left column", "左栏", "左欄"),
+    ModuleColumnRight => ("right column", "右栏", "右欄"),
+    ModuleOtherColumn => ("Move to the other column", "移到另一栏", "移到另一欄"),
+    ModuleTarget => ("Target", "目标", "目標"),
+    ModuleNoTarget => (
+        "CPU and memory describe the whole host, so every instance of them draws the same data.",
+        "CPU 和内存描述整台主机，因此同类实例显示的数据相同。",
+        "CPU 與記憶體描述整台主機，因此同類執行個體顯示的資料相同。"
+    ),
+    ModuleMissingTarget => (
+        "{} is not reported by this host",
+        "本主机未报告 {}",
+        "本主機未回報 {}"
+    ),
     TopHeight => ("Top height", "顶部高度", "頂部高度"),
     Dense => ("Dense", "紧凑", "精簡"),
     HoverDense => ("tighter spacing", "更紧凑的间距", "更精簡的間距"),
