@@ -350,8 +350,8 @@ fn l10n_switch_preserves_ui_state() {
     app.settings_open = true;
     app.settings_tab = SettingsTab::Modules;
     app.selected = Some(4242);
-    app.filter = "hot".to_string();
-    app.cfg.collapsed_proc = true;
+    set_process_filter(&mut app.cfg, "hot");
+    set_kind_collapsed(&mut app.cfg, store::ModuleKind::ProcessTable, true);
     let mut walk = Walk::new();
     let _ = painted_with(&mut walk, &mut app, 960.0, 1000.0);
 
@@ -359,7 +359,11 @@ fn l10n_switch_preserves_ui_state() {
     let text = painted_with(&mut walk, &mut app, 960.0, 1000.0);
 
     assert_eq!(app.selected, Some(4242), "selection lost across the switch");
-    assert_eq!(app.filter, "hot", "filter text lost across the switch");
+    assert_eq!(
+        process_filter(&app.cfg),
+        "hot",
+        "filter text lost across the switch"
+    );
     assert_eq!(
         app.settings_tab,
         SettingsTab::Modules,
@@ -367,7 +371,7 @@ fn l10n_switch_preserves_ui_state() {
     );
     assert!(app.settings_open, "settings window closed by the switch");
     assert!(
-        app.cfg.collapsed_proc,
+        kind_collapsed(&app.cfg, store::ModuleKind::ProcessTable),
         "collapsed pane re-opened by the switch"
     );
     assert_eq!(app.cfg.locale(), Locale::ZhHansCn);
@@ -832,6 +836,77 @@ fn cjk_ink(frame: &Frame) -> (usize, usize) {
         }
     }
     (total, inked)
+}
+
+/// The process zone's per-instance filter fields stay localized and distinct
+/// with two process tables on screen, and the 480x420 and 960x1040 walks have
+/// no colliding or clipped Chinese runs in any locale.
+#[test]
+fn l10n_two_tables_render_walks_cleanly() {
+    for loc in Locale::ALL {
+        for (w, h) in [(480.0f32, 420.0f32), (960.0f32, 1040.0f32)] {
+            let mut app = app_in(loc);
+            app.cfg.add_module(store::ModuleKind::ProcessTable);
+            let mut walk = Walk::new();
+            let f = walk.settle(&mut app, (w, h));
+            if loc != Locale::English {
+                let over = cjk_overlaps(&f, false);
+                assert!(
+                    over.is_empty(),
+                    "{loc} {w}x{h}: overlapping Chinese text with two tables: {over:?}"
+                );
+                // The 480x420 dashboard intentionally clips the scrolled upper
+                // zone; only the 960x1040 dashboard (the same frame the
+                // existing l10n walk checks for clipping) must paint no fully
+                // clipped Chinese run.
+                if h >= 1040.0 {
+                    let clipped = clipped_cjk(&f);
+                    assert!(
+                        clipped.is_empty(),
+                        "{loc} {w}x{h}: clipped Chinese text with two tables: {clipped:?}"
+                    );
+                }
+            }
+            let named_filters = f
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.role == egui::Role::TextInput
+                        && n.name() == Some(l10n::text(loc, Key::AccessFilterProcesses))
+                })
+                .count();
+            assert!(
+                named_filters >= 1,
+                "{loc} {w}x{h}: the visible table's filter field must carry the localized name"
+            );
+        }
+        // In a frame tall enough to show both tables, both localized filter
+        // names are present and carry distinct widget ids.
+        let mut app = app_in(loc);
+        app.cfg.add_module(store::ModuleKind::ProcessTable);
+        let mut walk = Walk::new();
+        let f = walk.settle(&mut app, (1920.0, 1600.0));
+        let filters: Vec<_> = f
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.role == egui::Role::TextInput
+                    && n.name() == Some(l10n::text(loc, Key::AccessFilterProcesses))
+            })
+            .collect();
+        assert_eq!(
+            filters.len(),
+            2,
+            "{loc}: both tables' filter fields must carry the localized name"
+        );
+        let filter_ids: std::collections::BTreeSet<String> =
+            filters.iter().map(|n| format!("{:?}", n.id)).collect();
+        assert_eq!(
+            filter_ids.len(),
+            2,
+            "{loc}: the two filter fields must not share a widget id"
+        );
+    }
 }
 
 /// Raw host, user and process data is painted verbatim in every locale — never
@@ -1431,7 +1506,7 @@ fn l10n_workload_chip_close_affordance() {
             let s = shared.lock().unwrap();
             s.workloads.first().expect("fixture workloads").key.clone()
         };
-        app.workload_filter = Some(key.clone());
+        set_workload_filter(&mut app.cfg, Some(&key.clone()));
         let mut walk = Walk::new();
         let f = walk.settle(&mut app, (960.0, 1040.0));
         let joined = f.texts.join("\n");
@@ -1467,7 +1542,7 @@ fn l10n_workload_chip_close_affordance() {
         let s = shared.lock().unwrap();
         s.workloads.first().expect("fixture workloads").key.clone()
     };
-    en.workload_filter = Some(key);
+    set_workload_filter(&mut en.cfg, Some(&key));
     let mut walk = Walk::new();
     let f = walk.settle(&mut en, (960.0, 1040.0));
     assert!(
@@ -2128,7 +2203,9 @@ fn l10n_screenshots() {
             let s = shared.lock().unwrap();
             s.workloads.first().map(|g| g.key.clone())
         };
-        dash.workload_filter = wkey;
+        if let Some(k) = wkey {
+            set_workload_filter(&mut dash.cfg, Some(&k));
+        }
         shot(
             &format!("{tag}-dashboard-960x1040.png"),
             dash,

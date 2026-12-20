@@ -777,10 +777,12 @@ fn a11y_keyboard_selects_a_row_and_reaches_kill() {
         .focus_matching(&mut app, SCREEN, 40, |n| n.name() == Some("Kill"))
         .expect("Kill must be reachable with Tab");
     assert_eq!(
-        stop, 20,
-        "documented tab order changed: Kill is stop 21 (index 20): the Spikes \
-         control (#137) added one earlier stop and the module system adds six \
-         (five module action menus and the Add control) above the tables"
+        stop, 21,
+        "documented tab order changed: Kill is stop 22 (index 21): the Spikes \
+         control (#137) added one earlier stop, the module system adds eight \
+         (eight module action menus and the Add control, process zone included) \
+         above the tables, and the detail module's own Actions menu sits \
+         immediately before Kill"
     );
 
     // Space activates the focused button and opens the confirm dialog.
@@ -905,7 +907,7 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
     let mut app = dashboard();
     w.settle(&mut app, SCREEN);
     assert_eq!(
-        (app.wl_sort, app.wl_desc),
+        wl_sort_preset(&module_of(&app.cfg, store::ModuleKind::Workloads)),
         (view::WorkloadSortKey::Mem, true)
     );
 
@@ -918,7 +920,7 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
     w.frame(&mut app, SCREEN, vec![key(egui::Key::Space)]);
     let after = w.frame(&mut app, SCREEN, vec![]);
     assert_eq!(
-        (app.wl_sort, app.wl_desc),
+        wl_sort_preset(&module_of(&app.cfg, store::ModuleKind::Workloads)),
         (view::WorkloadSortKey::Name, false),
         "Space must sort by the name, A-Z"
     );
@@ -932,10 +934,11 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
 /// pane title once, and wraps — no keyboard trap.
 ///
 /// This test also owns the tab census behind finding A-2: of 400 presses,
-/// 9 land on anonymous nodes, all of them the egui Window node itself at
+/// 7 land on anonymous nodes, all of them the egui Window node itself at
 /// wrap points, and none are table rows (resolved: rows are named stops
-/// on their first cells). The counts are pinned exactly; a change in the
-/// row/tab model must update the finding, not widen it.
+/// on their first cells). The default cycle is 52 stops (wrap at press 52)
+/// with one anonymous Window stop per cycle; the counts are pinned exactly,
+/// so a change in the row/tab model must update the finding, not widen it.
 #[test]
 fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
@@ -977,12 +980,12 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     eprintln!(
         "tab census: {unnamed_stops}/400 unnamed stops, {row_stops} of them table rows (wrap at press {wrap_at})"
     );
-    // Was 337 / 332 before the Workloads sort headers: five pane headers plus
-    // the process table's Workload column became named stops (the rows are
-    // unchanged, and six fewer stops land on anonymous nodes because the cycle
-    // wraps 6 presses earlier).
+    // Re-derived on this candidate: 52-stop cycle (wrap at press 52) with one
+    // anonymous Window stop per cycle, so 400 presses land on 7 unnamed stops
+    // (400 / 52 = 7 remainder 36). The base resource-zone build measured 8
+    // unnamed stops with wrap at press 50 (a 50-stop cycle).
     assert_eq!(
-        unnamed_stops, 8,
+        unnamed_stops, 7,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
     );
     assert_eq!(
@@ -1109,6 +1112,69 @@ fn a11y_module_actions_are_keyboard_operable() {
     assert!(
         before.iter().filter(|id| !after.contains(id)).count() == 1,
         "the removed instance is the one whose menu was opened"
+    );
+}
+
+/// Duplicate process tables carry distinct widget ids and remain accessible:
+/// two named filter fields at the 24 px target floor, two named sets of row
+/// targets with unique node ids, and a named clickable sort header per table.
+#[test]
+fn a11y_duplicate_process_tables_are_named_and_distinct() {
+    const SCREEN: (f32, f32) = (1920.0, 1600.0);
+    let mut w = Walk::new();
+    let mut app = dashboard();
+    app.cfg.add_module(store::ModuleKind::ProcessTable);
+    let f = w.settle(&mut app, SCREEN);
+    let inputs: Vec<_> = f
+        .nodes
+        .iter()
+        .filter(|n| n.role == egui::Role::TextInput && n.name() == Some("Filter processes"))
+        .collect();
+    assert_eq!(
+        inputs.len(),
+        2,
+        "both tables expose a named filter field: {:?}",
+        f.tree_text()
+    );
+    let ids: std::collections::BTreeSet<String> =
+        inputs.iter().map(|n| format!("{:?}", n.id)).collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "the two filter fields must not share a widget id"
+    );
+    for n in &inputs {
+        let r = n.rect.expect("filter field bounds");
+        assert!(
+            r[3] - r[1] >= crate::theme::INTERACTIVE_MIN_H - 0.5,
+            "filter field below the pointer-target floor: {r:?}"
+        );
+    }
+    let rows: Vec<_> = f
+        .nodes
+        .iter()
+        .filter(|n| n.role == egui::Role::Row && n.name().is_some_and(|s| s.contains("(PID ")))
+        .collect();
+    assert!(
+        rows.len() >= 2,
+        "both tables' rows must be named: {}",
+        rows.len()
+    );
+    let row_ids: std::collections::BTreeSet<String> =
+        rows.iter().map(|n| format!("{:?}", n.id)).collect();
+    assert_eq!(
+        row_ids.len(),
+        rows.len(),
+        "duplicate table rows share a node id"
+    );
+    let cpu_headers = f
+        .nodes
+        .iter()
+        .filter(|n| n.name() == Some("CPU%▼") && n.click)
+        .count();
+    assert!(
+        cpu_headers >= 2,
+        "each table must expose its own named CPU% sort header: {cpu_headers}"
     );
 }
 
@@ -1380,7 +1446,7 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
         // agent-version chip in the status bar. Higher zooms still clip it.
         // #137 adds one more: the top-bar Spikes control (hidden below
         // 720 px, so only the 100% census moves).
-        vec![(1.0, (175, 3)), (1.5, (80, 12)), (2.0, (63, 18))],
+        vec![(1.0, (177, 3)), (1.5, (82, 12)), (2.0, (63, 18))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }
@@ -1707,7 +1773,8 @@ fn a11y_key_command_comma_opens_settings() {
         "the chord must open Settings while the filter has focus"
     );
     assert_eq!(
-        app.filter, "",
+        process_filter(&app.cfg),
+        "",
         "the chord must not type a comma into the focused filter"
     );
     let f = w.frame(&mut app, SCREEN, vec![]);
@@ -1722,7 +1789,8 @@ fn a11y_key_command_comma_opens_settings() {
     w.frame(&mut app, SCREEN, vec![key(egui::Key::Slash)]);
     w.frame(&mut app, SCREEN, vec![text(",")]);
     assert_eq!(
-        app.filter, ",",
+        process_filter(&app.cfg),
+        ",",
         "`,` with no modifier must still type into the filter"
     );
     assert!(!app.settings_open, "a bare comma must not open Settings");
@@ -2037,7 +2105,8 @@ fn a11y_slash_typed_into_the_filter_stays_text() {
         vec![key(egui::Key::Slash), text("a/b")],
     );
     assert_eq!(
-        app.filter, "a/b",
+        process_filter(&app.cfg),
+        "a/b",
         "typing / into the focused filter must insert it, not steal focus"
     );
 }
@@ -2066,11 +2135,16 @@ fn a11y_slash_outside_text_fields_focuses_the_filter() {
         "pressing / outside a text field must focus the filter"
     );
     assert_eq!(
-        app.filter, "",
+        process_filter(&app.cfg),
+        "",
         "the slash that focuses the filter must not type itself into it"
     );
     w.frame(&mut app, SCREEN, vec![text("cpu")]);
-    assert_eq!(app.filter, "cpu", "following text must land in the filter");
+    assert_eq!(
+        process_filter(&app.cfg),
+        "cpu",
+        "following text must land in the filter"
+    );
 }
 
 /// A-10's non-filter arm: every text field outside the dashboard lives
@@ -2101,7 +2175,11 @@ fn a11y_slash_in_a_settings_field_stays_text() {
         Some("Filter processes"),
         "the / shortcut must not steal focus from a Settings field"
     );
-    assert_eq!(app.filter, "", "the filter must stay empty and unfocused");
+    assert_eq!(
+        process_filter(&app.cfg),
+        "",
+        "the filter must stay empty and unfocused"
+    );
 }
 
 /// A single-letter shortcut must be inert while a text field holds the
@@ -2126,7 +2204,11 @@ fn a11y_p_typed_into_the_filter_is_not_the_pin_shortcut() {
 
     // A platform delivers a typed character as the key press plus the text.
     w.frame(&mut app, SCREEN, vec![key(egui::Key::P), text("p")]);
-    assert_eq!(app.filter, "p", "the character must reach the filter");
+    assert_eq!(
+        process_filter(&app.cfg),
+        "p",
+        "the character must reach the filter"
+    );
     assert!(
         app.pinned.is_none(),
         "typing \"p\" into the filter pinned pid {selected}"
@@ -2134,7 +2216,7 @@ fn a11y_p_typed_into_the_filter_is_not_the_pin_shortcut() {
 
     // The same key outside a text field still pins: the guard must not
     // disable the shortcut, only stop it stealing a typed character.
-    app.filter.clear();
+    set_process_filter(&mut app.cfg, "");
     w.focus_matching(&mut app, SCREEN, 60, |n| n.name() == Some("Pin"))
         .expect("the Pin button must be reachable with Tab");
     w.frame(&mut app, SCREEN, vec![key(egui::Key::P)]);

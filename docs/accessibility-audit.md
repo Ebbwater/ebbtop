@@ -65,21 +65,33 @@ numbers the row paints), the union rect as bounds, and selection state is
 attached to that first cell's response. The splitter carries the `Splitter`
 role and the existing `Top height` label.
 
-Measured after the fix: every Row node named with finite non-empty bounds,
-0 focusable anonymous row stops, and the 400-press census moved from 319
-unnamed stops (314 of them table rows, wrap at press 143) to 8 unnamed
-stops, all of them the egui Window node itself at wrap points (wrap at
-press 50). The count is the number of cycles the 400 presses complete
-(400 / 50 = 8) because the walk visits the one anonymous node once per
-cycle: the property the pin protects is "no anonymous stop per cycle", and
-a new named stop changes the cycle length, so the number moves with it.
-The dashboard modules added six named stops (five module action menus and
-the Add control) and no anonymous one: the count fell from 9 to 8, it did
-not rise. Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
+Measured after the A-2 fix (resource-zone build; historical): every Row node
+named with finite non-empty bounds, 0 focusable anonymous row stops, and the
+400-press census moved from 319 unnamed stops (314 of them table rows, wrap at
+press 143) to 8 unnamed stops, all of them the egui Window node itself at wrap
+points (wrap at press 50). The count is the number of cycles the 400 presses
+complete (400 / 50 = 8) because the walk visits the one anonymous node once per
+cycle: the property the pin protects is "no anonymous stop per cycle", and a
+new named stop changes the cycle length, so the number moves with it.
+The dashboard modules added six named stops (five module action menus and the
+Add control) and no anonymous one: the count fell from 9 to 8, it did not rise
+(historical: that was the resource-zone build, before this card's process
+zone). Pinned in `a11y_table_rows_and_splitter_have_role_and_name` and
 the census assertions in `a11y_tab_order_starts_in_the_status_bar_and_wraps`.
+The process-zone list instances keep the same names and the same floor: a
+duplicate process table exposes its own named filter field, its own named
+clickable sort headers and its own named row targets, none sharing a widget id
+with the first table, and a duplicate detail instance adds only its localized
+shared-selection note rather than a second inspector or a second poll.
+`a11y_duplicate_process_tables_are_named_and_distinct` pins the two named
+filter fields, their distinct node ids, the 24 px height and the duplicate
+rows/header, and `a11y_modules_pane_fits_the_minimum_window_and_200_percent_zoom`
+still requires every input in the pane to carry a real name. The default-list
+census re-derived on this candidate is 7 unnamed stops (all the Window node) in
+400 presses, wrap at press 52, 52 stops per cycle, `row_stops == 0`.
 
 Documented tab order (measured by walking this candidate at 960x1000 with no
-selection; one cycle is 50 stops): `Settings`, `Spikes`, `Dense`, `5m`, `60s`,
+selection; one cycle is 52 stops): `Settings`, `Spikes`, `Dense`, `5m`, `60s`,
 then the resource zone in list order — each module's pane title followed by that
 module's `Actions` menu (`v cpu · Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz`,
 `Actions`, `v gpu · GeForce GTX 1650`, `Actions`, `v mem`, `Actions`, `v net`,
@@ -87,24 +99,26 @@ module's `Actions` menu (`v cpu · Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz`,
 and the `log scale` check box, `v disk`, `Actions`) — then `Add module`, the
 splitter (named `Top height` since A-2; keyboard operation is A-8), `v
 workloads` (its hover text and AccessKit description explain the RSS-sum
-accounting), that pane's sort headers (the two memory headers carry the same
-explanation), the workload rows, `v proc`, the filter field, the process table's
-sort headers and every visible process row, then the egui Window node (the one
-anonymous stop per cycle) before the order wraps back to `Settings`. `Spikes` is
+accounting), its `Actions` menu, that pane's sort headers (the two memory headers
+carry the same explanation), the workload rows, `v proc`, its `Actions` menu, the
+filter field, the process table's sort headers and every visible process row,
+then the egui Window node (the one anonymous stop per cycle) before the order
+wraps back to `Settings`. `Spikes` is
 visible at 960 px and hidden below 720 px (`a11y.rs`). The disk picker
 (`ComboBox`, per-volume) only appears when the host reports more than one
 volume, so the one-disk fixture never renders it.
 
-The census test pins the numbers rather than this list: 50 stops per cycle, one
-anonymous node per cycle, and `Kill` at index 20 once a row is selected.
+The census test pins the numbers rather than this list: 52 stops per cycle, one
+anonymous node per cycle, and `Kill` at index 21 once a row is selected.
 
 With a selection the detail pane appears before the workloads pane, so in the
-960x1000 walk `v proc-detail` is stop 20 (`Tab` index 19) and `Kill` is stop 21
-(`Tab` index 20), which `a11y_keyboard_selects_a_row_and_reaches_kill` asserts
-as index 20. Before the top-bar `Spikes` control and the dashboard modules'
-six named stops (five `Actions` menus and `Add module`), the same walk gave
-`v proc-detail` stop 13 and `Kill` stop 14 (`Tab` index 13); that earlier value
-is historical and is the one quoted in A-3's "Measured before the fix" note.
+960x1000 walk `v proc-detail` is stop 20 (`Tab` index 19), its `Actions` menu is
+stop 21 (`Tab` index 20) and `Kill` is stop 22 (`Tab` index 21), which
+`a11y_keyboard_selects_a_row_and_reaches_kill` asserts as index 21. Before the
+top-bar `Spikes` control and the dashboard modules' six named stops (five
+`Actions` menus and `Add module`), the same walk gave `v proc-detail` stop 13
+and `Kill` stop 14 (`Tab` index 13); that earlier value is historical and is the
+one quoted in A-3's "Measured before the fix" note.
 
 ### Resolved — dialogs take focus when they open (A-3)
 
@@ -544,8 +558,9 @@ screen-reader support or complete keyboard parity.
 EbbTop is built to work with the keyboard and with Windows assistive technology.
 
 Keyboard: the dashboard, the process table and the first-run wizard are operable
-without a pointer. Tab reaches the resource panes and each module's actions
-menu (Move up, Move down, Remove), the Add module control, the filter, the
+without a pointer. Tab reaches the resource and process panes and each module's actions
+menu (Move up, Move down, Remove), the Add module control, the filter field of
+each process table, the
 column headers of the workload and process tables and Settings; the process
 table is driven by
 the arrow keys (Up/Down move the selection through the visible, filtered and
@@ -605,9 +620,11 @@ blanket compliance claim would go beyond what is proven.
 
 1. **Rows** (A-2, issue #72): **done.** Row nodes carry role, name, bounds
    and selection state; the splitter is a named Splitter; the tab census is
-   8 unnamed (Window) stops in 400 presses, 0 of them rows. The dashboard
+   7 unnamed (Window) stops in 400 presses, 0 of them rows. The dashboard
    modules added six named stops (five `Actions` menus and `Add module`) and
-   no anonymous one, so the census fell by one cycle rather than rising.
+   no anonymous one, so the census fell by one cycle rather than rising; the
+   process-zone kinds add two named `Actions` menus (`workloads`, `proc`) and
+   no anonymous one, so this candidate's cycle is 52 stops.
 2. **Painted gauges** (A-1, issue #71): **done.** Each meter/bar attaches a
    named Label node (`paint_accesskit_label`);
    `a11y_painted_metrics_are_in_the_tree` asserts every painted string is
@@ -646,10 +663,14 @@ blanket compliance claim would go beyond what is proven.
 10. **Modules pane** (dashboard modules): **done.** Every module header's
     `Actions` menu is a named, Tab-reachable stop operable with Space/Enter,
     `Add module` closes the zone as one 24 px row, and the Settings → Modules
-    pane keeps its heading, layout choice and both primary actions on screen
-    at 480x420 and at 200 % zoom while the instance list scrolls inside the
-    pane's own cap. Pinned by
+    pane lists both zone groups (`Resource modules` then `Process modules`) in
+    one pane with every instance row, its 24 px controls and the fixed-zone
+    explanation visible at 960x1040. The pane keeps its heading, layout choice
+    and both primary actions on screen at 480x420 and at 200 % zoom while the
+    instance list scrolls inside the pane's own cap. Pinned by
     `a11y_modules_pane_fits_the_minimum_window_and_200_percent_zoom` (which
-    also requires every input in the pane to carry a real name) and by the
-    dashboard census above; the pane's target field is a text field with a
-    hint, the same shape as the Sources add row.
+    also requires every input in the pane to carry a real name),
+    `modules_process_pane_lists_both_groups`, the duplicate-table test above
+    and the dashboard census; the pane's target field is a text field with a
+    hint, the same shape as the Sources add row; a duplicate process table's
+    own filter field and sort headers inherit the same 24 px floor.
