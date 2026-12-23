@@ -771,3 +771,13 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
     Store submission, and l-server post-release pilot (`--update --version
     v0.5.4` + query-only refusal proof). Full sequence in
     `docs/RELEASE-0.5.4-RUNBOOK.md`.
+  - **Post-merge verification (2026-12-23):** `ci` on `009608c` green in all
+    three jobs (`test`, `store-publisher-windows`,
+    `windows-agent-cross-check`); `macos-agent` and `macos-gui` green;
+    dispatched `dev-build` on `127f10e` green and published
+    `0.5.4-dev.11` (Dev desktop asset set + `ebbtop-dev-version.txt`). The
+    first Windows store-publish run exposed a `>` in the new English
+    What's-new copy being parsed as `cmd.exe` redirection through the npm
+    `.cmd` shim (readback 777 of 786 chars, first diff at 305); reworded
+    the bullet without the metacharacter (787 chars, counts updated), and
+    the Windows store suite plus CI are green.
