@@ -752,6 +752,11 @@ strings! {
     ColWorkloadRssPct => ("RSS%", "RSS%", "RSS%"),
     ColIoRead => ("IO read", "IO 读", "IO 讀"),
     ColIoWrite => ("IO write", "IO 写", "IO 寫"),
+    // Process-table GPU columns (issue #143), appended after the IO pair.
+    // Canonical Latin tokens, like CPU%/MEM%: `GPU%` and `VRAM` are unit
+    // names, not prose, so translating them would only widen a fixed column.
+    ColGpuPct => ("GPU%", "GPU%", "GPU%"),
+    ColVram => ("VRAM", "VRAM", "VRAM"),
     // The tooltip (and AccessKit description) on both IO column headers. It has
     // to say three things a reader otherwise gets wrong: the counter is
     // block-layer bytes, it is what this process caused rather than what the
@@ -764,6 +769,22 @@ strings! {
         "Block-layer bytes per second this process caused: bytes it read from, or submitted to, the block layer. Not device throughput (one write to a mirrored or dm-stacked device is counted once here) and not syscall bytes (page-cache hits are not counted). An em dash means the rate is unavailable, not zero: the counter could not be read, the process was not yet sampled, or the counter reset.",
         "此进程引发的块层字节/秒：它从块层读取或提交给块层的字节。不是设备吞吐量（写入镜像或 dm 堆叠设备在此只计一次），也不是系统调用字节数（命中页缓存不计入）。显示为破折号表示该速率暂时无法取得，并非零：计数器无法读取、进程尚未采样，或计数器已重置。",
         "此行程引發的塊層位元組/秒：它從塊層讀取或提交給塊層的位元組。不是裝置吞吐量（寫入鏡像或 dm 堆疊裝置在此只計一次），也不是系統呼叫位元組數（命中頁快取不計入）。顯示為破折號表示該速率暫時無法取得，並非零：計數器無法讀取、行程尚未取樣，或計數器已重設。"
+    ),
+    // The two process-table GPU headers (issue #143). Both carry the limits
+    // a reader otherwise gets wrong: NVML only reports processes that were
+    // non-zero in the last ~1 s sample window, so a dash on a shown column is
+    // "no GPU use reported in the window", not zero use; the values are
+    // sampled, not additive across rows; and a forked process sharing a CUDA
+    // context can report the same VRAM as its parent. NVIDIA only.
+    GpuHover => (
+        "GPU SM utilization of the dominant device for this process. NVML reports only processes that were non-zero during the last ~1 s sample window, so a dash means no GPU use was reported for this row in the window, not that the process never uses the GPU. Values are sampled and are not additive across rows. NVIDIA only.",
+        "此进程主设备的 GPU SM 利用率。NVML 仅报告在最近约 1 秒采样窗口内非零的进程，因此破折号表示此行在该窗口内未报告 GPU 使用，而非该进程从不使用 GPU。数值是采样值，不能跨行相加。仅适用于 NVIDIA。",
+        "此行程主裝置的 GPU SM 利用率。NVML 僅報告在最近約 1 秒取樣視窗內非零的行程，因此破折號表示此行在該視窗內未回報 GPU 使用，而非該行程從不使用 GPU。數值是取樣值，不能跨行相加。僅適用於 NVIDIA。"
+    ),
+    VramHover => (
+        "VRAM used by this process, summed across devices. NVML reports only processes that were non-zero during the last ~1 s sample window, so a dash means no GPU use was reported for this row in the window, not that the process never uses the GPU. Values are sampled and are not additive across rows; a forked process sharing a CUDA context can report the same VRAM as its parent. NVIDIA only.",
+        "此进程使用的显存（所有设备之和）。NVML 仅报告在最近约 1 秒采样窗口内非零的进程，因此破折号表示此行在该窗口内未报告 GPU 使用，而非该进程从不使用 GPU。数值是采样值，不能跨行相加；与父进程共享 CUDA 上下文的分叉进程可能报告与父进程相同的显存。仅适用于 NVIDIA。",
+        "此行程使用的視訊記憶體（所有裝置之和）。NVML 僅報告在最近約 1 秒取樣視窗內非零的行程，因此破折號表示此行在該視窗內未回報 GPU 使用，而非該行程從不使用 GPU。數值是取樣值，不能跨行相加；與父行程共用 CUDA 上下文的分叉行程可能回報與父行程相同的視訊記憶體。僅適用於 NVIDIA。"
     ),
     // The roll-up's IO cells are a sum over the boundary's visible processes,
     // and only processes whose counters the kernel let us read contribute, so

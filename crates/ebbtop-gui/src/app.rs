@@ -316,7 +316,12 @@ fn move_selection(
 fn default_desc(key: SortKey) -> bool {
     matches!(
         key,
-        SortKey::Cpu | SortKey::Mem | SortKey::IoRead | SortKey::IoWrite
+        SortKey::Cpu
+            | SortKey::Mem
+            | SortKey::IoRead
+            | SortKey::IoWrite
+            | SortKey::Gpu
+            | SortKey::GpuVram
     )
 }
 
@@ -4580,6 +4585,21 @@ impl App {
                 let io_cols = !client::agent_lacks_io_rates(
                     st.metrics.as_ref().and_then(|m| m.agent_version.as_deref()),
                 );
+                // Issue #143: GPU columns need a 0.6.0+ agent (per-process
+                // GPU samples, field 11), a host reporting a GPU, and the
+                // wide layout — the same three-way shape as `io_cols`,
+                // plus the non-empty `gpus` check so a GPU-less host shows
+                // no permanent dash column. An unreadable version is
+                // unknown, not old, and keeps them, as with `io_cols`.
+                let gpu_cols = !narrow
+                    && !client::agent_lacks_gpu_procs(
+                        st.metrics.as_ref().and_then(|m| m.agent_version.as_deref()),
+                    )
+                    && st
+                        .metrics
+                        .as_ref()
+                        .and_then(|m| m.gpus.as_ref())
+                        .is_some_and(|g| !g.is_empty());
                 let mut tb = TableBuilder::new(ui)
                     .id_salt(("proc-table", m.id))
                     .striped(true)
@@ -4602,6 +4622,10 @@ impl App {
                         tb = tb.column(Column::exact(72.0));
                         tb = tb.column(Column::exact(72.0));
                     }
+                    if gpu_cols {
+                        tb = tb.column(Column::exact(64.0));
+                        tb = tb.column(Column::exact(72.0));
+                    }
                     tb = tb.column(Column::exact(120.0).clip(true));
                 }
                 let mut cols: Vec<(&str, SortKey)> = vec![
@@ -4621,6 +4645,10 @@ impl App {
                     if io_cols {
                         cols.push((l10n::text(loc, Key::ColIoRead), SortKey::IoRead));
                         cols.push((l10n::text(loc, Key::ColIoWrite), SortKey::IoWrite));
+                    }
+                    if gpu_cols {
+                        cols.push((l10n::text(loc, Key::ColGpuPct), SortKey::Gpu));
+                        cols.push((l10n::text(loc, Key::ColVram), SortKey::GpuVram));
                     }
                     // Same rule as the Workloads pane: the column is a sort header
                     // now, not display only.
@@ -4671,6 +4699,10 @@ impl App {
                                 let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if matches!(*key, SortKey::IoRead | SortKey::IoWrite) {
                                     resp = resp.on_hover_text(l10n::text(loc, Key::IoRateHover));
+                                } else if *key == SortKey::Gpu {
+                                    resp = resp.on_hover_text(l10n::text(loc, Key::GpuHover));
+                                } else if *key == SortKey::GpuVram {
+                                    resp = resp.on_hover_text(l10n::text(loc, Key::VramHover));
                                 }
                                 if resp.clicked() {
                                     sort = if on {
@@ -4799,6 +4831,29 @@ impl App {
                                         ui.add(
                                             egui::Label::new(mono(
                                                 view::io_rate(r.io_write_bps),
+                                                w::dim(),
+                                            ))
+                                            .selectable(false),
+                                        );
+                                    });
+                                }
+                                if gpu_cols {
+                                    // Dominant-device SM (one decimal) and
+                                    // summed VRAM; `view` renders `–` when no
+                                    // sample reports one (empty `gpu` vec).
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(mono(
+                                                view::gpu_sm_cell(&r.gpu),
+                                                w::dim(),
+                                            ))
+                                            .selectable(false),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(mono(
+                                                view::gpu_vram_cell(&r.gpu),
                                                 w::dim(),
                                             ))
                                             .selectable(false),
@@ -7708,7 +7763,7 @@ mod tests {
     use super::*;
     use ebbtop_core::client::Event;
     use ebbtop_core::wire::{
-        DiskInfo, DiskIo, GpuMetrics, Metrics, NetworkInfo, Process, Processes,
+        DiskInfo, DiskIo, GpuMetrics, Metrics, NetworkInfo, Process, ProcessGpu, Processes,
     };
 
     mod a11y;
@@ -7814,7 +7869,10 @@ mod tests {
                             written_bytes: k * 1_000_000,
                         }],
                         cpu_model: Some("Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz".into()),
-                        agent_version: Some("0.2.8".into()),
+                        // 0.6.0 is the first agent serving per-process GPU
+                        // samples (field 11), so the fixture shows the
+                        // GPU% / VRAM columns instead of gating them off.
+                        agent_version: Some("0.6.0".into()),
                         boot_nonce: Some("00112233445566778899aabbccddeeff".into()),
                         arch: Some("x86_64".into()),
                     },
@@ -7853,8 +7911,37 @@ mod tests {
             cgroup: String::new(),
             io_read_bps: None,
             io_write_bps: None,
-            gpu: Vec::new(),
+            gpu: vec![ProcessGpu {
+                device_index: 0,
+                sm_pct: Some(62.3),
+                mem_pct: Some(41.0),
+                vram_bytes: Some(1536 << 20),
+            }],
         });
+        // Two of the 400 generic rows carry GPU samples, so the GPU% / VRAM
+        // columns render values (and the rest render `–`): pid 1 on one device,
+        // pid 2 on two devices, where the dominant SM is the second device
+        // and VRAM is the sum across both.
+        rows[0].gpu = vec![ProcessGpu {
+            device_index: 0,
+            sm_pct: Some(37.5),
+            mem_pct: Some(25.0),
+            vram_bytes: Some(512 << 20),
+        }];
+        rows[1].gpu = vec![
+            ProcessGpu {
+                device_index: 0,
+                sm_pct: Some(12.0),
+                mem_pct: Some(10.0),
+                vram_bytes: Some(256 << 20),
+            },
+            ProcessGpu {
+                device_index: 1,
+                sm_pct: Some(45.0),
+                mem_pct: Some(20.0),
+                vram_bytes: Some(128 << 20),
+            },
+        ];
         s.apply(
             Event::Processes {
                 p: Processes {
@@ -7944,7 +8031,7 @@ mod tests {
             io_write_bps: None,
             gpu: Vec::new(),
         };
-        let rows = vec![
+        let mut rows = vec![
             mk(1, "systemd", "root", 16 << 20, 0.2, "/init.scope".into()),
             mk(
                 2730,
@@ -8018,6 +8105,30 @@ mod tests {
                 0.8,
                 format!("{base}/home-gw.service"),
             ),
+        ];
+        // Two rows carry GPU samples (issue #143) so the Store shots show
+        // values in the GPU% / VRAM columns, not only dashes: the
+        // highest-CPU row on one device, and one row on two devices
+        // (dominant SM on the second, VRAM summed across both).
+        rows[4].gpu = vec![ProcessGpu {
+            device_index: 0,
+            sm_pct: Some(48.6),
+            mem_pct: Some(35.0),
+            vram_bytes: Some(768 << 20),
+        }];
+        rows[8].gpu = vec![
+            ProcessGpu {
+                device_index: 0,
+                sm_pct: Some(9.4),
+                mem_pct: Some(5.0),
+                vram_bytes: Some(128 << 20),
+            },
+            ProcessGpu {
+                device_index: 1,
+                sm_pct: Some(23.1),
+                mem_pct: Some(12.0),
+                vram_bytes: Some(256 << 20),
+            },
         ];
         let shared = app.shared();
         let mut s = shared.lock().unwrap();
@@ -8450,9 +8561,11 @@ mod tests {
             "collapsed gpu title missing"
         );
         // The header line itself carries the model (stays visible collapsed),
-        // so the body is what has to disappear: per-GPU row label and VRAM.
+        // so the body is what has to disappear: per-GPU row label and the
+        // VRAM meter line (the process table's VRAM column, issue #143,
+        // is a different surface and stays).
         assert!(
-            !t.iter().any(|x| x.contains("VRAM")),
+            !t.iter().any(|x| x.starts_with("VRAM:")),
             "gpu content should be hidden: {t:?}"
         );
         assert!(
@@ -8508,9 +8621,11 @@ mod tests {
             h.starts_with("> gpu"),
             "collapsed header keeps the > glyph: {h:?}"
         );
-        // The body really is hidden (the model in the header is all that is left).
+        // The body really is hidden (the model in the header is all that is
+        // left): the VRAM meter line is gone, even though the process table's
+        // new VRAM column (issue #143) still shows its own header.
         assert!(
-            !t.iter().any(|x| x.contains("VRAM")),
+            !t.iter().any(|x| x.starts_with("VRAM:")),
             "collapsed gpu body leaked: {t:?}"
         );
         // Expanded: the header keeps the same model.
@@ -9664,7 +9779,7 @@ mod tests {
     #[test]
     fn settings_shows_the_configured_hosts_agent_version() {
         let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
-        fake_state(&app, client::now_ms()); // fixture reports agent 0.2.8
+        fake_state(&app, client::now_ms()); // fixture reports agent 0.6.0
         app.settings_open = true;
         app.settings_tab = SettingsTab::Connection;
         let t = render(&mut app, 960.0, 1000.0);
@@ -9673,7 +9788,7 @@ mod tests {
             "no agent version row: {t:?}"
         );
         assert!(
-            t.iter().any(|x| x.contains("v0.2.8")),
+            t.iter().any(|x| x.contains("v0.6.0")),
             "configured host version missing: {t:?}"
         );
     }
@@ -9683,17 +9798,17 @@ mod tests {
         // Acceptance: a configured host shows its agent version in Settings
         // and in the source entry, without running discovery.
         let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
-        fake_state(&app, client::now_ms()); // fixture reports agent 0.2.8
+        fake_state(&app, client::now_ms()); // fixture reports agent 0.6.0
         // The status bar behind the window already carries one run, so the
         // row is measured as the delta the Sources tab adds.
         let closed = render(&mut app, 960.0, 1000.0)
             .iter()
-            .filter(|x| x.contains("v0.2.8"))
+            .filter(|x| x.contains("v0.6.0"))
             .count();
         app.settings_open = true;
         app.settings_tab = SettingsTab::Sources;
         let t = render(&mut app, 960.0, 1000.0);
-        let open = t.iter().filter(|x| x.contains("v0.2.8")).count();
+        let open = t.iter().filter(|x| x.contains("v0.6.0")).count();
         assert_eq!(
             open,
             closed + 1,
@@ -9728,7 +9843,7 @@ mod tests {
             .collect();
         let chip = rects
             .iter()
-            .find(|(s, _)| s == "v0.2.8")
+            .find(|(s, _)| s == "v0.6.0")
             .unwrap_or_else(|| panic!("no version chip: {:?}", texts(&shapes)))
             .1;
         for label in ["Test", "Remove"] {
@@ -9844,6 +9959,15 @@ mod tests {
     fn settings_flags_an_outdated_agent_and_names_the_upgrade_command() {
         let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
+        // The fixture is a current agent now (0.6.0, issue #143); pin an
+        // old agent explicitly, as the notice is about the version.
+        app.shared()
+            .lock()
+            .unwrap()
+            .metrics
+            .as_mut()
+            .unwrap()
+            .agent_version = Some("0.2.8".into());
         app.settings_open = true;
         app.settings_tab = SettingsTab::Connection;
         let t = render(&mut app, 1200.0, 1000.0);
@@ -9861,6 +9985,14 @@ mod tests {
     fn dismiss_hides_the_outdated_agent_notice() {
         let mut app = App::with(two_source_cfg(), Some("t".into()), TokenSource::Env, None);
         fake_state(&app, client::now_ms());
+        // Pin an old agent explicitly (see the previous test).
+        app.shared()
+            .lock()
+            .unwrap()
+            .metrics
+            .as_mut()
+            .unwrap()
+            .agent_version = Some("0.2.8".into());
         app.settings_open = true;
         app.settings_tab = SettingsTab::Connection;
         let ctx = egui::Context::default();
@@ -14996,6 +15128,479 @@ mod tests {
             },
             now,
         );
+    }
+
+    /// A `Metrics` + `Processes` fixture for the GPU columns (issue #143):
+    /// the version and the `gpus` list are stated separately from the row
+    /// GPU samples, because the three gates read different fields.
+    fn gpu_state(
+        app: &App,
+        now: u64,
+        version: Option<&str>,
+        gpus: Option<Vec<GpuMetrics>>,
+        rows: Vec<Process>,
+    ) {
+        let shared = app.shared();
+        let mut s = shared.lock().unwrap();
+        s.apply(Event::Connected, now);
+        s.apply(
+            Event::Metrics {
+                m: Metrics {
+                    sampled_at_ms: now,
+                    cpu_total: 10.0,
+                    cpu_per_core: vec![10.0; 4],
+                    mem_total: 4 << 30,
+                    mem_used: 2 << 30,
+                    swap_total: 0,
+                    swap_used: 0,
+                    hostname: "demo-host".into(),
+                    cpu_temp_c: None,
+                    disks: vec![],
+                    networks: vec![],
+                    gpus,
+                    load_avg: None,
+                    uptime_s: None,
+                    disk_io: vec![],
+                    cpu_model: None,
+                    agent_version: version.map(str::to_string),
+                    boot_nonce: None,
+                    arch: None,
+                },
+                recv_ms: now,
+            },
+            now,
+        );
+        s.apply(
+            Event::Processes {
+                p: Processes {
+                    process_count: rows.len() as u64,
+                    rows,
+                    sampled_at_ms: now,
+                },
+                recv_ms: now,
+            },
+            now,
+        );
+    }
+
+    fn gpu_row(pid: u32, cpu: f32, gpu: Vec<ProcessGpu>) -> Process {
+        Process {
+            pid,
+            name: format!("gpu-row-{pid}"),
+            cpu_usage: cpu,
+            mem_bytes: 1 << 20,
+            user: "svc-user".into(),
+            state: "Sleeping".into(),
+            start_time_ms: 1_700_000_000_000 + pid as u64,
+            cgroup: String::new(),
+            io_read_bps: None,
+            io_write_bps: None,
+            gpu,
+        }
+    }
+
+    fn one_gpu(device: u32, sm: Option<f32>, vram: Option<u64>) -> Vec<ProcessGpu> {
+        vec![ProcessGpu {
+            device_index: device,
+            sm_pct: sm,
+            mem_pct: None,
+            vram_bytes: vram,
+        }]
+    }
+
+    fn gpu_header_names(f: &crate::app::tests::a11y::Frame, loc: Locale) -> Vec<String> {
+        use crate::l10n;
+        let g = l10n::text(loc, Key::ColGpuPct);
+        let v = l10n::text(loc, Key::ColVram);
+        // Headers are clickable Labels; the GPU panel's VRAM meter is a
+        // non-clickable node whose value also starts with `VRAM`.
+        f.nodes
+            .iter()
+            .filter(|n| n.click && n.role == egui::Role::Label)
+            .filter_map(|n| n.name())
+            .filter(|n| n.starts_with(g) || n.starts_with(v))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn gpu_gpu() -> Vec<GpuMetrics> {
+        vec![GpuMetrics {
+            name: "NVIDIA GeForce GTX 1650".into(),
+            utilization_gpu_pct: 37,
+            mem_used_bytes: 1 << 30,
+            mem_total_bytes: 4 << 30,
+            temperature_c: Some(56.0),
+            index: 0,
+        }]
+    }
+
+    /// Issue #143: an agent predating per-process GPU samples (0.6.0) gets
+    /// no GPU columns, even when the host reports a GPU and rows carry
+    /// samples; the gating version shows them.
+    #[test]
+    fn gpu_columns_hidden_for_an_old_agent() {
+        use crate::app::tests::a11y::Walk;
+        for (version, want) in [("0.5.9", false), ("0.6.0", true)] {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            let now = client::now_ms();
+            gpu_state(
+                &app,
+                now,
+                Some(version),
+                Some(gpu_gpu()),
+                vec![gpu_row(1, 1.0, one_gpu(0, Some(42.5), Some(1536)))],
+            );
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            let headers = gpu_header_names(&f, Locale::English);
+            assert_eq!(
+                headers.len(),
+                if want { 2 } else { 0 },
+                "{version}: GPU headers must be {}: {:?}",
+                if want { "shown" } else { "hidden" },
+                f.tree_text()
+            );
+        }
+    }
+
+    /// Issue #143: a host reporting no GPU (absent or empty `gpus`) gets no
+    /// GPU columns at the gating version; a non-empty list shows them.
+    #[test]
+    fn gpu_columns_hidden_when_the_host_reports_no_gpu() {
+        use crate::app::tests::a11y::Walk;
+        for (label, gpus, want) in [
+            ("none", None, false),
+            ("empty", Some(vec![]), false),
+            ("present", Some(gpu_gpu()), true),
+        ] {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            let now = client::now_ms();
+            gpu_state(
+                &app,
+                now,
+                Some("0.6.0"),
+                gpus,
+                vec![gpu_row(1, 1.0, one_gpu(0, Some(42.5), Some(1536)))],
+            );
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            assert_eq!(
+                gpu_header_names(&f, Locale::English).len(),
+                if want { 2 } else { 0 },
+                "{label}: GPU headers must be {}: {:?}",
+                if want { "shown" } else { "hidden" },
+                f.tree_text()
+            );
+        }
+    }
+
+    /// Issue #143: the narrow layout (< 640 px) keeps the pre-GPU columns;
+    /// 480x420 is unchanged. The wide layout shows both columns.
+    #[test]
+    fn gpu_columns_hidden_at_narrow() {
+        use crate::app::tests::a11y::Walk;
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        let now = client::now_ms();
+        fake_state(&app, now); // 0.6.0 + gpus + GPU rows
+        let mut w = Walk::new();
+        let narrow = w.settle(&mut app, (480.0, 420.0));
+        assert!(
+            gpu_header_names(&narrow, Locale::English).is_empty(),
+            "480x420 must keep the pre-#143 columns: {:?}",
+            narrow.tree_text()
+        );
+        let wide = w.settle(&mut app, (1200.0, 1000.0));
+        assert_eq!(
+            gpu_header_names(&wide, Locale::English).len(),
+            2,
+            "the wide layout must show both GPU headers: {:?}",
+            wide.tree_text()
+        );
+    }
+
+    /// Issue #143: shown otherwise — dominant SM at one decimal, summed
+    /// VRAM via the bytes formatter, and `–` for a row with no sample.
+    #[test]
+    fn gpu_columns_show_values_and_a_dash_for_absent_rows() {
+        use crate::app::tests::a11y::Walk;
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        let now = client::now_ms();
+        gpu_state(
+            &app,
+            now,
+            Some("0.6.0"),
+            Some(gpu_gpu()),
+            vec![
+                // Dominant SM is the second device; VRAM sums both.
+                gpu_row(
+                    1,
+                    1.0,
+                    vec![
+                        ProcessGpu {
+                            device_index: 0,
+                            sm_pct: Some(12.0),
+                            mem_pct: None,
+                            vram_bytes: Some(1024),
+                        },
+                        ProcessGpu {
+                            device_index: 1,
+                            sm_pct: Some(42.5),
+                            mem_pct: None,
+                            vram_bytes: Some(512),
+                        },
+                    ],
+                ),
+                gpu_row(2, 0.5, Vec::new()),
+            ],
+        );
+        let mut w = Walk::new();
+        let f = w.settle(&mut app, (1200.0, 1000.0));
+        assert_eq!(
+            gpu_header_names(&f, Locale::English).len(),
+            2,
+            "{:?}",
+            f.tree_text()
+        );
+        assert!(
+            f.texts.iter().any(|t| t == "42.5%"),
+            "dominant SM: {:?}",
+            f.texts
+        );
+        assert!(
+            f.texts.iter().any(|t| t == "1.5 KiB"),
+            "summed VRAM: {:?}",
+            f.texts
+        );
+        assert!(
+            f.texts.iter().any(|t| t == "—"),
+            "absent row must read –: {:?}",
+            f.texts
+        );
+    }
+
+    /// Issue #143: both headers carry their hover explanations in every
+    /// locale, from the AccessKit description a screen reader announces.
+    #[test]
+    fn gpu_headers_carry_their_explanations_in_every_locale() {
+        use crate::app::tests::a11y::Walk;
+        use crate::l10n::{self, Key, Locale};
+        for loc in Locale::ALL {
+            let mut app = App::with(
+                Config {
+                    language: loc.id().to_string(),
+                    ..Config::default()
+                },
+                Some("t".into()),
+                TokenSource::Env,
+                None,
+            );
+            app.onboard = None;
+            let now = client::now_ms();
+            gpu_state(
+                &app,
+                now,
+                Some("0.6.0"),
+                Some(gpu_gpu()),
+                vec![gpu_row(1, 1.0, one_gpu(0, Some(42.5), Some(1536)))],
+            );
+            let mut w = Walk::new();
+            let f = w.settle(&mut app, (1200.0, 1000.0));
+            let g = l10n::text(loc, Key::ColGpuPct);
+            let v = l10n::text(loc, Key::ColVram);
+            let mut described: Vec<String> = Vec::new();
+            for n in &f.nodes {
+                if !n.click || n.role != egui::Role::Label {
+                    continue;
+                }
+                let Some(name) = n.name() else { continue };
+                if name.starts_with(g) || name.starts_with(v) {
+                    described.push(n.description.clone().unwrap_or_default());
+                }
+            }
+            assert_eq!(
+                described
+                    .iter()
+                    .filter(|d| *d == l10n::text(loc, Key::GpuHover))
+                    .count(),
+                1,
+                "{loc}: the GPU% header must carry GpuHover: {:?}",
+                f.tree_text()
+            );
+            assert_eq!(
+                described
+                    .iter()
+                    .filter(|d| *d == l10n::text(loc, Key::VramHover))
+                    .count(),
+                1,
+                "{loc}: the VRAM header must carry VramHover: {:?}",
+                f.tree_text()
+            );
+            assert_eq!(
+                described.len(),
+                2,
+                "{loc}: exactly two GPU headers: {:?}",
+                f.tree_text()
+            );
+        }
+    }
+
+    /// Issue #143: both keys sort high-first by default, with absent rows
+    /// last, and the header glyph follows the active key. Keyboard path, as
+    /// for the other header sorts (Space on a focused header).
+    #[test]
+    fn gpu_headers_sort_high_first_with_absent_rows_last() {
+        use crate::app::tests::a11y::Walk;
+        let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+        app.onboard = None;
+        let now = client::now_ms();
+        gpu_state(
+            &app,
+            now,
+            Some("0.6.0"),
+            Some(gpu_gpu()),
+            vec![
+                gpu_row(1, 1.0, one_gpu(0, Some(5.0), Some(10))),
+                gpu_row(2, 1.0, Vec::new()),
+                gpu_row(3, 1.0, one_gpu(0, Some(50.0), Some(20))),
+            ],
+        );
+        let mut w = Walk::new();
+        w.settle(&mut app, (1200.0, 1000.0));
+        let row_order = |f: &crate::app::tests::a11y::Frame| -> Vec<String> {
+            let mut named: Vec<(String, egui::Rect)> = text_rects(&f.shapes)
+                .into_iter()
+                .filter(|(s, _)| s.starts_with("gpu-row-"))
+                .collect();
+            named.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+            named.into_iter().map(|(s, _)| s).collect()
+        };
+        let space = || egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        // GPU%: 50 (pid 3) first, then 5 (pid 1), absent (pid 2) last.
+        let (_, f) = w
+            .focus_matching(&mut app, (1200.0, 1000.0), 60, |n| {
+                n.name() == Some("GPU%") && n.click
+            })
+            .expect("the GPU% header must be Tab-reachable");
+        assert!(
+            f.focus().is_some_and(|n| n.name() == Some("GPU%")),
+            "focus must land on GPU%"
+        );
+        w.frame(&mut app, (1200.0, 1000.0), vec![space()]);
+        let after = w.frame(&mut app, (1200.0, 1000.0), vec![]);
+        assert_eq!(
+            proc_sort_preset(&module_of(&app.cfg, store::ModuleKind::ProcessTable)),
+            (SortKey::Gpu, true),
+            "GPU% must default to high-first"
+        );
+        assert!(
+            after.texts.iter().any(|t| t == "GPU%▼"),
+            "the glyph must follow GPU%: {:?}",
+            after.texts
+        );
+        assert_eq!(
+            row_order(&after),
+            ["gpu-row-3", "gpu-row-1", "gpu-row-2"],
+            "GPU% desc: highest first, absent last"
+        );
+        // VRAM: 20, 10, absent — same order here, high-first.
+        let (_, f) = w
+            .focus_matching(&mut app, (1200.0, 1000.0), 60, |n| {
+                n.name() == Some("VRAM") && n.click
+            })
+            .expect("the VRAM header must be Tab-reachable");
+        assert!(
+            f.focus().is_some_and(|n| n.name() == Some("VRAM")),
+            "focus must land on VRAM"
+        );
+        w.frame(&mut app, (1200.0, 1000.0), vec![space()]);
+        let after = w.frame(&mut app, (1200.0, 1000.0), vec![]);
+        assert_eq!(
+            proc_sort_preset(&module_of(&app.cfg, store::ModuleKind::ProcessTable)),
+            (SortKey::GpuVram, true),
+            "VRAM must default to high-first"
+        );
+        assert!(
+            after.texts.iter().any(|t| t == "VRAM▼"),
+            "the glyph must follow VRAM: {:?}",
+            after.texts
+        );
+        assert_eq!(
+            row_order(&after),
+            ["gpu-row-3", "gpu-row-1", "gpu-row-2"],
+            "VRAM desc: highest first, absent last"
+        );
+        // Second activation on the active VRAM header reverses, absent last.
+        let (_, f) = w
+            .focus_matching(&mut app, (1200.0, 1000.0), 60, |n| {
+                n.name() == Some("VRAM▼") && n.click
+            })
+            .expect("the active VRAM header must stay Tab-reachable");
+        assert!(
+            f.focus().is_some_and(|n| n.name() == Some("VRAM▼")),
+            "focus must land on VRAM▼"
+        );
+        w.frame(&mut app, (1200.0, 1000.0), vec![space()]);
+        let after = w.frame(&mut app, (1200.0, 1000.0), vec![]);
+        assert_eq!(
+            proc_sort_preset(&module_of(&app.cfg, store::ModuleKind::ProcessTable)),
+            (SortKey::GpuVram, false),
+            "a second activation must reverse VRAM"
+        );
+        assert_eq!(
+            row_order(&after),
+            ["gpu-row-1", "gpu-row-3", "gpu-row-2"],
+            "VRAM asc: lowest first, absent still last"
+        );
+    }
+
+    /// Issue #143: at 960 and 1366 px wide the new columns do not clip the
+    /// workload column that follows them, and the row names stay readable.
+    #[test]
+    fn gpu_columns_do_not_clip_at_960_or_1366() {
+        use crate::app::tests::a11y::Walk;
+        for (w_px, h) in [(960.0, 1000.0), (1366.0, 768.0)] {
+            let mut app = App::with(Config::default(), Some("t".into()), TokenSource::Env, None);
+            app.onboard = None;
+            let now = client::now_ms();
+            fake_state(&app, now);
+            let mut walk = Walk::new();
+            let f = walk.settle(&mut app, (w_px, h));
+            assert_eq!(
+                gpu_header_names(&f, Locale::English).len(),
+                2,
+                "{w_px}x{h}: GPU headers must show: {:?}",
+                f.tree_text()
+            );
+            assert!(
+                f.texts.iter().any(|t| t == "62.3%"),
+                "{w_px}x{h}: hottest row GPU% must be visible: {:?}",
+                f.texts
+            );
+            assert!(
+                f.visible_texts()
+                    .iter()
+                    .all(|(r, _)| r.right() <= w_px + 1.0),
+                "{w_px}x{h}: a visible text run sticks out of the window"
+            );
+            // The GPU header itself must be in the visible set, not only in
+            // the painted texts (a column painted under the clip is hidden).
+            assert!(
+                f.visible_texts()
+                    .iter()
+                    .any(|(_, txt)| txt == "GPU%" || txt == "VRAM"),
+                "{w_px}x{h}: GPU headers must be visible, not clipped"
+            );
+        }
     }
 
     /// Both IO columns of both tables, from the AccessKit tree the client

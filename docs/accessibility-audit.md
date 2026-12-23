@@ -88,10 +88,14 @@ filter fields, their distinct node ids, the 24 px height and the duplicate
 rows/header, and `a11y_modules_pane_fits_the_minimum_window_and_200_percent_zoom`
 still requires every input in the pane to carry a real name. The default-list
 census re-derived on this candidate is 7 unnamed stops (all the Window node) in
-400 presses, wrap at press 52, 52 stops per cycle, `row_stops == 0`.
+400 presses, wrap at press 54, 54 stops per cycle, `row_stops == 0`. The
+previous candidate's census (7 unnamed, wrap at press 52, 52 stops per
+cycle) is historical: issue #143 added the two named `GPU%` and `VRAM`
+header stops, so the cycle lengthened by two while the unnamed count held
+(400 / 54 = 7 remainder 22).
 
 Documented tab order (measured by walking this candidate at 960x1000 with no
-selection; one cycle is 52 stops): `Settings`, `Spikes`, `Dense`, `5m`, `60s`,
+selection; one cycle is 54 stops): `Settings`, `Spikes`, `Dense`, `5m`, `60s`,
 then the resource zone in list order — each module's pane title followed by that
 module's `Actions` menu (`v cpu · Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz`,
 `Actions`, `v gpu · GeForce GTX 1650`, `Actions`, `v mem`, `Actions`, `v net`,
@@ -101,14 +105,15 @@ splitter (named `Top height` since A-2; keyboard operation is A-8), `v
 workloads` (its hover text and AccessKit description explain the RSS-sum
 accounting), its `Actions` menu, that pane's sort headers (the two memory headers
 carry the same explanation), the workload rows, `v proc`, its `Actions` menu, the
-filter field, the process table's sort headers and every visible process row,
+filter field, the process table's sort headers (including the `GPU%` and
+`VRAM` headers added by issue #143) and every visible process row,
 then the egui Window node (the one anonymous stop per cycle) before the order
 wraps back to `Settings`. `Spikes` is
 visible at 960 px and hidden below 720 px (`a11y.rs`). The disk picker
 (`ComboBox`, per-volume) only appears when the host reports more than one
 volume, so the one-disk fixture never renders it.
 
-The census test pins the numbers rather than this list: 52 stops per cycle, one
+The census test pins the numbers rather than this list: 54 stops per cycle, one
 anonymous node per cycle, and `Kill` at index 21 once a row is selected.
 
 With a selection the detail pane appears before the workloads pane, so in the
@@ -183,14 +188,18 @@ cargo test -p ebbtop-gui --locked a11y_zoom_paints_no_overlapping_text_and_keeps
 ```
 
 ```
-zoom census (visible, clipped): [(1.0, (175, 3)), (1.5, (80, 12)), (2.0, (63, 18))]
+zoom census (visible, clipped): [(1.0, (195, 3)), (1.5, (82, 12)), (2.0, (63, 18))]
 ```
 
 | Zoom | Visible text runs | Fully clipped | Overlapping |
 |---|---|---|---|
-| 100 % | 175 | 3 | 0 |
-| 150 % | 80 | 12 | 0 |
+| 100 % | 195 | 3 | 0 |
+| 150 % | 82 | 12 | 0 |
 | 200 % | 63 | 18 | 0 |
+
+The previous candidate measured 177 / 80 at 100 % / 150 % (historical):
+issue #143's two GPU headers and their row values add 18 visible runs at
+100 % only (the higher zooms clip the table rows).
 
 The census is pinned exactly in that test (`Frame::text_census`), so a layout
 change that moves these numbers must update the table.
@@ -624,7 +633,8 @@ blanket compliance claim would go beyond what is proven.
    modules added six named stops (five `Actions` menus and `Add module`) and
    no anonymous one, so the census fell by one cycle rather than rising; the
    process-zone kinds add two named `Actions` menus (`workloads`, `proc`) and
-   no anonymous one, so this candidate's cycle is 52 stops.
+   no anonymous one, so this candidate's cycle is 54 stops (52 in the
+   previous candidate, before the two GPU header stops of issue #143).
 2. **Painted gauges** (A-1, issue #71): **done.** Each meter/bar attaches a
    named Label node (`paint_accesskit_label`);
    `a11y_painted_metrics_are_in_the_tree` asserts every painted string is

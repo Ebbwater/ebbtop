@@ -95,6 +95,7 @@ the read-only scope do not make an unauthenticated listener acceptable.
 | Per-disk throughput (`disk_io`) | **unavailable** — empty, Linux-only in this release |
 | CPU / disk temperature | **unavailable** — `null`. The Windows sensor list is one WMI thermal zone labelled `Computer`, not a CPU sensor |
 | GPU utilisation / VRAM | **unavailable** — the `gpu` feature is off for Windows (see below) |
+| Per-process GPU (`GPU%` / `VRAM` columns) | **unavailable** — the columns are NVIDIA-only (NVML); Windows reports no per-process GPU samples, so the process table shows no GPU columns there |
 | cgroups | **unavailable** — no cgroups on Windows; the field is empty |
 | Process logs (journald) | **unsupported**: an explicit "not available on this host" notice, not an error |
 | Terminate a process (`kill`) | **refused**: "kill unsupported on this platform" |

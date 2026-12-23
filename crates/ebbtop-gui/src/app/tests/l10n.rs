@@ -75,6 +75,8 @@ const UNTRANSLATED_BY_DESIGN: &[Key] = &[
     Key::ColState,
     Key::ColCpuPct,
     Key::ColMemPct,
+    Key::ColGpuPct,
+    Key::ColVram,
     Key::ColWorkloadRss,
     Key::ColWorkloadRssPct,
 ];
