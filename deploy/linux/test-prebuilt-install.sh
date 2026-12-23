@@ -583,8 +583,11 @@ case_source_parity() {
 
   [[ "$snap_base" == "$snap_cand" ]] \
     || fail "$name" "installed layout differs from base: $(diff -u <(printf '%s\n' "$snap_base") <(printf '%s\n' "$snap_cand") | head -30)"
-  diff -u <(sed -E 's/[0-9a-f]{64}/<token>/g; s#repo-(base|cand)#<repo>#g; s#home-parity-(base|cand)#<home>#g' "$base_out") \
-          <(sed -E 's/[0-9a-f]{64}/<token>/g; s#repo-(base|cand)#<repo>#g; s#home-parity-(base|cand)#<home>#g' "$cand_out") \
+  # The WS1 GPU driver/library note is a deliberate addition to the checkout
+  # installer after the pinned base commit; mask that one host-dependent line
+  # so everything else is compared byte-for-byte on hosts with or without NVML.
+  diff -u <(sed -E 's/[0-9a-f]{64}/<token>/g; s#repo-(base|cand)#<repo>#g; s#home-parity-(base|cand)#<home>#g; /^gpu: /d' "$base_out") \
+          <(sed -E 's/[0-9a-f]{64}/<token>/g; s#repo-(base|cand)#<repo>#g; s#home-parity-(base|cand)#<home>#g; /^gpu: /d' "$cand_out") \
     || fail "$name" "installer output differs from base"
   local cargo_args; cargo_args="$(sort -u "$STATE/cargo.log")"
   # The candidate is expected to name the podman db feature explicitly: the
