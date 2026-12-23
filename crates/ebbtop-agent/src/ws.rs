@@ -338,17 +338,29 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, scope: AuthScope)
                 cache.processes_vec.clear();
                 cache
                     .processes_vec
-                    .extend(payload.top_processes.into_iter().map(|p| pb::Process {
-                        pid: p.pid,
-                        name: p.name,
-                        cpu_usage: p.cpu_usage,
-                        mem_bytes: p.mem_bytes,
-                        user: p.user,
-                        state: p.state,
-                        start_time_ms: p.start_time_ms,
-                        cgroup: p.cgroup,
-                        io_read_bps: p.io_read_bps,
-                        io_write_bps: p.io_write_bps,
+                    .extend(payload.top_processes.into_iter().map(|p| {
+                        pb::Process {
+                            pid: p.pid,
+                            name: p.name,
+                            cpu_usage: p.cpu_usage,
+                            mem_bytes: p.mem_bytes,
+                            user: p.user,
+                            state: p.state,
+                            start_time_ms: p.start_time_ms,
+                            cgroup: p.cgroup,
+                            io_read_bps: p.io_read_bps,
+                            io_write_bps: p.io_write_bps,
+                            gpu: p
+                                .gpu
+                                .into_iter()
+                                .map(|g| pb::ProcessGpu {
+                                    device_index: g.device_index,
+                                    sm_pct: g.sm_pct,
+                                    mem_pct: g.mem_pct,
+                                    vram_bytes: g.vram_bytes,
+                                })
+                                .collect(),
+                        }
                     }));
 
                 // Move the populated Vec into the proto, encode, then move it
@@ -502,17 +514,29 @@ mod tests {
         cache.processes_vec.clear();
         cache
             .processes_vec
-            .extend(processes.top_processes.into_iter().map(|p| pb::Process {
-                pid: p.pid,
-                name: p.name,
-                cpu_usage: p.cpu_usage,
-                mem_bytes: p.mem_bytes,
-                user: p.user,
-                state: p.state,
-                start_time_ms: p.start_time_ms,
-                cgroup: p.cgroup,
-                io_read_bps: p.io_read_bps,
-                io_write_bps: p.io_write_bps,
+            .extend(processes.top_processes.into_iter().map(|p| {
+                pb::Process {
+                    pid: p.pid,
+                    name: p.name,
+                    cpu_usage: p.cpu_usage,
+                    mem_bytes: p.mem_bytes,
+                    user: p.user,
+                    state: p.state,
+                    start_time_ms: p.start_time_ms,
+                    cgroup: p.cgroup,
+                    io_read_bps: p.io_read_bps,
+                    io_write_bps: p.io_write_bps,
+                    gpu: p
+                        .gpu
+                        .into_iter()
+                        .map(|g| pb::ProcessGpu {
+                            device_index: g.device_index,
+                            sm_pct: g.sm_pct,
+                            mem_pct: g.mem_pct,
+                            vram_bytes: g.vram_bytes,
+                        })
+                        .collect(),
+                }
             }));
 
         // Create the protobuf message

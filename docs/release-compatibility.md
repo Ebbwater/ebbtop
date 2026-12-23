@@ -34,6 +34,12 @@ that succeeds on the legacy carrier reports that carrier
 (`TokenCarrier::LegacyQuery` in `ebbtop_core::client`), so the GUI can
 nag from evidence rather than from a guessed peer version.
 
+**Per-process GPU (`Process` field 11, 0.6.0):** an additive optional
+message field — old clients ignore it, old agents leave the column
+hidden by the `agent_lacks_gpu_procs` version gate, and no carrier
+changes. A 0.6.0 agent against an old client therefore still works, as
+does an old agent against a 0.6.0 client (empty `gpu` vec).
+
 ## The overlap rule
 
 **Any auth or wire carrier change requires dual support on both ends

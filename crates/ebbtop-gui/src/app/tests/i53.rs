@@ -275,6 +275,7 @@ fn apply_fixture(app: &App, sc: &Scenario, now: u64) {
             cgroup: r.cgroup.clone(),
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         })
         .collect();
     s.apply(

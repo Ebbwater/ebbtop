@@ -1,6 +1,6 @@
 //! Metrics collection using sysinfo for ebbtop-agent.
 
-use crate::gpu::collect_all_gpus;
+use crate::gpu::{collect_all_gpus, collect_gpu_procs};
 use crate::state::AppState;
 use crate::types::{
     DetailedProcessInfo, DiskInfo, JournalResponse, Metrics, NetworkInfo, ProcessInfo,
@@ -940,6 +940,7 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
                 cgroup,
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             });
         }
         // Stash the just-collected jiffies for next call's delta, then prune
@@ -955,6 +956,8 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
         } = *tracker;
         names.retain(|pid, _| last_per_pid.contains_key(pid));
         cgroups.retain(|pid, _| last_per_pid.contains_key(pid));
+        drop(tracker);
+        attach_gpu_procs(&mut procs).await;
         return ProcessesPayload {
             process_count: total_count,
             top_processes: procs,
@@ -990,6 +993,7 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
             cgroup,
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         });
     }
     // Save current jiffies map for next call and prune dead pids from the
@@ -1006,6 +1010,7 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
     drop(tracker);
 
     merge_io_rates(state, &mut procs, btime).await;
+    attach_gpu_procs(&mut procs).await;
 
     let payload = ProcessesPayload {
         process_count: total_count,
@@ -1078,6 +1083,20 @@ pub(crate) fn apply_io_rates(
     }
 }
 
+/// Stamp per-process GPU samples onto collected rows by pid. GPU pids
+/// absent from the process list are dropped (the worker's table is
+/// pruned to live pids here, each pass), and rows with no GPU entry keep
+/// an empty vec. On non-Linux / `--no-default-features` builds
+/// `collect_gpu_procs` is a no-op, so this is a no-op too.
+async fn attach_gpu_procs(procs: &mut [crate::types::ProcessInfo]) {
+    let gpu_map = collect_gpu_procs().await;
+    for row in procs.iter_mut() {
+        if let Some(entries) = gpu_map.get(&row.pid) {
+            row.gpu = entries.clone();
+        }
+    }
+}
+
 /// Collect all processes (non-Linux): optimized for reduced allocations and selective updates.
 #[cfg(not(target_os = "linux"))]
 pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
@@ -1093,7 +1112,7 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
     }
 
     // Single efficient refresh with optimized CPU collection
-    let (total_count, procs) = {
+    let (total_count, mut procs) = {
         let mut sys = state.sys.lock().await;
         let kind = ProcessRefreshKind::nothing().with_memory();
 
@@ -1179,6 +1198,7 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
                 cgroup: String::new(), // ebbtop: Linux-only
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             });
         }
 
@@ -1217,6 +1237,9 @@ pub async fn collect_processes_all(state: &AppState) -> ProcessesPayload {
         // Get all processes, take ownership of the vec (will be replaced with empty vec)
         (total_count, std::mem::take(&mut proc_cache.reusable_vec))
     };
+
+    // No-op on non-Linux / --no-default-features; kept for symmetry.
+    attach_gpu_procs(&mut procs).await;
 
     let payload = ProcessesPayload {
         process_count: total_count,
@@ -2051,6 +2074,7 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
             cgroup: String::new(),
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         };
         let mut rows = vec![mk(7, start_ms), mk(7, start_ms + 1), mk(8, start_ms)];
         let rates = vec![crate::io_sample::Row {
@@ -2093,6 +2117,7 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
             cgroup: String::new(),
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         };
         let rates = vec![crate::io_sample::Row {
             pid: 7,
@@ -2134,6 +2159,7 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
             cgroup: String::new(),
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         };
         let state = AppState::with_pairing_dir(std::env::temp_dir());
         *state.io_rates.lock().await = vec![crate::io_sample::Row {
@@ -2211,6 +2237,7 @@ model name\t: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n";
             cgroup: String::new(),
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         }];
         merge_io_rates(&state, &mut rows, Some(btime)).await;
         assert!(

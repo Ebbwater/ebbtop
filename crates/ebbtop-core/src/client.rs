@@ -1187,6 +1187,16 @@ pub fn agent_lacks_io_rates(agent_version: Option<&str>) -> bool {
     agent_predates(agent_version, (0, 5, 0))
 }
 
+/// First agent version serving per-process GPU samples (`Process` field 11).
+pub const GPU_PROC_SINCE: (u64, u64, u64) = (0, 6, 0);
+
+/// True when the agent reports a version older than 0.6.0, the first agent
+/// that serves per-process GPU samples. Mirrors `agent_lacks_io_rates`:
+/// an absent or unreadable version is unknown, not old.
+pub fn agent_lacks_gpu_procs(agent_version: Option<&str>) -> bool {
+    agent_predates(agent_version, GPU_PROC_SINCE)
+}
+
 /// True when the agent reports a version older than 0.5.4, the first release
 /// that answers `get_spike_observations`.
 ///
@@ -1683,6 +1693,22 @@ mod tests {
         // Unknown is not old: the columns stay and the em dash carries it.
         for v in [None, Some(""), Some("dev"), Some("0.5"), Some("1.2.x")] {
             assert!(!agent_lacks_io_rates(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn gpu_procs_need_an_0_6_0_agent() {
+        assert_eq!(GPU_PROC_SINCE, (0, 6, 0));
+        assert!(agent_lacks_gpu_procs(Some("0.5.3")));
+        assert!(agent_lacks_gpu_procs(Some("v0.5.3")));
+        assert!(agent_lacks_gpu_procs(Some("0.5.9")));
+        assert!(agent_lacks_gpu_procs(Some("0.4.4")));
+        assert!(!agent_lacks_gpu_procs(Some("0.6.0")));
+        assert!(!agent_lacks_gpu_procs(Some("0.6.0+build.7")));
+        assert!(!agent_lacks_gpu_procs(Some("1.0.0")));
+        // Unknown is not old.
+        for v in [None, Some(""), Some("dev"), Some("0.5"), Some("1.2.x")] {
+            assert!(!agent_lacks_gpu_procs(v), "{v:?}");
         }
     }
 
