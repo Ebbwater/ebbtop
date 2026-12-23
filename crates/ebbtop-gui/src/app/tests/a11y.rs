@@ -400,16 +400,18 @@ pub(super) fn dashboard() -> App {
     app.onboard = None;
     fake_state(&app, client::now_ms());
     // The scenes here are the UI a user meets on a current host, so the
-    // fixture's agent version is moved past the release that added the IO
-    // rate fields (0.5.0): the dashboard keeps both IO columns, which is
-    // what the audit's censuses count. Only the string changes, so the
-    // rest of the fixture (host, memory, temperature) stays byte-identical
-    // to the version-chip tests that assert on `fake_state`'s 0.2.8.
+    // fixture's agent version is moved past the releases that added the
+    // IO rate fields (0.5.0) and the per-process GPU samples (0.6.0,
+    // issue #143): the dashboard keeps both IO columns and both GPU
+    // columns, which is what the audit's censuses count. Only the string
+    // changes, so the rest of the fixture (host, memory, temperature)
+    // stays byte-identical to the version-chip tests that assert on
+    // `fake_state`'s agent version.
     {
         let shared = app.shared();
         let mut s = shared.lock().unwrap();
         if let Some(m) = s.metrics.as_mut() {
-            m.agent_version = Some("0.5.2".into());
+            m.agent_version = Some("0.6.0".into());
         }
     }
     app
@@ -936,9 +938,11 @@ fn a11y_space_on_a_focused_workload_header_sorts_the_pane() {
 /// This test also owns the tab census behind finding A-2: of 400 presses,
 /// 7 land on anonymous nodes, all of them the egui Window node itself at
 /// wrap points, and none are table rows (resolved: rows are named stops
-/// on their first cells). The default cycle is 52 stops (wrap at press 52)
+/// on their first cells). The default cycle is 54 stops (wrap at press 54)
 /// with one anonymous Window stop per cycle; the counts are pinned exactly,
 /// so a change in the row/tab model must update the finding, not widen it.
+/// The two GPU% / VRAM headers (issue #143) added two named stops to the
+/// 52-stop cycle of the previous candidate (wrap at press 52, 7 unnamed).
 #[test]
 fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     const SCREEN: (f32, f32) = (960.0, 1000.0);
@@ -980,10 +984,16 @@ fn a11y_tab_order_starts_in_the_status_bar_and_wraps() {
     eprintln!(
         "tab census: {unnamed_stops}/400 unnamed stops, {row_stops} of them table rows (wrap at press {wrap_at})"
     );
-    // Re-derived on this candidate: 52-stop cycle (wrap at press 52) with one
-    // anonymous Window stop per cycle, so 400 presses land on 7 unnamed stops
-    // (400 / 52 = 7 remainder 36). The base resource-zone build measured 8
-    // unnamed stops with wrap at press 50 (a 50-stop cycle).
+    // Re-derived on this candidate (issue #143): 54-stop cycle (wrap at
+    // press 54) with one anonymous Window stop per cycle, so 400 presses
+    // land on 7 unnamed stops (400 / 54 = 7 remainder 22). The previous
+    // candidate measured 52 stops (wrap at press 52, 7 unnamed); the
+    // resource-zone build before that measured 8 unnamed stops with wrap
+    // at press 50 (a 50-stop cycle).
+    assert_eq!(
+        wrap_at, 54,
+        "the tab cycle length moved; update A-2's numbers instead of widening the finding"
+    );
     assert_eq!(
         unnamed_stops, 7,
         "the unnamed-stop census moved; update A-2's numbers instead of widening the finding"
@@ -1445,8 +1455,11 @@ fn a11y_zoom_paints_no_overlapping_text_and_keeps_panes_reachable() {
         // Issue 17 adds one visible text run at 100%: the configured host's
         // agent-version chip in the status bar. Higher zooms still clip it.
         // #137 adds one more: the top-bar Spikes control (hidden below
-        // 720 px, so only the 100% census moves).
-        vec![(1.0, (177, 3)), (1.5, (82, 12)), (2.0, (63, 18))],
+        // 720 px, so only the 100% census moves). Issue #143 adds 18 more
+        // at 100%: the two GPU% / VRAM headers plus both values on each of
+        // the nine visible process rows (the higher zooms clip the table
+        // rows, so only the 100% census moves).
+        vec![(1.0, (195, 3)), (1.5, (82, 12)), (2.0, (63, 18))],
         "the zoom text census moved; update A-5's table instead of widening the finding"
     );
 }

@@ -141,6 +141,7 @@ is verified at its tailnet address and a local-only install at `127.0.0.1`.
 | Per-disk throughput (`disk_io`) | **unavailable** — empty, Linux-only in this release |
 | CPU / disk temperature | **unavailable** — `null`, not borrowed from another sensor |
 | GPU (Apple GPU utilisation, VRAM) | **unavailable** for Apple Silicon in this release |
+| Per-process GPU (`GPU%` / `VRAM` columns) | **unavailable** — the columns are NVIDIA-only (NVML); macOS reports no per-process GPU samples, so the process table shows no GPU columns there |
 | cgroups | **unavailable** — no cgroups on macOS |
 | Process logs (journald) | **unsupported**: an explicit "not available on this host" notice, not an error |
 | Terminate a process (`kill`) | **unsupported on macOS**: "kill unsupported on this platform" |

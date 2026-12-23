@@ -255,6 +255,10 @@ impl ModuleKind {
         match self {
             ModuleKind::ProcessTable => &[
                 "pid", "name", "user", "state", "cpu", "mem", "io_read", "io_write", "workload",
+                // Issue #143: the GPU columns' sort ids (S1 added the keys
+                // but not the persisted ids, so a clicked GPU sort was
+                // dropped by `normalize_modules` and reverted next frame).
+                "gpu", "gpu_vram",
             ],
             ModuleKind::Workloads => &["name", "pids", "cpu", "mem", "io_read", "io_write"],
             _ => &[],
