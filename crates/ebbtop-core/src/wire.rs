@@ -166,6 +166,24 @@ pub struct Metrics {
     pub arch: Option<String>,
 }
 
+/// One device's GPU sample for a process (proto `ProcessGpu`, field 11 of
+/// `Process`). Mirrors the agent's generated type; `device_index` matches
+/// `GpuMetrics.index` (G0/G1 panel labels).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProcessGpu {
+    #[prost(uint32, tag = "1")]
+    pub device_index: u32,
+    /// 0..100; mean of NVML samples since the last query. Absent if no sample.
+    #[prost(optional, float, tag = "2")]
+    pub sm_pct: Option<f32>,
+    /// 0..100; same window as `sm_pct`.
+    #[prost(optional, float, tag = "3")]
+    pub mem_pct: Option<f32>,
+    /// `usedGpuMemory` for this pid on this device; absent if null.
+    #[prost(optional, uint64, tag = "4")]
+    pub vram_bytes: Option<u64>,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Process {
     #[prost(uint32, tag = "1")]
@@ -203,6 +221,9 @@ pub struct Process {
     /// semantics as `io_read_bps`.
     #[prost(optional, uint64, tag = "10")]
     pub io_write_bps: Option<u64>,
+    /// ebbtop: per-device GPU samples (NVIDIA/Linux only; empty otherwise).
+    #[prost(message, repeated, tag = "11")]
+    pub gpu: Vec<ProcessGpu>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -959,12 +980,81 @@ mod tests {
                     .into(),
                 io_read_bps: Some(1024),
                 io_write_bps: None,
+                gpu: vec![ProcessGpu {
+                    device_index: 1,
+                    sm_pct: Some(42.5),
+                    mem_pct: Some(7.0),
+                    vram_bytes: Some(392_167_424),
+                }],
             }],
             sampled_at_ms: 99,
         };
         let raw = p.encode_to_vec();
         assert_eq!(decode_processes(Frame::Binary(&raw)).unwrap(), p);
         assert_eq!(decode_processes(Frame::Binary(&gz(&raw))).unwrap(), p);
+        // Tag 11 round-trips: the decoded row carries the GPU entry verbatim.
+        let decoded = decode_processes(Frame::Binary(&raw)).unwrap();
+        assert_eq!(decoded.rows[0].gpu.len(), 1);
+        assert_eq!(decoded.rows[0].gpu[0].device_index, 1);
+        assert_eq!(decoded.rows[0].gpu[0].sm_pct, Some(42.5));
+        assert_eq!(decoded.rows[0].gpu[0].vram_bytes, Some(392_167_424));
+    }
+
+    /// A payload without field 11 (legacy agent) decodes to an empty `gpu`
+    /// vec, and a `ProcessGpu` with absent optional fields decodes with
+    /// `None` sm/mem/vram — never a fabricated zero.
+    #[test]
+    fn process_gpu_field_11_is_additive_and_optionals_stay_absent() {
+        let legacy = Processes {
+            process_count: 1,
+            rows: vec![Process {
+                pid: 7,
+                name: "x".into(),
+                cpu_usage: 1.0,
+                mem_bytes: 2,
+                user: String::new(),
+                state: String::new(),
+                start_time_ms: 0,
+                cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
+                gpu: Vec::new(),
+            }],
+            sampled_at_ms: 0,
+        };
+        assert!(legacy.rows[0].gpu.is_empty());
+        // Encode then decode: no field 11 bytes are emitted for the empty vec.
+        let raw = legacy.encode_to_vec();
+        let decoded = decode_processes(Frame::Binary(&raw)).unwrap();
+        assert!(decoded.rows[0].gpu.is_empty());
+
+        let with_gpu = Processes {
+            process_count: 1,
+            rows: vec![Process {
+                pid: 8,
+                name: "y".into(),
+                cpu_usage: 0.0,
+                mem_bytes: 1,
+                user: String::new(),
+                state: String::new(),
+                start_time_ms: 0,
+                cgroup: String::new(),
+                io_read_bps: None,
+                io_write_bps: None,
+                gpu: vec![ProcessGpu {
+                    device_index: 0,
+                    sm_pct: None,
+                    mem_pct: Some(3.0),
+                    vram_bytes: None,
+                }],
+            }],
+            sampled_at_ms: 1,
+        };
+        let decoded = decode_processes(Frame::Binary(&with_gpu.encode_to_vec())).unwrap();
+        assert_eq!(decoded.rows[0].gpu.len(), 1);
+        assert_eq!(decoded.rows[0].gpu[0].sm_pct, None);
+        assert_eq!(decoded.rows[0].gpu[0].mem_pct, Some(3.0));
+        assert_eq!(decoded.rows[0].gpu[0].vram_bytes, None);
     }
 
     /// Bytes as an unpatched agent would send them (fields 1-4 only).
@@ -1007,6 +1097,7 @@ mod tests {
         // IO column", not to a zero rate and not to a decode failure.
         assert_eq!(p.rows[0].io_read_bps, None);
         assert_eq!(p.rows[0].io_write_bps, None);
+        assert!(p.rows[0].gpu.is_empty()); // field 11 predates this agent
     }
 
     /// The two claims an IO cell can make must stay distinguishable on the
@@ -1027,6 +1118,7 @@ mod tests {
             cgroup: String::new(),
             io_read_bps: Some(0),
             io_write_bps: Some(0),
+            gpu: Vec::new(),
         };
         let mut refused = idle.clone();
         refused.pid = 10;

@@ -1,7 +1,7 @@
 //! Data types sent to the client over WebSocket.
 //! Keep this module minimal and stable — it defines the wire format.
 
-use crate::gpu::GpuMetrics;
+use crate::gpu::{GpuMetrics, ProcessGpu};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,6 +40,9 @@ pub struct ProcessInfo {
     pub io_read_bps: Option<u64>,
     /// ebbtop: block-layer write bytes/sec, same window as above.
     pub io_write_bps: Option<u64>,
+    /// ebbtop: per-device GPU samples (proto field 11; NVIDIA/Linux only,
+    /// empty otherwise). One entry per device reporting this pid.
+    pub gpu: Vec<ProcessGpu>,
 }
 
 /// ebbtop: cumulative bytes since boot for one whole disk.

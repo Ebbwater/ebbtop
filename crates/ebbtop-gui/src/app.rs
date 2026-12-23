@@ -164,6 +164,8 @@ fn proc_sort_id(key: SortKey) -> &'static str {
         SortKey::IoRead => "io_read",
         SortKey::IoWrite => "io_write",
         SortKey::Workload => "workload",
+        SortKey::Gpu => "gpu",
+        SortKey::GpuVram => "gpu_vram",
     }
 }
 
@@ -178,6 +180,8 @@ fn proc_sort_from_id(raw: &str) -> Option<SortKey> {
         "io_read" => Some(SortKey::IoRead),
         "io_write" => Some(SortKey::IoWrite),
         "workload" => Some(SortKey::Workload),
+        "gpu" => Some(SortKey::Gpu),
+        "gpu_vram" => Some(SortKey::GpuVram),
         _ => None,
     }
 }
@@ -7835,6 +7839,7 @@ mod tests {
                 cgroup: String::new(),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             })
             .collect();
         rows.push(Process {
@@ -7848,6 +7853,7 @@ mod tests {
             cgroup: String::new(),
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         });
         s.apply(
             Event::Processes {
@@ -7936,6 +7942,7 @@ mod tests {
             cgroup: cg,
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         };
         let rows = vec![
             mk(1, "systemd", "root", 16 << 20, 0.2, "/init.scope".into()),
@@ -9106,6 +9113,7 @@ mod tests {
                 cgroup: String::new(),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             }
         }
         let rows = vec![proc(10), proc(20), proc(30)];
@@ -9146,6 +9154,7 @@ mod tests {
                 cgroup: String::new(),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             }
         }
         let rows = vec![proc(10, 100), proc(20, 200), proc(30, 300)];
@@ -14166,6 +14175,7 @@ mod tests {
                 cgroup: "/init.scope".into(),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             },
             Process {
                 pid: 2730,
@@ -14178,6 +14188,7 @@ mod tests {
                 cgroup: format!("{base}/atlas-db.service/libpod-payload-{PG_ID}"),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             },
             Process {
                 pid: 2727,
@@ -14190,6 +14201,7 @@ mod tests {
                 cgroup: format!("{base}/atlas-db.service/runtime"),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             },
             Process {
                 pid: 2920,
@@ -14202,6 +14214,7 @@ mod tests {
                 cgroup: format!("{base}/atlas-search.service/libpod-payload-{HS_ID}"),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             },
             // Legacy agent row: no cgroup reported, belongs to the host group.
             Process {
@@ -14215,6 +14228,7 @@ mod tests {
                 cgroup: String::new(),
                 io_read_bps: None,
                 io_write_bps: None,
+                gpu: Vec::new(),
             },
         ];
         {
@@ -14297,6 +14311,7 @@ mod tests {
             cgroup: cg,
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         };
         let rows = vec![
             mk(
@@ -14588,6 +14603,7 @@ mod tests {
             cgroup: cg,
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         };
         let rows = vec![
             // Two processes inside demo-db.service: 300 MiB + 100 MiB.
@@ -15107,6 +15123,7 @@ mod tests {
                     cgroup: String::new(),
                     io_read_bps: rate,
                     io_write_bps: rate,
+                    gpu: Vec::new(),
                 })
                 .collect::<Vec<_>>();
             {
@@ -15435,6 +15452,7 @@ mod tests {
                     cgroup: cg.clone(),
                     io_read_bps: None,
                     io_write_bps: None,
+                    gpu: Vec::new(),
                 });
                 pid += 1;
             }

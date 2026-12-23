@@ -21,6 +21,96 @@ pub struct GpuMetrics {
     pub temperature_c: Option<f32>,
 }
 
+/// One device's per-process GPU sample (proto `ProcessGpu`, field 11).
+/// `sm_pct`/`mem_pct` are the mean of the NVML samples returned since the
+/// last query for this pid on this device (0..100); `vram_bytes` is the
+/// `usedGpuMemory` for the pid on this device, absent when null.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ProcessGpu {
+    pub device_index: u32,
+    pub sm_pct: Option<f32>,
+    pub mem_pct: Option<f32>,
+    pub vram_bytes: Option<u64>,
+}
+
+/// One NVML process-utilization sample, decoupled from the nvml-wrapper
+/// type so `merge_gpu_procs` is testable without hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuUtilSample {
+    pub pid: u32,
+    pub sm_util: u32,
+    pub mem_util: u32,
+}
+
+/// One running-process VRAM entry (compute or graphics list), with the
+/// `Unavailable` sentinel already collapsed to `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuVramEntry {
+    pub pid: u32,
+    pub vram_bytes: Option<u64>,
+}
+
+/// Merge utilization samples and VRAM lists for one device into per-pid
+/// `ProcessGpu` entries, sorted by pid.
+///
+/// - `sm_pct`/`mem_pct` are the mean of `sm_util`/`mem_util` across all
+///   samples returned since the last query for that pid, clamped 0..100
+///   (the driver returns at most the latest sample per query, so this
+///   is usually the latest sample; the mean is kept as specified).
+/// - VRAM is deduped by pid across `compute` and `graphics`: a non-null
+///   value wins over a null one, and values are never summed across rows.
+/// - A pid with only a sample, only VRAM, or both yields one entry;
+///   a pid whose only VRAM entry is null and which has no sample yields
+///   no entry (nothing to report).
+pub fn merge_gpu_procs(
+    device_index: u32,
+    samples: &[GpuUtilSample],
+    compute: &[GpuVramEntry],
+    graphics: &[GpuVramEntry],
+) -> Vec<(u32, ProcessGpu)> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Agg {
+        sm_sum: u64,
+        mem_sum: u64,
+        count: usize,
+        vram: Option<u64>,
+    }
+    let mut by_pid: BTreeMap<u32, Agg> = BTreeMap::new();
+    for s in samples {
+        let agg = by_pid.entry(s.pid).or_default();
+        agg.sm_sum += u64::from(s.sm_util);
+        agg.mem_sum += u64::from(s.mem_util);
+        agg.count += 1;
+    }
+    for entry in compute.iter().chain(graphics.iter()) {
+        let agg = by_pid.entry(entry.pid).or_default();
+        if agg.vram.is_none() {
+            agg.vram = entry.vram_bytes;
+        }
+    }
+    by_pid
+        .into_iter()
+        .filter_map(|(pid, agg)| {
+            let has_sample = agg.count > 0;
+            if !has_sample && agg.vram.is_none() {
+                return None;
+            }
+            Some((
+                pid,
+                ProcessGpu {
+                    device_index,
+                    sm_pct: has_sample
+                        .then(|| (agg.sm_sum as f32 / agg.count as f32).clamp(0.0, 100.0)),
+                    mem_pct: has_sample
+                        .then(|| (agg.mem_sum as f32 / agg.count as f32).clamp(0.0, 100.0)),
+                    vram_bytes: agg.vram,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// What a probe concluded, in allowlisted terms only (journal-safe):
 /// fixed source names, a library basename, the kernel module version,
 /// and a fixed error-kind string. Never a full path, never raw
@@ -260,6 +350,20 @@ pub async fn collect_all_gpus() -> Option<Vec<GpuMetrics>> {
     None
 }
 
+/// Per-process GPU samples keyed by pid (proto field 11), on the same
+/// NVML worker handle as `collect_all_gpus`. Empty when there is no
+/// NVIDIA device, on the `--no-default-features` / non-Linux build, or
+/// when the driver has no new sample yet (`NotFound` is no-new-data).
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+pub async fn collect_gpu_procs() -> std::collections::HashMap<u32, Vec<ProcessGpu>> {
+    worker::collect_procs().await
+}
+
+#[cfg(not(all(feature = "gpu", target_os = "linux")))]
+pub async fn collect_gpu_procs() -> std::collections::HashMap<u32, Vec<ProcessGpu>> {
+    std::collections::HashMap::new()
+}
+
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 mod worker {
     use super::{
@@ -268,20 +372,33 @@ mod worker {
     };
     use once_cell::sync::OnceCell;
     use std::sync::mpsc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    type Reply = tokio::sync::oneshot::Sender<Option<Vec<GpuMetrics>>>;
-    static TX: OnceCell<mpsc::Sender<Reply>> = OnceCell::new();
+    enum Request {
+        Devices(tokio::sync::oneshot::Sender<Option<Vec<GpuMetrics>>>),
+        Procs(tokio::sync::oneshot::Sender<std::collections::HashMap<u32, Vec<super::ProcessGpu>>>),
+    }
+
+    static TX: OnceCell<mpsc::Sender<Request>> = OnceCell::new();
 
     pub async fn collect() -> Option<Vec<GpuMetrics>> {
         let tx = TX.get_or_init(spawn);
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        tx.send(reply_tx).ok()?;
+        tx.send(Request::Devices(reply_tx)).ok()?;
         reply_rx.await.ok().flatten()
     }
 
-    fn spawn() -> mpsc::Sender<Reply> {
-        let (tx, rx) = mpsc::channel::<Reply>();
+    pub async fn collect_procs() -> std::collections::HashMap<u32, Vec<super::ProcessGpu>> {
+        let tx = TX.get_or_init(spawn);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx.send(Request::Procs(reply_tx)).is_err() {
+            return std::collections::HashMap::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    fn spawn() -> mpsc::Sender<Request> {
+        let (tx, rx) = mpsc::channel::<Request>();
         std::thread::Builder::new()
             .name("ebbtop-gpu".into())
             .spawn(move || run(rx))
@@ -517,7 +634,79 @@ mod worker {
         }
     }
 
-    fn run(rx: mpsc::Receiver<Reply>) {
+    /// Per-process GPU samples for the NVML handle. `last_seen` is
+    /// per-device and mutated only on a successful non-empty query:
+    /// `NotFound` (and any other error) means "no new sample yet", so
+    /// `last_seen` is left unchanged and never reset or latched.
+    /// gfxinfo handles have no per-process data.
+    fn collect_procs_from(
+        handle: &Handle,
+        last_seen: &mut std::collections::HashMap<u32, Option<u64>>,
+    ) -> std::collections::HashMap<u32, Vec<super::ProcessGpu>> {
+        use super::{GpuUtilSample, GpuVramEntry, merge_gpu_procs};
+        use nvml_wrapper::enums::device::UsedGpuMemory;
+        let Handle::Nvml(nvml) = handle else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(count) = nvml.device_count() else {
+            return std::collections::HashMap::new();
+        };
+        let mut out: std::collections::HashMap<u32, Vec<super::ProcessGpu>> =
+            std::collections::HashMap::new();
+        for index in 0..count {
+            let Ok(device) = nvml.device_by_index(index) else {
+                continue;
+            };
+            let seen = last_seen.get(&index).copied().flatten();
+            let mut samples: Vec<GpuUtilSample> = Vec::new();
+            match device.process_utilization_stats(seen) {
+                Ok(v) if !v.is_empty() => {
+                    let latest = v.iter().map(|s| s.timestamp).max();
+                    if let Some(ts) = latest {
+                        last_seen.insert(index, Some(ts));
+                    }
+                    samples = v
+                        .into_iter()
+                        .map(|s| GpuUtilSample {
+                            pid: s.pid,
+                            sm_util: s.sm_util,
+                            mem_util: s.mem_util,
+                        })
+                        .collect();
+                }
+                // NotFound (and any other error): no new data; keep
+                // `last_seen` unchanged.
+                _ => {}
+            }
+            let to_entries = |rows: Vec<nvml_wrapper::struct_wrappers::device::ProcessInfo>| {
+                rows.into_iter()
+                    .map(|r| GpuVramEntry {
+                        pid: r.pid,
+                        vram_bytes: match r.used_gpu_memory {
+                            UsedGpuMemory::Used(v) => Some(v),
+                            UsedGpuMemory::Unavailable => None,
+                        },
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let compute = device
+                .running_compute_processes()
+                .ok()
+                .map(to_entries)
+                .unwrap_or_default();
+            let graphics = device
+                .running_graphics_processes()
+                .ok()
+                .map(to_entries)
+                .unwrap_or_default();
+            for (pid, gpu) in merge_gpu_procs(index, &samples, &compute, &graphics) {
+                out.entry(pid).or_default().push(gpu);
+            }
+        }
+        out
+    }
+
+    fn run(rx: mpsc::Receiver<Request>) {
         let mut handle: Option<Handle> = None;
         // Negative cache with backoff: a failed probe is retried after
         // probe_backoff(failures), so a driver loaded (or a matching
@@ -527,7 +716,15 @@ mod worker {
         let mut next_probe_at = Instant::now();
         let mut journaled_failure = false;
         let mut journaled_success = false;
-        while let Ok(reply) = rx.recv() {
+        let mut last_seen: std::collections::HashMap<u32, Option<u64>> =
+            std::collections::HashMap::new();
+        // Procs cache: driver samples are ~1 s apart, so a fresh result
+        // is served for 1 s instead of re-querying NVML on every poll.
+        let mut cached_procs: Option<(
+            Instant,
+            std::collections::HashMap<u32, Vec<super::ProcessGpu>>,
+        )> = None;
+        while let Ok(request) = rx.recv() {
             if handle.is_none() && Instant::now() >= next_probe_at {
                 let (probed, info, attempts) = probe_impl();
                 if probed.is_some() {
@@ -552,20 +749,43 @@ mod worker {
                     }
                 }
                 handle = probed;
+                if handle.is_none() {
+                    // No NVIDIA device: no NVML calls, and no stale cache.
+                    cached_procs = None;
+                }
             }
-            let out = handle.as_ref().and_then(collect_from);
-            // Drop a dead handle so the next due probe re-inits: a live
-            // GPU cannot report 0 total VRAM (session died, e.g. driver
-            // reload), and a None collect means every NVML query failed
-            // (the Nvml arm's failure mode, unlike gfxinfo's zeros).
-            let dead = match &out {
-                None => handle.is_some(),
-                Some(v) => !v.is_empty() && v.iter().all(|g| g.mem_total_bytes == 0),
-            };
-            if dead {
-                handle = None;
+            match request {
+                Request::Devices(reply) => {
+                    let out = handle.as_ref().and_then(collect_from);
+                    // Drop a dead handle so the next due probe re-inits: a live
+                    // GPU cannot report 0 total VRAM (session died, e.g. driver
+                    // reload), and a None collect means every NVML query failed
+                    // (the Nvml arm's failure mode, unlike gfxinfo's zeros).
+                    let dead = match &out {
+                        None => handle.is_some(),
+                        Some(v) => !v.is_empty() && v.iter().all(|g| g.mem_total_bytes == 0),
+                    };
+                    if dead {
+                        handle = None;
+                        cached_procs = None;
+                    }
+                    let _ = reply.send(out.filter(|v| !v.is_empty()));
+                }
+                Request::Procs(reply) => {
+                    if let Some((at, cached)) = &cached_procs
+                        && at.elapsed() < Duration::from_secs(1)
+                    {
+                        let _ = reply.send(cached.clone());
+                        continue;
+                    }
+                    let out = match handle.as_ref() {
+                        Some(h) => collect_procs_from(h, &mut last_seen),
+                        None => std::collections::HashMap::new(),
+                    };
+                    cached_procs = Some((Instant::now(), out.clone()));
+                    let _ = reply.send(out);
+                }
             }
-            let _ = reply.send(out.filter(|v| !v.is_empty()));
         }
     }
 
@@ -623,6 +843,84 @@ mod tests {
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn sample(pid: u32, sm: u32, mem: u32) -> GpuUtilSample {
+        GpuUtilSample {
+            pid,
+            sm_util: sm,
+            mem_util: mem,
+        }
+    }
+
+    fn vram(pid: u32, v: Option<u64>) -> GpuVramEntry {
+        GpuVramEntry { pid, vram_bytes: v }
+    }
+
+    #[test]
+    fn merge_gpu_procs_mean_clamp_and_dedupe() {
+        let samples = [sample(42, 10, 3), sample(42, 20, 6), sample(42, 150, 200)];
+        let compute = [vram(42, Some(1000)), vram(42, Some(2000))];
+        let graphics = [vram(42, Some(3000))];
+        let got = merge_gpu_procs(0, &samples, &compute, &graphics);
+        assert_eq!(got.len(), 1);
+        let (_, g) = &got[0];
+        assert_eq!(g.device_index, 0);
+        // Mean (10+20+150)/3 = 60; mem (3+6+200)/3 = 69.666.. clamped? no, <100.
+        assert!((g.sm_pct.unwrap() - 60.0).abs() < 0.001);
+        assert!((g.mem_pct.unwrap() - 69.6667).abs() < 0.001);
+        // First non-null VRAM wins; never summed across rows.
+        assert_eq!(g.vram_bytes, Some(1000));
+    }
+
+    #[test]
+    fn merge_gpu_procs_clamps_above_100() {
+        let got = merge_gpu_procs(1, &[sample(1, 150, 250)], &[], &[]);
+        assert_eq!(got[0].1.sm_pct, Some(100.0));
+        assert_eq!(got[0].1.mem_pct, Some(100.0));
+    }
+
+    #[test]
+    fn merge_gpu_procs_null_vram_prefers_non_null_and_keeps_absent() {
+        // Compute says unavailable, graphics has a value: non-null wins.
+        let got = merge_gpu_procs(
+            0,
+            &[sample(7, 5, 1)],
+            &[vram(7, None)],
+            &[vram(7, Some(512))],
+        );
+        assert_eq!(got[0].1.vram_bytes, Some(512));
+        // Null everywhere: sm present, vram absent (never zero).
+        let got = merge_gpu_procs(0, &[sample(8, 5, 1)], &[vram(8, None)], &[]);
+        assert_eq!(got[0].1.vram_bytes, None);
+        assert_eq!(got[0].1.sm_pct, Some(5.0));
+        // A null-only VRAM pid with no sample yields no entry.
+        let got = merge_gpu_procs(0, &[], &[vram(9, None)], &[]);
+        assert!(got.is_empty());
+    }
+
+    /// No-hardware smoke: `collect_gpu_procs` must return (empty or
+    /// populated, never panic/hang) on any host, GPU or not.
+    #[tokio::test]
+    async fn collect_gpu_procs_smoke_without_hardware_requirement() {
+        let _ = collect_gpu_procs().await;
+    }
+
+    #[test]
+    fn merge_gpu_procs_vram_only_and_multi_device_and_empty() {
+        // VRAM only: entry with no sm/mem.
+        let got = merge_gpu_procs(2, &[], &[vram(3, Some(42))], &[]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.device_index, 2);
+        assert_eq!(got[0].1.sm_pct, None);
+        assert_eq!(got[0].1.vram_bytes, Some(42));
+        // Multi-device calls keep their own device_index.
+        let g0 = merge_gpu_procs(0, &[sample(1, 1, 1)], &[], &[]);
+        let g1 = merge_gpu_procs(1, &[sample(1, 2, 2)], &[], &[]);
+        assert_eq!(g0[0].1.device_index, 0);
+        assert_eq!(g1[0].1.device_index, 1);
+        // Empty inputs: empty result.
+        assert!(merge_gpu_procs(0, &[], &[], &[]).is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Renderer-neutral view helpers: formatting, process sort and filter.
 
-use crate::wire::Process;
+use crate::wire::{Process, ProcessGpu};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -14,6 +14,61 @@ pub enum SortKey {
     IoWrite,
     /// The row's workload boundary, by its compact label (`workload_label`).
     Workload,
+    /// Dominant-device SM utilization (`gpu_dominant`); rows with no GPU
+    /// sample sort last, in both directions.
+    Gpu,
+    /// Summed per-device VRAM; rows with no VRAM sample sort last, in both
+    /// directions.
+    GpuVram,
+}
+
+/// The dominant GPU entry for a row: highest `sm_pct`, tie on highest
+/// `vram_bytes`, then lowest `device_index`. A missing `sm_pct` ranks below
+/// any reported value. Returns `None` for an empty slice.
+pub fn gpu_dominant(gpus: &[ProcessGpu]) -> Option<&ProcessGpu> {
+    gpus.iter().max_by(|a, b| {
+        let sm_a = a.sm_pct.unwrap_or(-1.0);
+        let sm_b = b.sm_pct.unwrap_or(-1.0);
+        sm_a.total_cmp(&sm_b)
+            .then_with(|| a.vram_bytes.unwrap_or(0).cmp(&b.vram_bytes.unwrap_or(0)))
+            .then_with(|| b.device_index.cmp(&a.device_index))
+    })
+}
+
+/// Dominant-device SM utilization, if any entry reports one.
+pub fn gpu_sm_pct(gpus: &[ProcessGpu]) -> Option<f32> {
+    gpu_dominant(gpus).and_then(|g| g.sm_pct)
+}
+
+/// Summed VRAM over all entries reporting one; `None` when no entry reports
+/// VRAM (never a fabricated zero). Saturating, since wire values are
+/// untrusted.
+pub fn gpu_vram_bytes(gpus: &[ProcessGpu]) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for g in gpus {
+        if let Some(v) = g.vram_bytes {
+            total = Some(total.unwrap_or(0).saturating_add(v));
+        }
+    }
+    total
+}
+
+/// GPU SM cell: dominant SM as a percent, or an em dash when no sample
+/// reports one.
+pub fn gpu_sm_cell(gpus: &[ProcessGpu]) -> String {
+    match gpu_sm_pct(gpus) {
+        Some(v) => format!("{v:.1}%"),
+        None => "\u{2014}".to_string(),
+    }
+}
+
+/// GPU VRAM cell: summed VRAM via `bytes`, or an em dash when no entry
+/// reports one.
+pub fn gpu_vram_cell(gpus: &[ProcessGpu]) -> String {
+    match gpu_vram_bytes(gpus) {
+        Some(v) => bytes(v),
+        None => "\u{2014}".to_string(),
+    }
 }
 
 /// Sort field for the workload roll-up table. `MemPct` and `Mem` are the same
@@ -102,6 +157,35 @@ pub fn select_rows_by(
     };
     idx.sort_by(|&a, &b| {
         let (x, y) = (&rows[a], &rows[b]);
+        // GPU keys: absent rows sort last in both directions (a present
+        // row is never demoted by reversing the value order).
+        match key {
+            SortKey::Gpu => {
+                let o = match (gpu_sm_pct(&x.gpu), gpu_sm_pct(&y.gpu)) {
+                    (Some(vx), Some(vy)) => {
+                        let o = vx.total_cmp(&vy);
+                        if desc { o.reverse() } else { o }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                return o.then(x.pid.cmp(&y.pid));
+            }
+            SortKey::GpuVram => {
+                let o = match (gpu_vram_bytes(&x.gpu), gpu_vram_bytes(&y.gpu)) {
+                    (Some(vx), Some(vy)) => {
+                        let o = vx.cmp(&vy);
+                        if desc { o.reverse() } else { o }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                return o.then(x.pid.cmp(&y.pid));
+            }
+            _ => {}
+        }
         let o = match key {
             SortKey::Pid => x.pid.cmp(&y.pid),
             SortKey::Name => x.name.to_lowercase().cmp(&y.name.to_lowercase()),
@@ -117,6 +201,8 @@ pub fn select_rows_by(
                 .unwrap_or(0)
                 .cmp(&y.io_write_bps.unwrap_or(0)),
             SortKey::Workload => labels[a].cmp(&labels[b]),
+            // Handled above, before this match.
+            SortKey::Gpu | SortKey::GpuVram => std::cmp::Ordering::Equal,
         };
         let o = if desc { o.reverse() } else { o };
         o.then(x.pid.cmp(&y.pid))
@@ -425,7 +511,89 @@ mod tests {
             cgroup: String::new(),
             io_read_bps: None,
             io_write_bps: None,
+            gpu: Vec::new(),
         }
+    }
+
+    fn pgpu(device_index: u32, sm: Option<f32>, vram: Option<u64>) -> ProcessGpu {
+        ProcessGpu {
+            device_index,
+            sm_pct: sm,
+            mem_pct: None,
+            vram_bytes: vram,
+        }
+    }
+
+    #[test]
+    fn gpu_dominant_picks_highest_sm_then_vram_then_lowest_index() {
+        assert_eq!(gpu_dominant(&[]), None);
+        let gs = vec![
+            pgpu(1, Some(10.0), Some(100)),
+            pgpu(0, Some(10.0), Some(200)),
+            pgpu(2, Some(10.0), Some(200)),
+            pgpu(0, None, Some(999)),
+        ];
+        // Highest sm is a tie at 10.0; highest vram (200) wins over 100;
+        // between the two 200s, the lowest index (0) wins.
+        let d = gpu_dominant(&gs).unwrap();
+        assert_eq!(d.device_index, 0);
+        assert_eq!(d.vram_bytes, Some(200));
+        // A reported 0.0 beats a missing sm.
+        let gs2 = vec![pgpu(0, None, None), pgpu(1, Some(0.0), None)];
+        assert_eq!(gpu_dominant(&gs2).unwrap().device_index, 1);
+    }
+
+    #[test]
+    fn gpu_cells_render_dash_for_empty() {
+        assert_eq!(gpu_sm_cell(&[]), "\u{2014}");
+        assert_eq!(gpu_vram_cell(&[]), "\u{2014}");
+        let gs = vec![pgpu(0, Some(42.5), Some(1536))];
+        assert_eq!(gpu_sm_cell(&gs), "42.5%");
+        assert_eq!(gpu_vram_cell(&gs), "1.5 KiB");
+        // Summed across devices.
+        let gs2 = vec![pgpu(0, None, Some(1024)), pgpu(1, Some(1.0), Some(1024))];
+        assert_eq!(gpu_vram_bytes(&gs2), Some(2048));
+        assert_eq!(gpu_sm_pct(&gs2), Some(1.0));
+    }
+
+    #[test]
+    fn sort_gpu_and_vram_absent_last_both_directions() {
+        let mut rows = vec![
+            p(1, "a", "svc-user", 0.0, 0),
+            p(2, "b", "svc-user", 0.0, 0),
+            p(3, "c", "svc-user", 0.0, 0),
+        ];
+        rows[0].gpu = vec![pgpu(0, Some(5.0), Some(10))];
+        rows[2].gpu = vec![pgpu(0, Some(50.0), Some(20))];
+        // Row 1 has no GPU at all: last in both directions.
+        assert_eq!(
+            select_rows(&rows, "", SortKey::Gpu, false)
+                .iter()
+                .map(|&i| rows[i].pid)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+        assert_eq!(
+            select_rows(&rows, "", SortKey::Gpu, true)
+                .iter()
+                .map(|&i| rows[i].pid)
+                .collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        assert_eq!(
+            select_rows(&rows, "", SortKey::GpuVram, false)
+                .iter()
+                .map(|&i| rows[i].pid)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+        assert_eq!(
+            select_rows(&rows, "", SortKey::GpuVram, true)
+                .iter()
+                .map(|&i| rows[i].pid)
+                .collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
     }
 
     #[test]

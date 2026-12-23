@@ -8,6 +8,13 @@ message Processes {
   uint64 sampled_at_ms = 3;           // ebbtop: epoch ms when rows were collected
 }
 
+message ProcessGpu {
+  uint32 device_index = 1;          // ebbtop: matches GpuMetrics.index (G0/G1 panel labels)
+  optional float sm_pct = 2;        // ebbtop: 0..100; mean of NVML samples since the last query
+  optional float mem_pct = 3;       // ebbtop: 0..100; same window
+  optional uint64 vram_bytes = 4;    // ebbtop: usedGpuMemory for this pid on this device; absent if null
+}
+
 message Process {
   uint32 pid = 1;
   string name = 2;
@@ -19,4 +26,5 @@ message Process {
   string cgroup = 8;                  // ebbtop: cgroup path, e.g. "/user.slice/.../atlas-db.service/libpod-payload-<id>" ("" = legacy agent)
   optional uint64 io_read_bps = 9;    // ebbtop: block-layer read B/s over the last IO window (absent = unavailable)
   optional uint64 io_write_bps = 10;  // ebbtop: block-layer write B/s, same window
+  repeated ProcessGpu gpu = 11;      // ebbtop: per-device GPU samples (NVIDIA/Linux only; empty otherwise)
 }
