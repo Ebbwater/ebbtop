@@ -26,7 +26,7 @@ machinery), `docs/SIGNING.md` (signing posture),
    `docs/release-notes-0.5.4.md` carries the required compatibility section
    (minimum peer versions, rollout order, fallback expiry).
 3. **Store listing pack renewed.** `docs/store-listing.md` What's-new blocks
-   are for 0.5.4 in all three locales (measured en-US 786, zh-CN 264,
+   are for 0.5.4 in all three locales (measured en-US 787, zh-CN 264,
    zh-TW 269 characters, each ≤1500) and the status line records the catalog
    serving 0.5.3. `store-publish.yml` patches the draft ReleaseNotes from those
    measured blocks.

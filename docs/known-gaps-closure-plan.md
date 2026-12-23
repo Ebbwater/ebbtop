@@ -742,7 +742,7 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
     0.5.4+ agent = refused) and removal table (agent removed 0.5.4, client
     no earlier than 0.5.5) updated; new `docs/release-notes-0.5.4.md` with
     the required compatibility section; `docs/store-listing.md` renewed for
-    0.5.4 (measured en-US 786, zh-CN 264, zh-TW 269 chars; status records
+    0.5.4 (measured en-US 787, zh-CN 264, zh-TW 269 chars; status records
     Store serving `EbbTop-0.5.3`); new `docs/RELEASE-0.5.4-RUNBOOK.md`;
     stale store-trigger paragraphs in `docs/SIGNING.md` corrected to the
     actual `release` workflow_run + receipt chain. Version bumped in

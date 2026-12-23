@@ -322,7 +322,7 @@ the app, and the block lists app changes only.
 ## What's new in this version
 
 Applies to the **0.5.4** submission. Partner Center's What's new field takes
-1500 characters. The block below is 786 characters.
+1500 characters. The block below is 787 characters.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -334,7 +334,7 @@ zh-CN and zh-TW as the same bullets in the same order.
 ```
 New since 0.5.3: the dashboard can be rearranged, hosts can record spike evidence, and connection problems are explained more honestly.
 
-- Customize the dashboard. Resource panels are now modules you can add, remove, reorder and duplicate, each network, disk or GPU module with its own target. A Settings > Modules pane controls order, columns and layout.
+- Customize the dashboard. Resource panels are now modules you can add, remove, reorder and duplicate, each network, disk or GPU module with its own target. A Modules pane in Settings controls order, columns and layout.
 - Review host spike observations. When a host opts into recording, the Spikes window lists what it recorded, keyed per process run, with coverage gaps and an explicit "cannot establish a culprit" state instead of a guess.
 - Agent version and honest diagnostics. A host shows its agent version (remembered while offline) and names the exact upgrade when it is behind; a close before replying is no longer reported as a wrong token.
 ```
@@ -364,7 +364,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 786, zh-CN 264, zh-TW 269 characters against the 1500 limit,
+Measured: en-US 787, zh-CN 264, zh-TW 269 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 
