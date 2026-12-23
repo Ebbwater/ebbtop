@@ -781,3 +781,33 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
     `.cmd` shim (readback 777 of 786 chars, first diff at 305); reworded
     the bullet without the metacharacter (787 chars, counts updated), and
     the Windows store suite plus CI are green.
+
+- 2026-12-23: **v0.5.4 tag-day completed (owner-approved).** Owner decisions
+  via question: proceed with tag/sign/verify/Store/pilot; defer #126, #92
+  (past v0.5.4), and #55/#56/#54 (until after v0.5.4); send #60 W2 to
+  k-server Hermes (kanban `t_90febb90`, assignee intake; #60 comment
+  `issues/60#issuecomment-8011673818`).
+  - **Tag and release:** `v0.5.4` -> `ed89693`; `windows-build`,
+    `macos-agent`, `macos-gui` green; `release` run `51452485150`
+    bind+assemble green and first publish fail-closed on the missing
+    signature by design. Assemble artifact validated
+    (`required_assets.py check --allow-missing-sig`: OK, 15 published + 6
+    run artifacts; `SHA256SUMS` sha256 `3a0eecef…` matched the assemble
+    manifest). Signed offline with the passphrase-protected key on
+    k-server (fingerprint `SHA256:EEK4…z/0`), verified, committed only
+    `deploy/release/signatures/v0.5.4.sig` (`629a0f5`), and reran the failed
+    publish job = success.
+  - **Verify + Store:** public readback verified 15 assets, every sha256
+    matched, every URL 200 (including `SHA256SUMS.sig`). `release-verify`
+    run `51455084124` = success: `GitHub VERIFIED, catalog
+    PENDING_CERTIFICATION`. `store-publish` run `51455041024` = success:
+    submission `9PJJXH1SBQ23` ACCEPTED `CommitStarted`; catalog still
+    serves 0.5.3.0 (certification is Microsoft's to finish, up to three
+    business days). Main CI/macos green on `629a0f5`.
+  - **l-server pilot:** signed installer updated 0.5.3 -> 0.5.4, final line
+    `result=installed version=0.5.4`; header-carrier probe `probe: ok
+    frames=1`; query-only WebSocket probe got upgrade 101 then close `1008
+    token refused`; journal `ebbtop-agent: ws token refused carrier=query`;
+    no token material in the journal.
+  - Open issues remain #126, #92, #60, #56, #55, #54 (deferred or handed to
+    Hermes as decided above).

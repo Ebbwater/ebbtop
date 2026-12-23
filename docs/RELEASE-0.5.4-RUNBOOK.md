@@ -96,9 +96,10 @@ Do not use a `v0.5.4-suffix` tag: it matches the filter and `bind` refuses it.
 
 ## 3. Assemble (CI), then sign offline (the one human step)
 
-Wait for the `release` workflow's `assemble` job, then on l-server with the
-offline key download the assembled set and sign **that** `SHA256SUMS` (never a
-locally re-assembled one):
+Wait for the `release` workflow's `assemble` job, then with the offline key
+(held on k-server since 2026-12-16; l-server holds only the `.pub`) download
+the assembled set and sign **that** `SHA256SUMS` (never a locally re-assembled
+one):
 
 ```bash
 RUN_ID=<release workflow run id for the v0.5.4 tag push>

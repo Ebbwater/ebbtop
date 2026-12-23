@@ -56,12 +56,13 @@ that already names all twelve user-facing assets — verified by the
 bootstrap installer against a public key pinned in the installer itself.
 
 - **Key:** a single offline maintainer Ed25519 key, private half stored
-  outside the repo at `~/.ssh/ebbtop-release-signing` on l-server (mode
-  600), never in CI/GitHub secrets. It was generated passphrase-less in the
-  unattended 2026-12-13 ceremony; the owner may add a passphrase with
-  `ssh-keygen -p` at any time — the public key and pin are unaffected.
-  Signing command, run locally and nowhere else:
-  `deploy/release/sign-sums.sh` (see its `--help` for the full ceremony).
+  outside the repo at `~/.ssh/ebbtop-release-signing` on k-server (mode
+  600; l-server holds only the public `.pub`), never in CI/GitHub secrets.
+  It was generated passphrase-less in the unattended 2026-12-13 ceremony;
+  the owner added a passphrase and moved the private half to k-server on
+  2026-12-16 — the public key and pin are unaffected. Signing command, run
+  locally and nowhere else: `deploy/release/sign-sums.sh` (see its `--help`
+  for the full ceremony).
 - **Namespace / identity:** `ebbtop-release@ebbwater.github.io` (both the
   SSH signature namespace and the allowed-signers identity), so signatures
   for this purpose cannot be confused with git/ssh signing uses.
