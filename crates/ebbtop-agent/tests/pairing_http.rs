@@ -348,17 +348,13 @@ async fn ws_connect(
     addr: SocketAddr,
     token: Option<&str>,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
-    let url = match token {
-        Some(t) => format!("ws://{addr}/ws?token={t}"),
-        None => format!("ws://{addr}/ws"),
-    };
-    let (ws, _resp) = tokio_tungstenite::connect_async(url).await.unwrap();
-    ws
+    let auth = token.map(|t| format!("Bearer {t}"));
+    ws_connect_carriers(addr, auth.as_deref(), None).await
 }
 
 /// Connect with explicit carriers: `auth` is the raw `Authorization` header
-/// value, `query` the raw `?token=` value. The query form stays the helper
-/// above (`ws_connect`); this exists to pin the Tier A carrier rules.
+/// value, `query` the raw `?token=` value. Normal tests use `ws_connect`
+/// (the header carrier); this exists to pin the Tier A carrier rules.
 async fn ws_connect_carriers(
     addr: SocketAddr,
     auth: Option<&str>,
@@ -449,10 +445,7 @@ async fn an_issued_token_authenticates_but_cannot_kill() {
 async fn a_wrong_or_missing_token_is_closed() {
     let h = start().await;
     // wrong token
-    let (mut ws, _) =
-        tokio_tungstenite::connect_async(format!("ws://{}/ws?token=definitely-wrong", h.addr))
-            .await
-            .unwrap();
+    let mut ws = ws_connect_carriers(h.addr, Some("Bearer definitely-wrong"), None).await;
     let got = timeout(Duration::from_secs(3), ws.next()).await;
     assert!(
         matches!(got, Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Err(_)),
@@ -470,7 +463,7 @@ async fn a_wrong_or_missing_token_is_closed() {
     );
 }
 
-// ---- Tier A carriers: header first, query fallback for one release -------
+// ---- Tier A carriers: header only from 0.5.4 on --------------------------
 
 #[tokio::test]
 async fn header_manual_token_keeps_full_scope() {
@@ -526,25 +519,26 @@ async fn core_probe_once_authenticates_by_header() {
 }
 
 #[tokio::test]
-async fn query_fallback_still_authenticates_for_one_release() {
-    // FALLBACK (remove with Step 7, after the cockpit-360 pin bump): an old
-    // client carrying only `?token=` keeps working against this agent.
+async fn query_only_is_refused_after_the_overlap_release() {
+    // 0.5.4 removes the agent's one-release `?token=` arm. A query-only
+    // client with a valid manual or paired token is refused with the
+    // upgrade-then-Policy-close disposition, not allowed through.
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
     let h = start().await;
     let rec = h.state.pairing.issue(Some("laptop")).unwrap();
 
-    let mut ws = ws_connect_carriers(h.addr, None, Some(MANUAL_TOKEN)).await;
-    ws.send(Message::Text("get_metrics".into())).await.unwrap();
-    assert!(
-        next_frame(&mut ws).await.is_some(),
-        "query manual token refused"
-    );
-
-    let mut ws = ws_connect_carriers(h.addr, None, Some(&rec.token)).await;
-    ws.send(Message::Text("get_metrics".into())).await.unwrap();
-    assert!(
-        next_frame(&mut ws).await.is_some(),
-        "query issued token refused"
-    );
+    for token in [MANUAL_TOKEN, rec.token.as_str()] {
+        let mut ws = ws_connect_carriers(h.addr, None, Some(token)).await;
+        let got = timeout(Duration::from_secs(3), ws.next()).await;
+        match got {
+            Ok(Some(Ok(Message::Close(Some(close))))) => {
+                assert_eq!(close.code, CloseCode::Policy);
+                assert_eq!(&*close.reason, "token refused");
+            }
+            other => panic!("query-only token must be refused with Policy close: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

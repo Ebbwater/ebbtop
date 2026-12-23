@@ -94,11 +94,12 @@ pub async fn ws_handler(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    // Tier A: the handshake `Authorization: Bearer` header is the carrier;
-    // the `?token=` query parameter remains as a one-release fallback for
-    // old clients (see `AppState::authenticate_carriers` for the conflict
-    // rule). The scope decision itself is unchanged, and a refusal keeps
-    // the original disposition: complete the upgrade, then close.
+    // Tier A: the handshake `Authorization: Bearer` header is the carrier.
+    // The `?token=` query parameter is refused from 0.5.4 on (the one-release
+    // overlap is over); it is still read here so a query-only refusal is
+    // journalled under its own carrier kind and operators can see stale
+    // clients in journalctl. The scope decision itself is unchanged, and a
+    // refusal keeps the original disposition: complete the upgrade, then close.
     let bearer = crate::upgrade::bearer_token(&headers);
     let query_token = q.get("token").map(String::as_str);
     let Some(scope) = state.authenticate_carriers(bearer, query_token) else {
@@ -490,6 +491,23 @@ mod tests {
     use prost::Message as ProstMessage;
     use sysinfo::System;
 
+    /// Connect with the Tier A `Authorization: Bearer` header carrier. The
+    /// query carrier is refused from 0.5.4 on, so normal test connections
+    /// present the token here.
+    async fn ws_connect_auth(
+        addr: std::net::SocketAddr,
+        token: Option<&str>,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        if let Some(t) = token {
+            req.headers_mut()
+                .insert("Authorization", format!("Bearer {t}").parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(req).await.unwrap().0
+    }
+
     #[tokio::test]
     async fn test_process_list_not_empty() {
         // Initialize system data first to ensure we have processes
@@ -628,9 +646,7 @@ mod tests {
             .await;
         });
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=wrong"))
-            .await
-            .expect("refusal still completes the upgrade");
+        let mut ws = ws_connect_auth(addr, Some("wrong")).await;
         let frame = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             futures_util::StreamExt::next(&mut ws),
@@ -738,10 +754,7 @@ mod tests {
             .await;
         });
 
-        let (mut ws, _) =
-            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={}", rec.token))
-                .await
-                .expect("connect");
+        let mut ws = ws_connect_auth(addr, Some(&rec.token)).await;
         // Start from an empty sink: other tests journal through it too.
         let _ = crate::kill::test_journal::take();
 
@@ -852,11 +865,7 @@ mod tests {
         });
 
         // Operator: the full reply, with the schema marker and the record.
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/ws?token=manual-operator-token-for-tests"
-        ))
-        .await
-        .expect("operator connect");
+        let mut ws = ws_connect_auth(addr, Some("manual-operator-token-for-tests")).await;
         ws.send(TMsg::Text(crate::observations::QUERY.into()))
             .await
             .unwrap();
@@ -876,10 +885,7 @@ mod tests {
         drop(ws);
 
         // Paired read-only token: refused, same reason as detail and journal.
-        let (mut ws, _) =
-            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={}", rec.token))
-                .await
-                .expect("paired connect");
+        let mut ws = ws_connect_auth(addr, Some(&rec.token)).await;
         ws.send(TMsg::Text(crate::observations::QUERY.into()))
             .await
             .unwrap();
@@ -896,19 +902,20 @@ mod tests {
         assert_eq!(v["request"], "observations");
         drop(ws);
 
-        // Wrong and absent tokens: the upgrade completes and closes, with no
-        // reply a client could mistake for observations.
-        for url in [
-            format!("ws://{addr}/ws?token=wrong"),
-            format!("ws://{addr}/ws"),
-        ] {
-            let (mut ws, _) = tokio_tungstenite::connect_async(url)
+        // Wrong header and absent tokens: the upgrade completes and closes,
+        // with no reply a client could mistake for observations.
+        let mut streams = vec![
+            ws_connect_auth(addr, Some("wrong")).await,
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
                 .await
-                .expect("connect for the refusal path");
+                .expect("connect for the refusal path")
+                .0,
+        ];
+        for ws in &mut streams {
             let _ = ws.send(TMsg::Text(crate::observations::QUERY.into())).await;
             let next = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                futures_util::StreamExt::next(&mut ws),
+                futures_util::StreamExt::next(ws),
             )
             .await;
             match next {

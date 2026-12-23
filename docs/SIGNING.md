@@ -320,10 +320,12 @@ tagged release commit in
   `macos-15`. Release assembly takes those run ids and verifies their bytes
   against the tag before anything is staged.
 - Store publishing is a third workflow, `.github/workflows/store-publish.yml`,
-  triggered by `windows-build` completing for a `vX.Y.Z` tag. It downloads this
-  run's MSIX by run id and re-runs the digest, `BUILD` and `verify-msix.py`
-  checks above before submitting, so the bytes Partner Center receives are the
-  bytes WACK certified.
+  triggered by the `release` workflow completing successfully for a `vX.Y.Z`
+  tag (and by `workflow_dispatch`). It consumes that run's verifiable release
+  receipt artifact, stages the receipt-pinned MSIX from the release assets, and
+  re-runs the digest, `BUILD`, receipt and `verify-msix.py` checks before
+  submitting, so the bytes Partner Center receives are the bytes WACK certified
+  and publicly verified in the release.
 - The workflow and the scripts it runs (`deploy/cross-build-windows.sh`,
   `deploy/windows/msix/package-msix.sh`, `deploy/windows/msix/make-assets.py`,
   `deploy/windows/msix/verify-msix.py`) live in the repository and are
@@ -370,10 +372,12 @@ Locally built binaries are never signed and are never published.
 
 A release is the maintainer's decision: the owner approves by creating the `v*`
 tag. `.github/workflows/windows-build.yml` builds the ZIP, the MSIX and the WACK
-report; `.github/workflows/store-publish.yml` then runs on that workflow's
-completion and commits the unsigned MSIX to Store product `9PJJXH1SBQ23`, after
-setting the listing What's new text and re-uploading the listing images from
-this repository (see step 5 under Automatic Store publishing).
+report; `release.yml` assembles and publishes the signed GitHub release and its
+receipt; `.github/workflows/store-publish.yml` then runs on the successful
+`release` run, consumes its receipt, and commits the unsigned MSIX to Store
+product `9PJJXH1SBQ23`, after setting the listing What's new text and
+re-uploading the listing images from this repository (see step 5 under Automatic
+Store publishing).
 
 ### Automatic Store publishing
 
@@ -418,25 +422,24 @@ failed job as a failed *run* conclusion, so any Store job inside
 A separate workflow's conclusion cannot affect it:
 
 1. **Separate workflow.** `store-publish.yml` is triggered by
-   `workflow_run` on `windows-build` completion (and by `workflow_dispatch`).
-   Its own red run is a red run in `store-publish.yml` only.
-2. **Tag and conclusion gate.** The job runs only for a successful
-   windows-build run whose `head_branch` is a `vX.Y.Z` tag, and only when
-   `vars.STORE_PUBLISH_ENABLED == 'true'`. It re-reads the run object: a run
-   that was not a tag push (a manual dispatch) or whose ref is not a `vX.Y.Z`
-   tag is skipped with a notice; a run from another repository or fork, or a
-   tag that no longer resolves to the run's `head_sha`, is refused (a red
-   `store-publish` run, never a publish). A failed windows-build never starts
-   the automatic job (its condition requires success); dispatching
-   `store-publish.yml` by hand with a failed run's id is refused.
+   `workflow_run` on `release` completion (and by `workflow_dispatch`). Its own
+   red run is a red run in `store-publish.yml` only.
+2. **Tag, conclusion and receipt gate.** The job runs only for a successful
+   `release` run for a `vX.Y.Z` tag, and only when
+   `vars.STORE_PUBLISH_ENABLED == 'true'`. It re-reads the run object and the
+   release receipt artifact: the receipt must name this repository, tag and
+   commit and show every published asset verified on its public URL. A failed
+   or receipt-less release never starts the automatic job; a manual dispatch
+   with an unverified run id is refused. A red run is never a publish.
 3. **Credential preflight.** If the variable is set but a required secret is
    empty, the first step names each missing key (by name, never a value) in the
    run summary and ends the publish path with success.
-4. **Same bytes, re-verified.** The MSIX is downloaded from the windows-build
-   run by `run-id` + `github-token`, and `deploy/windows/msix/store_publish.py`
-   re-checks its sha256 against its `.sha256`, the `BUILD` version against the
-   tag, the `BUILD` commit against the run's `head_sha`, and re-runs
-   `verify-msix.py --expect-version` before any Store call.
+4. **Same bytes, re-verified.** The MSIX is staged from the verified release
+   assets via `store_publish.py --stage-to`, pinned to the receipt digest, and
+   `deploy/windows/msix/store_publish.py` re-checks its sha256 against its
+   `.sha256`, the `BUILD` version against the tag, the `BUILD` commit against
+   the run's `head_sha`, and re-runs `verify-msix.py --expect-version` before
+   any Store call.
 5. **Listing automation, in draft.** The wrapper never commits first and
    edits after. It publishes with `--noCommit`, reads the draft back with
    `submission get`, and patches only two things: each language listing's
@@ -517,14 +520,16 @@ id. The release itself is unaffected.
 The parser strips Spectre markup (`Submission Status = [green]Certification[/]`)
 and ANSI colour codes first, because msstore-cli colourises those lines.
 
-**Triggers, both workflows.** A `v*` tag runs `windows-build.yml` and then
-`store-publish.yml` (`workflow_run`, which GitHub only delivers when the file
-exists on the default branch — so merging this workflow is what arms the
-chain). `workflow_dispatch` on `windows-build.yml` builds and certifies only, and such a
-run is **not** published: `store-publish.yml` skips, with a notice, any run
-that was not a tag push (even one dispatched on a tag ref). The manual fallback, when a chained run
-does not appear, is to dispatch `store-publish.yml` with the id of the **tag
-push** `windows-build` run. `dry_run` defaults to true there, and it is the
+**Triggers, both workflows.** A `v*` tag runs `windows-build.yml`,
+`macos-agent.yml`, `macos-gui.yml` and `release.yml`; `store-publish.yml` runs
+on `release` completion (`workflow_run`, which GitHub only delivers when the
+file exists on the default branch — so merging this workflow is what arms the
+chain). `release` succeeds only after the signed GitHub release is published
+and its receipt records every public asset verified. `workflow_dispatch` on
+`windows-build.yml` builds and certifies only and never publishes. The manual
+fallback, when a chained run does not appear, is to dispatch `store-publish.yml`
+with the id of the **tag push** `release` run and its tag. `dry_run` defaults to
+true there, and it is the
 guard's own `--diagnose` mode: the same receipt binding, submission-status read
 and ledger read a live attempt performs, then the decision it would take, printed
 as `DIAGNOSE WOULD_SUBMIT …` (or the STOP it hit), with **no intent claimed, no

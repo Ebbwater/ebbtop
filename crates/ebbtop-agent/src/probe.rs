@@ -748,6 +748,20 @@ mod tests {
                     // Close frame, code 1008 (Policy), no reason.
                     stream.write_all(&[0x88, 0x02, 0x03, 0xf0]).unwrap();
                 }
+                // Drain the probe's request frame (and wait for its EOF)
+                // before dropping the socket. Closing with unread data sends
+                // an RST on Linux instead of a clean FIN, which can surface
+                // as ECONNRESET on the probe's reply read and make the test
+                // timing-flaky. The timeout bounds a probe that never closes.
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut drain = [0u8; 1024];
+                loop {
+                    match stream.read(&mut drain) {
+                        Ok(0) => break,
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
             }
             heads
         });

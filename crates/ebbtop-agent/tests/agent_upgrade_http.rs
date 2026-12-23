@@ -1481,9 +1481,13 @@ fn a_real_release_tarball_verifies_and_stages() {
 #[tokio::test]
 async fn metrics_carry_the_host_arch() {
     let h = start().await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws?token={TOKEN}", h.addr))
-        .await
-        .unwrap();
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        format!("ws://{}/ws", h.addr),
+    )
+    .unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     ws.send(Message::Text("get_metrics".into())).await.unwrap();
     let frame = timeout(Duration::from_secs(10), ws.next())
         .await

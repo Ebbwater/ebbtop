@@ -15,10 +15,9 @@ issued when the app name was reserved, and are the same ones in
 
 These are public distribution identities, not secrets.
 
-Status: the Store catalog reported `EbbTop-0.5.2` on 2026-12-12
-(`Ebbwater.EbbTop_0.5.2.0_x64__46f4w9xy8kqdr`).
-The **0.5.2** submission this pack prepared is the version now served.
-The **0.5.3** What's-new blocks below are prepared for the next submission
+Status: the Store catalog reported `EbbTop-0.5.3` on 2026-12-23
+(`Ebbwater.EbbTop_0.5.3.0_x64__46f4w9xy8kqdr`).
+The **0.5.4** What's-new blocks below are prepared for the next submission
 (not yet published).
 Read the live listing and recheck
 the served version before reusing a block:
@@ -142,15 +141,14 @@ EbbTop 由汐度（Ebbwater）开发。
 
 ### zh-CN What's new
 
-适用于 **0.5.3** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 366 个字符。
+适用于 **0.5.4** 提交。Partner Center 的“最新变化”字段上限为 1500 个字符，下面这段为 264 个字符。
 
 ```
-自 0.5.2 以来的新功能：每块 GPU 单独列出，查找代理可以到达 tailnet 主机，配对拒绝会确切说明下一步。
+自 0.5.3 以来的新功能：仪表盘可以自由调整，主机可以记录尖峰证据，连接问题也会更诚实地说明。
 
-- 所有 GPU 独立成图。多 GPU 主机现在会为每块显卡（G0、G1……）分别显示负载、显存和历史；相同型号不再合并成同一条曲线。
-- 跨网段查找代理。除广播外，扫描还可以探测手输的地址或小网段，以及在线的 Tailscale 对等节点，因此无需先输入 ws:// 地址也能找到 tailnet 或跨子网的代理。
-- 配对拒绝更确切。五次猜错现在只锁定该地址（代码对你的其他设备仍有效）；限流的“slow down”也已与锁定区分，提示重试同一代码而非重新生成。
-- 显存悬停说明。鼠标悬停在显存条上会解释其已用数值包含驱动保留池（与 btop 一致），因此空闲时可能高于 nvidia-smi 的显示。
+- 自定义仪表盘。资源面板改为可添加、删除、排序和复制的模块，网络、磁盘和 GPU 模块各有自己的目标；设置中的“模块”页控制顺序、列数和布局。
+- 查看主机尖峰记录。主机开启记录后，“尖峰”窗口会列出记录内容，按进程运行标识分组，并显示覆盖缺口；数据不能确定原因时明确说明，而不是猜测。
+- 代理版本与诚实的诊断。主机显示代理版本（离线时保留上次读到的版本），落后时给出确切的升级命令；连接在回复前关闭时不再误报为令牌错误。
 ```
 
 ### zh-CN Previous releases
@@ -248,15 +246,14 @@ EbbTop 由汐度（Ebbwater）開發。
 
 ### zh-TW What's new
 
-適用於 **0.5.3** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 384 個字元。
+適用於 **0.5.4** 提交。Partner Center 的「最新變化」欄位上限為 1500 個字元，下面這段為 269 個字元。
 
 ```
-自 0.5.2 以來的新功能：每塊 GPU 獨立列出，尋找代理程式可以到達 tailnet 主機，配對拒絕會確切說明下一步。
+自 0.5.3 以來的新功能：儀表板可以自由調整，主機可以記錄尖峰證據，連線問題也會更誠實地說明。
 
-- 所有 GPU 獨立成圖。多 GPU 主機現在會為每塊顯示卡（G0、G1……）分別顯示負載、視訊記憶體和歷史；相同型號不再合併成同一條曲線。
-- 跨網段尋找代理程式。除廣播外，掃描還可以探測手輸的位址或小網段，以及線上的 Tailscale 對等節點，因此無需先輸入 ws:// 位址也能找到 tailnet 或跨子網的代理程式。
-- 配對拒絕更確切。五次猜錯現在只鎖定該位址（配對碼對你的其他裝置仍有效）；限流的「slow down」也已與鎖定區分，提示重試同一配對碼而非重新產生。
-- 視訊記憶體懸停說明。滑鼠停留在視訊記憶體條上會解釋其已用數值包含驅動保留池（與 btop 一致），因此閒置時可能高於 nvidia-smi 的顯示。
+- 自訂儀表板。資源面板改為可新增、移除、排序和複製的模組，網路、磁碟和 GPU 模組各有自己的目標；設定中的「模組」頁控制順序、欄數和版面。
+- 檢視主機尖峰記錄。主機開啟記錄後，「尖峰」視窗會列出記錄內容，依處理程序執行身分分組，並顯示覆蓋缺口；資料無法判斷原因時明確說明，而不是猜測。
+- 代理程式版本與誠實的診斷。主機顯示代理程式版本（離線時保留上次讀到的版本），落後時給出確切的升級命令；連線在回覆前關閉時不再誤報為權杖錯誤。
 ```
 
 ### zh-TW Previous releases
@@ -308,25 +305,24 @@ EbbTop 由汐度（Ebbwater）開發。
 - Store 版本透過 Microsoft Store 更新。
 ```
 
-### What's new for 0.5.3: where it comes from
+### What's new for 0.5.4: where it comes from
 
-The Store catalog serves 0.5.2. These app changes are in the 0.5.3
-release after the `v0.5.2` tag (the closing-the-known-gaps release).
-Agent, installer and release-tooling changes in 0.5.3 (NVML
-auto-discovery, signed release manifests) are not in this block: a
-Store user gets only the app, and the block lists app changes only.
+The Store catalog serves 0.5.3. These app changes are in the 0.5.4
+release after the `v0.5.3` tag. Desktop-only changes (Dev update
+channel, pushed upgrade, `min_agent_for_client` preflight dialog) and
+agent/installer changes are not in this block: a Store user gets only
+the app, and the block lists app changes only.
 
 | Bullet | Evidence |
 |---|---|
-| All GPUs, separately graphed | `gpu_panel_shows_two_identical_gpus_by_index` in `crates/ebbtop-gui/src/app.rs`; `gpu_history_separates_identical_models_by_index` in `crates/ebbtop-core/src/history.rs` |
-| Find agents beyond this network | `parse_probe_targets` tests in `crates/ebbtop-core/src/pairing.rs`; `scan_finds_a_fixture_responder_and_prefills_its_url` in `crates/ebbtop-gui/src/discovery.rs` |
-| Pairing refusals are precise | `five_wrong_guesses_lock_only_the_attacker_source` in `crates/ebbtop-agent/src/pairing.rs`; `an_attacker_source_cannot_spend_the_victim_sources_enrollment` in `crates/ebbtop-agent/tests/pairing_http.rs`; `PairFailure::RateLimited` in `crates/ebbtop-core/src/pairing.rs` |
-| VRAM tooltip | `vram_meter_hover_explains_the_definition_in_every_locale` in `crates/ebbtop-gui/src/app.rs` |
+| Customize the dashboard | `modules_add_and_remove_change_only_what_they_name`, `modules_reorder_preserves_identity`, `modules_survive_a_restart` in `crates/ebbtop-gui/src/app.rs`; `legacy_config_migrates_to_todays_module_list` in `crates/ebbtop-gui/src/store.rs` |
+| Review host spike observations | `spike_row_text` / `draw_spike_data` in `crates/ebbtop-gui/src/app.rs`; `spike_observations_keep_data_and_status_apart` in `crates/ebbtop-core/src/history.rs`; `spike_observations_need_an_0_5_4_agent` in `crates/ebbtop-core/src/client.rs` |
+| Agent version and honest connection diagnostics | `min_agent_table_covers_the_known_breaking_release` and `version_compare_flags_only_an_older_agent` in `crates/ebbtop-gui/src/version.rs`; `probe_falls_back_to_the_legacy_query_carrier_against_a_query_only_agent` and `probe_reports_auth_refused_when_both_carriers_are_refused` in `crates/ebbtop-core/src/client.rs`; `preflight_splits_behind_unknown_and_current_in_order` in `crates/ebbtop-gui/src/update.rs` |
 
 ## What's new in this version
 
-Applies to the **0.5.3** submission. Partner Center's What's new field takes
-1500 characters. The block below is 935 characters.
+Applies to the **0.5.4** submission. Partner Center's What's new field takes
+1500 characters. The block below is 786 characters.
 
 Format rule for every submission: the block lists **app changes only** since the
 version the Store currently serves (agent, installer and release tooling are out:
@@ -336,12 +332,11 @@ merging every release in between. Keep it at or under 1500 characters, and keep
 zh-CN and zh-TW as the same bullets in the same order.
 
 ```
-New since 0.5.2: every GPU is listed separately, discovery can reach tailnet hosts, and pairing refusals say exactly what to do next.
+New since 0.5.3: the dashboard can be rearranged, hosts can record spike evidence, and connection problems are explained more honestly.
 
-- All GPUs, separately graphed. A multi-GPU host now shows each card (G0, G1, …) with its own load, VRAM and history; identical models no longer merge into one graph.
-- Find agents beyond this network. Alongside broadcast, the scan can probe a typed address or small network and your online Tailscale peers, so a tailnet or routed agent can be found without typing its ws:// address first.
-- Pairing refusals are precise. Five wrong guesses now lock out only that address (the code stays valid for your other device), and a rate-limit slow-down is distinguished from a lockout so you retry the same code instead of re-minting.
-- VRAM tooltip. Hovering the VRAM meter explains that its used figure includes the driver-reserved pool (like btop), which is why it can read higher than nvidia-smi at idle.
+- Customize the dashboard. Resource panels are now modules you can add, remove, reorder and duplicate, each network, disk or GPU module with its own target. A Settings > Modules pane controls order, columns and layout.
+- Review host spike observations. When a host opts into recording, the Spikes window lists what it recorded, keyed per process run, with coverage gaps and an explicit "cannot establish a culprit" state instead of a guess.
+- Agent version and honest diagnostics. A host shows its agent version (remembered while offline) and names the exact upgrade when it is behind; a close before replying is no longer reported as a wrong token.
 ```
 
 ## How these lengths were measured
@@ -369,7 +364,7 @@ print(len(e), 'entries', sum(len(x.split()) for x in e), 'words',
 PY
 ```
 
-Measured: en-US 935, zh-CN 366, zh-TW 384 characters against the 1500 limit,
+Measured: en-US 786, zh-CN 264, zh-TW 269 characters against the 1500 limit,
 and the keyword set 7 entries, 10 words and a 15-character longest entry
 (`process monitor`) against caps of 7, 21 and 40.
 

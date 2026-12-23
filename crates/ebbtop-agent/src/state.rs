@@ -307,16 +307,15 @@ impl AppState {
 
     /// Decide the WebSocket gate from the two credential carriers (Tier A).
     ///
-    /// The handshake `Authorization: Bearer` header is authoritative; the
-    /// `?token=` query parameter is a one-release fallback for old clients,
-    /// consulted only when the header is absent. A present-but-malformed
-    /// header, or header and query tokens that differ, is refused without
-    /// trying the other carrier — trying both under `authenticate`'s
+    /// The handshake `Authorization: Bearer` header is the only accepted
+    /// carrier from 0.5.4 on; the `?token=` query parameter is refused even
+    /// when it carries a valid token (the 0.5.3 one-release overlap is over).
+    /// A present-but-malformed header, or header and query tokens that
+    /// differ, is refused as before — trying both under `authenticate`'s
     /// operator priority would let one carrier silently upgrade the scope
-    /// the other presented. Equal carriers accept. A tokenless agent keeps
-    /// its read-only-for-anyone behaviour before any conflict check.
-    /// Query fallback removal is a later release, sequenced after the
-    /// cockpit-360 `ebbtop-core` pin bump (see the WS4 report).
+    /// the other presented. Equal carriers accept so a client that still
+    /// sends both is not needlessly broken; a tokenless agent keeps its
+    /// read-only-for-anyone behaviour before any conflict check.
     pub fn authenticate_carriers(
         &self,
         header: crate::upgrade::Bearer<'_>,
@@ -331,7 +330,7 @@ impl AppState {
                 Some(q) if !secret::constant_time_eq(t, q) => None,
                 _ => self.authenticate(Some(t)),
             },
-            crate::upgrade::Bearer::Absent => self.authenticate(query),
+            crate::upgrade::Bearer::Absent => None,
         }
     }
 
@@ -576,14 +575,15 @@ mod tests {
             st.authenticate_carriers(Bearer::Token(&rec.token), None),
             Some(AuthScope::ReadOnly)
         );
-        // Query fallback (one release): same decisions from the query alone.
+        // Query-only is refused from 0.5.4 on: a valid query does not
+        // authenticate when the header carrier is absent.
         assert_eq!(
             st.authenticate_carriers(Bearer::Absent, Some("manual")),
-            Some(AuthScope::Full)
+            None
         );
         assert_eq!(
             st.authenticate_carriers(Bearer::Absent, Some(&rec.token)),
-            Some(AuthScope::ReadOnly)
+            None
         );
         // Equal carriers accept; differing carriers are refused in both
         // directions — never an operator upgrade via the other carrier.

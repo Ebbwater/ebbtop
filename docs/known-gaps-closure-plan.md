@@ -718,3 +718,53 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
   parent; live GUI run + adoption items), #55 (recruitment approval), #54
   (U1-gated decision). No engineering-actionable work remains that is not
   blocked on a person, a Windows host, or a site-repo merge.
+- 2026-12-23: **Round 7 — v0.5.4 release train prep, carrier removal, nightly fix.**
+  Starting from `main` at `c3a1241` (after #138/#139/#140 dashboard modules,
+  #141 S0 spike PASS, #142 per-process GPU wire slice, #143 GPU% / VRAM
+  columns), the coordinator executed the v0.5.4 release-train prep:
+  - **Phase A — nightly Dev publish gate fixed.** `probe.rs`'s
+    `fake_agent` drained each attempt's stream (bounded read-until-EOF)
+    before dropping the socket so Linux sends a clean FIN instead of an RST
+    when the probe's `get_metrics` frame is unread; the flaky
+    legacy-carrier test passed 50/50 loop iterations.
+  - **Phase B — agent `?token=` arm removed.** `AppState::authenticate_carriers`
+    now refuses `Bearer::Absent` (query-only) with the existing
+    upgrade-then-Policy-close (`1008`, reason `token refused`); the query is
+    still read for the refusal journal carrier kind; malformed header and
+    disagreeing header+query stay refused, tokenless stays read-only, equal
+    carriers accept. `state.rs` unit tests inverted;
+    `pairing_http.rs::query_only_is_refused_after_the_overlap_release`
+    replaces the fallback test; `ws.rs` and `agent_upgrade_http.rs` tests use
+    the header carrier. Core/fake-agent legacy fallback stays (removal no
+    earlier than v0.5.5, per the notes).
+  - **Docs + release prep.** `README.md` contract/credentials/compat sections
+    updated; `docs/release-compatibility.md` matrix (pre-0.5.3 client vs
+    0.5.4+ agent = refused) and removal table (agent removed 0.5.4, client
+    no earlier than 0.5.5) updated; new `docs/release-notes-0.5.4.md` with
+    the required compatibility section; `docs/store-listing.md` renewed for
+    0.5.4 (measured en-US 786, zh-CN 264, zh-TW 269 chars; status records
+    Store serving `EbbTop-0.5.3`); new `docs/RELEASE-0.5.4-RUNBOOK.md`;
+    stale store-trigger paragraphs in `docs/SIGNING.md` corrected to the
+    actual `release` workflow_run + receipt chain. Version bumped in
+    `Cargo.toml`, the three `ebbtop-*` rows in `Cargo.lock`, and
+    `AppxManifest.xml` (`Version="0.5.4.0"`).
+  - **Gate evidence (local, 2026-12-23):** core 172 + cross_version 3 passed;
+    agent 232 lib + 32 upgrade + 1 cache + 6 discovery (known l-server
+    broadcast test skipped) + 3 pair_cli + 25 pairing_http + others passed;
+    GUI 436 passed / 10 ignored; `cargo clippy --locked --workspace
+    --all-targets -- -D warnings` clean; `cargo fmt --check` clean;
+    `cargo build --release --locked -p ebbtop-agent` 0.5.4; release workflow
+    suite 153 OK; compat gate 11 OK; `rehearse.py` 50/50 with a throwaway
+    `/tmp` unzip shim (host lacks `unzip`); `test-install-latest.sh` 37
+    passed; `test-install-portable.sh` 14 passed / 6 skipped (no Bash 3.2);
+    floor agent built in pinned bullseye image (glibc floor GLIBC_2.30 <=
+    2.31) and prebuilt harness run after packaging (see below).
+  - **Issue #141 closed** after the S0 spike report and #142/#143 wire/UI
+    slices shipped. Open issues remain the owner/host-blocked six (#126
+    Windows 126b–d, #92 Narrator, #60 W2, #56, #55, #54).
+  - **Owner-only Phase D not executed here:** pre-tag fleet check
+    (kyler-desktop client ≥0.5.3), tag `v0.5.4` + push, offline signing of
+    `SHA256SUMS` and committing `signatures/v0.5.4.sig`, `release-verify`,
+    Store submission, and l-server post-release pilot (`--update --version
+    v0.5.4` + query-only refusal proof). Full sequence in
+    `docs/RELEASE-0.5.4-RUNBOOK.md`.

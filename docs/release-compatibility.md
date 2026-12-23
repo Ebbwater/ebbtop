@@ -24,8 +24,10 @@ old agent presented as an authentication failure.
 | Client | Agent | Result | Carrier |
 |---|---|---|---|
 | 0.5.3 and later (header-first, with fallback) | before 0.5.3 | Works via 0.5.3 legacy fallback + nag | Header attempt closes before replying; client retries with `?token=`, and the GUI nags the operator to upgrade the agent |
-| 0.5.3 and later | 0.5.3 and later | Works | `Authorization: Bearer` header, full form |
-| before 0.5.3 (query only) | 0.5.3 and later | Works during the overlap | `?token=` accepted by the agent's one-release fallback |
+| 0.5.3 and later | 0.5.3 | Works | `Authorization: Bearer` header, full form |
+| 0.5.3 and later | 0.5.4 and later | Works | `Authorization: Bearer` header, full form |
+| before 0.5.3 (query only) | 0.5.3 | Works during the overlap | `?token=` accepted by the agent's one-release fallback |
+| before 0.5.3 (query only) | 0.5.4 and later | Refused (upgrade the client to 0.5.3 or later) | `?token=` refused; query-only clients have no header carrier to fall back to |
 
 The middle row is the steady state. The other two rows are the reason
 a fallback exists on each side: the pairings a mixed fleet produces
@@ -59,8 +61,8 @@ compatibility section of the release notes:
 
 | Side | Old form kept | Removal sequenced |
 |---|---|---|
-| Agent | accepting `?token=` | The next release after the cockpit-360 `ebbtop-core` pin bump — the sequence already recorded in `docs/release-notes-0.5.3.md`, because cockpit-360 consumes the core client and must move first |
-| Client | sending `?token=` as the probe fallback | At least one full release after the agent stops accepting it, named in the agent-removal release's notes so the fallback expiry is published before it happens |
+| Agent | accepting `?token=` | Removed in 0.5.4, after the cockpit-360 `ebbtop-core` pin bump reached `d9c9474` (which includes the header-capable client) |
+| Client | sending `?token=` as the probe fallback | Removed no earlier than 0.5.5, named in `docs/release-notes-0.5.4.md` so the fallback expiry is published before it happens |
 
 The asymmetry is deliberate: the receiver drops its fallback first,
 because senders stop needing it the moment the header attempt succeeds,

@@ -182,7 +182,7 @@ New proto fields are additive. The client decodes a legacy agent too, with empty
 
 ### Contract
 
-- Endpoint: `ws://<agent-host>:45976/ws` with `Authorization: Bearer <token>` (the agent also accepts `?token=` as a one-release fallback). Port 45976; check with `ss -tlnp`.
+- Endpoint: `ws://<agent-host>:45976/ws` with `Authorization: Bearer <token>` (header carrier only from agent 0.5.4 on; `?token=` was accepted as a one-release 0.5.3 overlap fallback). Port 45976; check with `ss -tlnp`.
 - Pushed upgrade (0.5.1): `POST http://<agent-host>:45976/agent-upgrade` with `Authorization: Bearer <operator token>`, `X-Ebbtop-Target-Version` and `X-Ebbtop-Sha256`, body = the release tarball. Off unless `EBBTOP_ALLOW_REMOTE_UPGRADE=1` on that host. Precedence: platform `501`, flag `403`, headers `400`, not-newer or busy `409`, archive `422`, operational start `500`, accepted `202` whose body completion carries the start result. Stable `vX.Y.Z` targets only. Full contract and refusal reasons: "Agent extensions" item 14.
 - Token: 32 random bytes hex, in `~/services/ebbtop-agent/agent.env` and `ebbtop.token` (mode 600). Client keeps one token per host in the OS credential store (service `ebbtop`, user = source name). `EBBTOP_TOKEN` env overrides for tests. The compare is constant time; the token never reaches a log line.
 - No token configured: the agent serves read-only only (never `kill:`), and refuses to start on any bind address except loopback — so a bare `cargo run` on `127.0.0.1` still works for a dev session, while a tokenless agent can never answer on a network. Every shipped install path mints a token, so installs are unaffected. (The binary's default port is upstream's 3000 and its in-binary cache TTL defaults differ from the values above; the packaged unit fixes the port and the installer's `agent.env` sets the TTLs the table documents — the contract above is what an installed agent speaks.)
@@ -195,7 +195,7 @@ New proto fields are additive. The client decodes a legacy agent too, with empty
 - Pairing (P3a): `POST http://<agent-host>:45976/pair` with `{"code":"123456"}` in the body. The code comes from `ebbtop-agent --pair` on the agent host: six digits, 5 minutes, single use, five wrong guesses from one source address lock only that address. The reply carries one client token, scope `read_only`.
 - Client pairing (P3b): the wizard and **Settings → Sources** send the discovery datagram to `udp://255.255.255.255:45978` and `udp://127.0.0.1:45978` for 1.4 s (three probes, 24 hosts at most, cancellable), plus any typed unicast host/IP/CIDR targets and Tailscale peers (cap 64 extra targets, ~2.4 s window when present), list what answered, and exchange the typed 6-digit code with `POST http://<host>:45976/pair` (body `{"code":"…","label":"<source name>"}`, 5 s deadline). The issued token goes straight to the OS credential store under the source name and never into a text field, a log line or a support summary; a wrong/expired/reused/locked-out code and an unreachable or non-agent host each render their own class, next action and scrubbed detail. `Test → Save and connect` is unchanged: pairing fills the credential, not the gate.
 - Client scope (P3b): the `/pair` scope is stored with the source in `config.json` (`"scope":"read_only"`), not in the credential store, because it is not a secret and the client needs it before it connects. A read-only source never sends `get_process_metrics:<pid>` and never sends `kill:`, so it makes no request the agent has to refuse; its process detail pane says per-process detail is unavailable for a read-only paired token, and the Kill action is disabled with that reason. A source written before scopes existed has no `scope` key and keeps the full protocol, and a token that turns out to be read-only is downgraded for the rest of the session on its first refusal, so even an old config stops the once-a-second request.
-- Credentials: the manual token (`agent.env` / `ebbtop.token`) keeps its original gate and full scope, including `kill:`. Tokens issued by `/pair` live in `~/services/ebbtop-agent/clients.json` (`EBBTOP_STATE_DIR` overrides the directory), are validated by the same `/ws` handshake-header gate (one-release `?token=` fallback), and are read-only: metrics, processes and disks only, with detail, journal and `kill:` refused. Both files are mode 600; `pairing.json` holds the pending code and is deleted on use. Command lines and journal entries are redacted at the agent and again at the client for secret-shaped values (`--password=`, `*_TOKEN=`, URL userinfo, `Authorization:`).
+- Credentials: the manual token (`agent.env` / `ebbtop.token`) keeps its original gate and full scope, including `kill:`. Tokens issued by `/pair` live in `~/services/ebbtop-agent/clients.json` (`EBBTOP_STATE_DIR` overrides the directory), are validated by the same `/ws` handshake-header gate (header only from 0.5.4 on), and are read-only: metrics, processes and disks only, with detail, journal and `kill:` refused. Both files are mode 600; `pairing.json` holds the pending code and is deleted on use. Command lines and journal entries are redacted at the agent and again at the client for secret-shaped values (`--password=`, `*_TOKEN=`, URL userinfo, `Authorization:`).
 
 ### Why discovery is UDP broadcast
 
@@ -366,11 +366,14 @@ Client and agent are installed independently, so a mixed pair must still
 work: a 0.5.3-and-later client sends the token in the `Authorization`
 header and, against a pre-0.5.3 agent that closes before replying, falls
 back to the legacy `?token=` query and nags to upgrade the agent; a
-pre-0.5.3 client still works against a 0.5.3-and-later agent, which accepts
-the query form during the overlap release. Agents-first remains the
-preferred upgrade order, but it is no longer required for correctness. See
-`docs/release-compatibility.md` for the full matrix and the overlap rule
-every carrier change must follow.
+pre-0.5.3 client still works against a 0.5.3 agent, which accepts the query
+form during the overlap release. From agent 0.5.4 on the query arm is
+removed: a pre-0.5.3 query-only client is refused (upgrade the client to
+0.5.3 or later), while all 0.5.3-and-later clients keep working via the
+header. The client-side legacy fallback is removed no earlier than v0.5.5.
+Agents-first remains the preferred upgrade order, but it is no longer
+required for correctness. See `docs/release-compatibility.md` for the full
+matrix and the overlap rule every carrier change must follow.
 
 The staged binary must report the version in the package's `BUILD` and answer
 an authenticated loopback probe before the live binary is replaced. The
