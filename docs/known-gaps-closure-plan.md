@@ -758,7 +758,10 @@ discovery information content #9; plain-uninstall retention WS9/C-doc).
     `/tmp` unzip shim (host lacks `unzip`); `test-install-latest.sh` 37
     passed; `test-install-portable.sh` 14 passed / 6 skipped (no Bash 3.2);
     floor agent built in pinned bullseye image (glibc floor GLIBC_2.30 <=
-    2.31) and prebuilt harness run after packaging (see below).
+    2.31), packaged (sha256 `72bed676…`), and `test-prebuilt-install.sh` 16
+    passed after fixing its source-parity diff to mask the deliberate WS1
+    `gpu:` note (the pinned base script predates it; the extra line broke
+    parity on every host).
   - **Issue #141 closed** after the S0 spike report and #142/#143 wire/UI
     slices shipped. Open issues remain the owner/host-blocked six (#126
     Windows 126b–d, #92 Narrator, #60 W2, #56, #55, #54).
